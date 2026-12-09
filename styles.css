@@ -248,3 +248,15 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:60;opa
 .theme-btn{border:0;background:none;color:inherit;font:inherit;text-transform:inherit;letter-spacing:inherit;cursor:pointer;padding:0}
 /* photos sit on a slightly lifted tile in dark mode */
 :root:not([data-theme="light"]) .hero h1,:root:not([data-theme="light"]) .page-head h1{text-shadow:none}
+
+/* screen-reader only */
+.sr-only{position:absolute!important;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+/* smooth cross-fade between pages (Chrome, Edge, Safari 18+) */
+@view-transition{navigation:auto}
+::view-transition-old(root),::view-transition-new(root){animation-duration:.35s}
+.nav{view-transition-name:topbar}
+@media (prefers-reduced-motion:reduce){@view-transition{navigation:none}}
+/* index: moving preview for films */
+.peek-img video{width:100%;aspect-ratio:16/9;object-fit:cover;box-shadow:0 20px 50px rgba(0,0,0,.35);display:none}
+.peek-img.vid video{display:block}.peek-img.vid img{display:none}
+.work-list a:hover .t{text-decoration:none}

@@ -23,11 +23,15 @@
   // Index list: image follows the cursor
   var peek = document.querySelector('.peek-img');
   if (peek && window.matchMedia('(hover:hover)').matches) {
-    var pimg = peek.querySelector('img'), x = 0, y = 0, px = 0, py = 0, raf = null;
+    var pimg = peek.querySelector('img'), pvid = peek.querySelector('video'), x = 0, y = 0, px = 0, py = 0, raf = null;
     function loop() { px += (x - px) * .18; py += (y - py) * .18; peek.style.transform = 'translate(' + (px + 24) + 'px,' + (py - 80) + 'px)'; raf = requestAnimationFrame(loop); }
     document.querySelectorAll('.work-list a').forEach(function (a) {
-      a.addEventListener('mouseenter', function () { pimg.src = a.dataset.img; peek.classList.add('on'); if (!raf) loop(); });
-      a.addEventListener('mouseleave', function () { peek.classList.remove('on'); });
+      a.addEventListener('mouseenter', function () {
+        pimg.src = a.dataset.img; peek.classList.remove('vid');
+        if (a.dataset.vid && pvid) { pvid.src = a.dataset.vid; pvid.play().then(function () { peek.classList.add('vid'); }).catch(function () {}); }
+        peek.classList.add('on'); if (!raf) loop();
+      });
+      a.addEventListener('mouseleave', function () { peek.classList.remove('on'); if (pvid) pvid.pause(); });
     });
     window.addEventListener('mousemove', function (e) { x = e.clientX; y = e.clientY; }, { passive: true });
   }

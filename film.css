@@ -23,7 +23,7 @@
 .peek:hover img{filter:none;opacity:1}
 .peek[hidden]{visibility:hidden;display:flex}
 
-.player{position:fixed;inset:0;z-index:150;background:rgba(18,18,17,.96);display:grid;place-items:center;opacity:0;visibility:hidden;transition:opacity .3s,visibility 0s .3s}
+.player{position:fixed;inset:0;z-index:150;background:var(--veil);display:grid;place-items:center;opacity:0;visibility:hidden;transition:opacity .3s,visibility 0s .3s}
 .player.open{opacity:1;visibility:visible;transition:opacity .3s}
 .player-box{width:min(92vw,420px);height:min(86svh,760px)}
 .player-box.wide{width:min(92vw,1100px);height:auto;aspect-ratio:16/9}
@@ -37,3 +37,9 @@
   .side.right .wire{display:none}
   .note{max-width:34ch}
 }
+
+.player-wrap{display:grid;gap:12px}
+.player-cap{color:var(--ink)}
+.player-close{position:absolute;top:18px;right:var(--pad);border:0;background:none;color:var(--ink);cursor:pointer;padding:4px 6px}
+.player-close:hover{background:var(--accent);color:var(--on-accent)}
+.sound-btn[aria-pressed="true"]{color:var(--accent)}

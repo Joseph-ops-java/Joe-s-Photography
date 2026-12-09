@@ -5,7 +5,9 @@
   var stage = $('.stage'), frame = $('.frame'), poster = $('.poster'), pv = $('.pv');
   var prev = $('.peek.p-prev'), next = $('.peek.p-next');
   var player = $('.player'), box = $('.player-box');
-  var i = 0, busy = false;
+  var i = 0, busy = false, sound = false;
+  try { sound = localStorage.getItem('joe-sound') === 'on'; } catch (e) {}
+  var soundBtn = $('[data-sound]');
   function pad(n) { return (n < 10 ? '0' : '') + n; }
 
   // start on the film named in the link (film.html#2)
@@ -25,8 +27,12 @@
     poster.src = f.poster; poster.alt = f.title + ' — still';
     pv.classList.remove('on');
     if (f.preview && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      pv.src = f.preview; pv.load();
-      var p = pv.play(); if (p && p.then) p.then(function () { pv.classList.add('on'); }).catch(function () {});
+      pv.src = f.preview; pv.muted = !sound; pv.load();
+      var p = pv.play();
+      if (p && p.then) p.then(function () { pv.classList.add('on'); }).catch(function () {
+        // browser refused sound before any tap: fall back to silent
+        pv.muted = true; pv.play().then(function () { pv.classList.add('on'); }).catch(function () {});
+      });
     }
     $('.len').textContent = f.length || '';
     frame.setAttribute('aria-label', 'Play ' + f.title);
@@ -68,6 +74,21 @@
   prev.addEventListener('click', function () { go(i - 1); });
   next.addEventListener('click', function () { go(i + 1); });
 
+  // Sound on / off for the preview loops (remembered)
+  function paintSound() { if (soundBtn) { soundBtn.textContent = sound ? 'Sound on' : 'Sound off'; soundBtn.setAttribute('aria-pressed', sound); } }
+  if (soundBtn) soundBtn.addEventListener('click', function () {
+    sound = !sound; pv.muted = !sound; if (sound) pv.play().catch(function () {});
+    try { localStorage.setItem('joe-sound', sound ? 'on' : 'off'); } catch (e) {}
+    paintSound();
+  });
+  paintSound();
+
+  // follow links like film.html#3 while already on the page
+  window.addEventListener('hashchange', function () {
+    var n = parseInt(location.hash.slice(1), 10);
+    if (n >= 1 && n <= films.length && n - 1 !== i) { busy = false; go(n - 1); }
+  });
+
   // player: local .mp4 if given, otherwise the Instagram reel embed
   var lastFocus = null;
   function open() {
@@ -77,10 +98,11 @@
     box.innerHTML = f.video
       ? '<video src="' + f.video + '" controls autoplay playsinline poster="' + f.poster + '"></video>'
       : '<iframe src="https://www.instagram.com/reel/' + f.reel + '/embed" allowfullscreen loading="lazy" title="' + f.title + '"></iframe>';
-    player.classList.add('open'); player.querySelector('.lb-close').focus();
+    player.querySelector('.player-cap').textContent = f.title + ' · ' + f.role + ' · ' + (f.date ? f.date + ', ' : '') + f.year;
+    player.classList.add('open'); document.body.classList.add('locked'); player.querySelector('.lb-close').focus();
   }
   function close() {
-    player.classList.remove('open'); box.innerHTML = ''; pv.play().catch(function () {});
+    player.classList.remove('open'); document.body.classList.remove('locked'); box.innerHTML = ''; pv.play().catch(function () {});
     if (lastFocus) lastFocus.focus();
   }
   frame.addEventListener('click', open);

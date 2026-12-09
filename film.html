@@ -7,6 +7,12 @@
 <title>Film — Joe</title>
 <meta name="description" content="Short films and event recaps by Joe, Cork-based photographer and filmmaker.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Film — Joe">
+<meta property="og:description" content="Short films and event recaps by Joe, Cork-based photographer and filmmaker.">
+<meta property="og:url" content="https://joseph-ops-java.github.io/Joe-s-Photography/film.html">
+<meta property="og:image" content="https://joseph-ops-java.github.io/Joe-s-Photography/web/film/aftrs.jpg">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -27,6 +33,7 @@
 <span class="cross tl" aria-hidden="true"></span><span class="cross tr" aria-hidden="true"></span>
 
 <main class="stage" aria-roledescription="carousel" aria-label="Films">
+  <h1 class="sr-only">Films by Joe</h1>
   <button class="peek p-prev" type="button" aria-label="Previous film"><span class="mono num"></span><img alt=""></button>
 
   <div class="slot">
@@ -56,13 +63,13 @@
 
 <div class="dock">
   <span class="sel">Joe. — Photo · Film · Cork</span>
-  <nav><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">Instagram</a><a href="book/">Book</a><button class="theme-btn" type="button" data-theme-toggle>Light</button></nav>
+  <nav><button class="theme-btn sound-btn" type="button" data-sound aria-pressed="false">Sound off</button><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">Instagram</a><a href="book/">Book</a><button class="theme-btn" type="button" data-theme-toggle>Light</button></nav>
 </div>
 <span class="cross bl" aria-hidden="true"></span><span class="cross br" aria-hidden="true"></span>
 
 <div class="player" role="dialog" aria-modal="true" aria-label="Film player">
-  <button class="lb-btn lb-close" aria-label="Close">&#10005;</button>
-  <div class="player-box"></div>
+  <button class="player-close mono lb-close" type="button" aria-label="Close player">Close</button>
+  <div class="player-wrap"><div class="player-box"></div><p class="player-cap mono"></p></div>
 </div>
 
 <!-- Films: one object per film. `video` plays on the site; `preview` is a short silent loop for the carousel. -->

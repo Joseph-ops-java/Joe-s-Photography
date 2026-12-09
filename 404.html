@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<base href="/Joe-s-Photography/">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("joe-theme")||"dark"}catch(e){document.documentElement.dataset.theme="dark"}</script>
+<title>Lost — Joe</title>
+<meta name="description" content="Page not found.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="styles.css">
+<style>
+.lost{min-height:100svh;display:grid;align-content:center;gap:24px;padding:calc(var(--top) + 20px) var(--pad) 80px}
+.lost .num{margin-bottom:clamp(10px,2vw,26px)}
+.lost h1{font-weight:500;font-size:clamp(4rem,16vw,15rem);line-height:.86;letter-spacing:-.07em}
+.lost p{max-width:36ch;color:var(--ink-2)}
+.lost .row{display:flex;flex-wrap:wrap;gap:12px}
+</style>
+</head>
+<body id="top">
+<div class="loader" aria-hidden="true"><span class="sel"><img src="logo/joe-mark-dark.svg" alt=""></span></div>
+<nav class="nav">
+  <div class="nav-links"><a href="index.html">Index</a> <a href="film.html">Film</a> <a href="about.html">About</a> <a href="studio.html">Studio</a> <a href="book/">Book</a></div>
+  <a class="brand" href="index.html" aria-label="Joe — home"><img class="logo-dark" src="logo/joe-mark-dark.svg" width="34" height="34" alt=""><img class="logo-light" src="logo/joe-mark-light.svg" width="34" height="34" alt=""></a>
+  <a class="nav-mail mono sel" href="mailto:agbajamajoe8@gmail.com">agbajamajoe8@gmail.com</a>
+  <span class="nav-loc mono">Cork, IE&nbsp;&nbsp;<b data-clock>--:--</b></span>
+  <span class="nav-handle mono">@joesaw_this&nbsp;&nbsp;<b data-date></b></span>
+</nav>
+<span class="cross tl" aria-hidden="true"></span><span class="cross tr" aria-hidden="true"></span>
+<main class="lost">
+  <span class="mono num">( 404 ) Out of frame</span>
+  <h1><span class="hl">Nothing</span><br>here.</h1>
+  <p>This page didn't make the final cut. Try the work instead.</p>
+  <div class="row"><a class="btn" href="index.html">All work →</a><a class="btn" href="film.html">Watch the films →</a></div>
+</main>
+<script src="script.js"></script>
+</body>
+</html>
