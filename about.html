@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <script>try{document.documentElement.dataset.theme=localStorage.getItem("joe-theme")||"dark"}catch(e){document.documentElement.dataset.theme="dark"}</script>
 <title>About — Joe</title>
-<meta name="description" content="About Joe (Emeka Joseph Agbajama): photographer, filmmaker and part of the OTR team in Cork, working towards directing.">
+<meta name="description" content="About Joe: photographer, filmmaker and part of the OTR team in Cork, working towards directing.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -17,9 +17,11 @@
 .ab-hero h1 .sel{padding:0}
 .ab-hero h1 .hl{padding:0 .06em .03em}
 .ab-hero h1 small{display:block;margin-top:.35em;font-size:.32em;line-height:1.1;letter-spacing:-.03em;color:var(--ink-2)}
-.ab-frame{aspect-ratio:4/5;background:var(--paper-2);border:1px solid var(--line);display:grid;place-items:center;position:relative;overflow:hidden}
-.ab-frame img.mark{width:36%}
-.ab-frame .mono{position:absolute;left:10px;bottom:8px;color:var(--muted)}
+.ab-frame{aspect-ratio:4/5;max-height:76svh;justify-self:end;width:100%;max-width:520px;background:var(--paper-2);border:1px solid var(--line);display:grid;place-items:center;position:relative;overflow:hidden}
+.ab-frame img.photo{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:50% 40%}
+.ab-frame .ab-cap{z-index:2;color:#ecebe6}
+.ab-rec{z-index:2;color:#ecebe6!important;bottom:auto!important}
+.ab-frame .mono{position:absolute;left:10px;bottom:8px}
 .ab-rec{position:absolute;top:10px;left:10px;display:flex;align-items:center;gap:6px;color:var(--ink)}
 .ab-rec::before{content:"";width:7px;height:7px;border-radius:50%;background:#e5484d;animation:rec 1.4s steps(2) infinite}
 @keyframes rec{50%{opacity:0}}
@@ -70,12 +72,12 @@
 <header class="ab-hero">
   <div>
     <span class="mono num" style="display:block;margin-bottom:clamp(14px,2.4vw,30px)">( 1 ) About</span>
-    <h1><span class="hl">Emeka Joseph</span><br>Agbajama.<small>Everyone calls me Joe.</small></h1>
+    <h1>Everyone<br>calls me <span class="hl">Joe.</span><small>Photographer and filmmaker, Cork.</small></h1>
   </div>
   <figure class="ab-frame handles">
     <span class="ab-rec mono">Rec</span>
-    <img class="mark logo-dark" src="logo/joe-mark-dark.svg" alt=""><img class="mark logo-light" src="logo/joe-mark-light.svg" alt="">
-    <span class="mono">Portrait coming soon</span>
+    <img class="photo" src="web/joe.jpg" width="1200" height="1500" alt="Joe on a night bus, lit red" fetchpriority="high">
+    <span class="mono ab-cap">Self-portrait · Night bus</span>
   </figure>
 </header>
 
