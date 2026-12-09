@@ -118,3 +118,23 @@
     startX = null;
   });
 })();
+
+// Dark / light switch (dark by default, remembered per browser)
+(function () {
+  var root = document.documentElement;
+  function label() {
+    var dark = root.dataset.theme !== 'light';
+    document.querySelectorAll('[data-theme-toggle]').forEach(function (b) {
+      b.textContent = dark ? 'Light' : 'Dark';
+      b.setAttribute('aria-label', dark ? 'Switch to light mode' : 'Switch to dark mode');
+    });
+  }
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest && e.target.closest('[data-theme-toggle]');
+    if (!b) return;
+    root.dataset.theme = root.dataset.theme === 'light' ? 'dark' : 'light';
+    try { localStorage.setItem('joe-theme', root.dataset.theme); } catch (err) {}
+    label();
+  });
+  label();
+})();

@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("joe-theme")||"dark"}catch(e){document.documentElement.dataset.theme="dark"}</script>
 <title>Lifestyle — Joe</title>
 <meta name="description" content="Lifestyle photography by Joe, Cork-based photographer.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -15,8 +16,8 @@
 <div class="loader" aria-hidden="true"><span class="sel"><img src="logo/joe-mark-dark.svg" alt=""></span></div>
 
 <nav class="nav">
-  <div class="nav-links"><a href="index.html" aria-current="page">Index</a> <a href="film.html">Film</a> <a href="studio.html">Studio</a> <a href="book/">Book</a></div>
-  <a class="brand" href="index.html" aria-label="Joe — home"><img src="logo/joe-mark-dark.svg" width="34" height="34" alt=""></a>
+  <div class="nav-links"><a href="index.html" aria-current="page">Index</a> <a href="film.html">Film</a> <a href="about.html">About</a> <a href="studio.html">Studio</a> <a href="book/">Book</a></div>
+  <a class="brand" href="index.html" aria-label="Joe — home"><img class="logo-dark" src="logo/joe-mark-dark.svg" width="34" height="34" alt=""><img class="logo-light" src="logo/joe-mark-light.svg" width="34" height="34" alt=""></a>
   <a class="nav-mail mono sel" href="mailto:agbajamajoe8@gmail.com">agbajamajoe8@gmail.com</a>
   <span class="nav-loc mono">Cork, IE&nbsp;&nbsp;<b data-clock>--:--</b></span>
   <span class="nav-handle mono">@joesaw_this&nbsp;&nbsp;<b data-date></b></span>
@@ -68,7 +69,7 @@
 
 <footer class="footer">
   <span class="sel">Joe. — Photo · Film · Cork</span>
-  <nav><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">Instagram</a><a href="mailto:agbajamajoe8@gmail.com">Email</a><a href="book/">Book</a><a href="#top">Top ↑</a></nav>
+  <nav><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">Instagram</a><a href="mailto:agbajamajoe8@gmail.com">Email</a><a href="book/">Book</a><button class="theme-btn" type="button" data-theme-toggle>Light</button><a href="#top">Top ↑</a></nav>
 </footer>
 
 <script src="script.js"></script>
