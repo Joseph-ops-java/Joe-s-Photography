@@ -3,84 +3,75 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Joe — Photography</title>
-<meta name="description" content="Cinematic, lifestyle and portrait photography by Joe.">
+<title>Joe — Photo · Film · Cork</title>
+<meta name="description" content="Joe is a photographer and filmmaker in Cork, Ireland. Nightlife, events, portraits and short films.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Joe — Photo · Film · Cork">
+<meta property="og:description" content="Photographer and filmmaker in Cork. Nights out, events, portraits and short films.">
+<meta property="og:url" content="https://joseph-ops-java.github.io/Joe-s-Photography/">
+<meta property="og:image" content="https://joseph-ops-java.github.io/Joe-s-Photography/book/img/og.jpg">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@300;400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body id="top">
-
+<div class="loader" aria-hidden="true"><span class="sel"><img src="logo/joe-mark-dark.svg" alt=""></span></div>
 <nav class="nav">
-  <a class="brand" href="index.html">Joe<em>.</em></a>
-  <div class="nav-links">
-    <a href="index.html#work">Photos</a>
-    <a href="film.html">Film</a>
-    <a href="book/">Book</a>
-  </div>
+  <div class="nav-links"><a href="index.html" aria-current="page">Index</a> <a href="film.html">Film</a> <a href="studio.html">Studio</a> <a href="book/">Book</a></div>
+  <a class="brand" href="index.html" aria-label="Joe — home"><img src="logo/joe-mark-dark.svg" width="34" height="34" alt=""></a>
+  <a class="nav-mail mono sel" href="mailto:agbajamajoe8@gmail.com">agbajamajoe8@gmail.com</a>
+  <span class="nav-loc mono">Cork, IE&nbsp;&nbsp;<b data-clock>--:--</b></span>
+  <span class="nav-handle mono">@joesaw_this&nbsp;&nbsp;<b data-date></b></span>
 </nav>
+<span class="cross tl" aria-hidden="true"></span><span class="cross tr" aria-hidden="true"></span>
 
 <header class="hero">
-  <div class="hero-bg"><img src="web/028.jpg" alt="" fetchpriority="high"></div>
   <div>
-    <span class="eyebrow">Photography · Cork, Ireland</span>
-    <h1>Cinematic<br><em>Visuals</em></h1>
-    <p>Cork-based photographer working across urban cinematic, lifestyle and portrait photography.</p>
+    <span class="mono num">( 0 ) Photo · Film — Cork, Ireland</span>
+    <h1><span class="sel"><span class="hl">Cinematic</span></span><br>visuals,<br>after dark.</h1>
   </div>
-  <span class="scroll-cue" aria-hidden="true">Scroll</span>
+  <div class="hero-side">
+    <figure class="handles"><img src="web/028.jpg" alt="Street at night in Cork, photographed by Joe" fetchpriority="high"></figure>
+    <div class="hero-meta mono"><span class="muted">( 1 ) About</span><a class="sel" href="studio.html">More →</a></div>
+    <p>I'm Joe, a photographer and filmmaker in Cork. I shoot nights out, gigs and the people in them, then cut them into short films.</p>
+  </div>
 </header>
 
 <main>
-  <section class="section" id="work">
+  <section class="section" id="work" style="padding-top:0">
     <div class="section-head">
-      <h2>Selected <em>work</em></h2>
-      <span>Four collections</span>
+      <h2>all <em>work</em><sup>(8)</sup></h2>
+      <span>Photo collections + films</span>
     </div>
-    <div class="cards">
-    <a class="card reveal" href="cinematic.html">
-      <img src="web/046.jpg" alt="Cinematic collection" loading="lazy" style="object-position:50% 50%">
-      <div class="card-info">
-        <div><small>01 · 07 frames</small><h3>Cinematic</h3></div>
-        <span class="arrow" aria-hidden="true">→</span>
-      </div>
-    </a>
-    <a class="card reveal" href="lifestyle.html">
-      <img src="web/031.jpg" alt="Lifestyle collection" loading="lazy" style="object-position:50% 50%">
-      <div class="card-info">
-        <div><small>02 · 06 frames</small><h3>Lifestyle</h3></div>
-        <span class="arrow" aria-hidden="true">→</span>
-      </div>
-    </a>
-    <a class="card reveal" href="portraits.html">
-      <img src="web/062.jpg" alt="Portraits collection" loading="lazy" style="object-position:38% 50%">
-      <div class="card-info">
-        <div><small>03 · 02 frames</small><h3>Portraits</h3></div>
-        <span class="arrow" aria-hidden="true">→</span>
-      </div>
-    </a>
-    <a class="card reveal" href="otr.html">
-      <img src="web/otr-139.jpg" alt="OTR collection" loading="lazy" style="object-position:50% 50%">
-      <div class="card-info">
-        <div><small>04 · 15 frames</small><h3>OTR</h3></div>
-        <span class="arrow" aria-hidden="true">→</span>
-      </div>
-    </a>
-    </div>
+    <ul class="work-list">
+      <li><a href="cinematic.html" data-img="web/046.jpg"><span class="num">( 1 )</span><span class="t">Cinematic</span><span class="c">Photography</span><span class="d c">Streets after dark</span><img class="thumb" src="web/046.jpg" alt="" loading="lazy"><span>07 frames</span></a></li>
+      <li><a href="lifestyle.html" data-img="web/031.jpg"><span class="num">( 2 )</span><span class="t">Lifestyle</span><span class="c">Photography</span><span class="d c">Unposed and close</span><img class="thumb" src="web/031.jpg" alt="" loading="lazy"><span>06 frames</span></a></li>
+      <li><a href="portraits.html" data-img="web/062.jpg"><span class="num">( 3 )</span><span class="t">Portraits</span><span class="c">Photography</span><span class="d c">Faces, available light</span><img class="thumb" src="web/062.jpg" alt="" loading="lazy"><span>02 frames</span></a></li>
+      <li><a href="otr.html" data-img="web/otr-139.jpg"><span class="num">( 4 )</span><span class="t">OTR</span><span class="c">Event photography</span><span class="d c">Off The Record, Cork</span><img class="thumb" src="web/otr-139.jpg" alt="" loading="lazy"><span>15 frames</span></a></li>
+      <li><a href="film.html#1" data-img="web/film/aftrs.jpg"><span class="num">( 5 )</span><span class="t">AFTRS</span><span class="c">Film</span><span class="d c">Shot + Edit · 0:30</span><img class="thumb" src="web/film/aftrs.jpg" alt="" loading="lazy"><span>2026</span></a></li>
+      <li><a href="film.html#2" data-img="web/film/back-outside.jpg"><span class="num">( 6 )</span><span class="t">Back Outside II</span><span class="c">Film</span><span class="d c">Shot + Edit · Waterford · 0:32</span><img class="thumb" src="web/film/back-outside.jpg" alt="" loading="lazy"><span>2026</span></a></li>
+      <li><a href="film.html#3" data-img="web/film/back-outside-extended.jpg"><span class="num">( 7 )</span><span class="t">Back Outside II — Full</span><span class="c">Film</span><span class="d c">Shot + Edit · Waterford · 0:51</span><img class="thumb" src="web/film/back-outside-extended.jpg" alt="" loading="lazy"><span>2026</span></a></li>
+      <li><a href="film.html#4" data-img="web/film/games-night.jpg"><span class="num">( 8 )</span><span class="t">Games Night</span><span class="c">Film</span><span class="d c">Shot + Edit · 1:16</span><img class="thumb" src="web/film/games-night.jpg" alt="" loading="lazy"><span>2026</span></a></li>
+    </ul>
   </section>
 
-  <section class="section" style="padding-top:0">
-    <p class="statement reveal">Photographs made <em>after dark</em> — street light, real moments and the people in them.</p>
-    <div class="statement-meta reveal">
-      <span>Urban cinematic</span><span>Lifestyle</span><span>Portraits</span><span>Nightlife</span>
+  <section class="cta">
+    <div>
+      <span class="mono" style="color:var(--accent)">( 2 ) Bookings</span>
+      <h2>Got a night<br>coming up?</h2>
     </div>
+    <a class="btn" href="book/">Check your date →</a>
   </section>
 </main>
 
+<div class="peek-img" aria-hidden="true"><img alt=""></div>
+
 <footer class="footer">
-  <span>© 2026 Joe · Cork, Ireland</span>
-  <a href="#top">Back to top ↑</a>
+  <span class="sel">Joe. — Photo · Film · Cork</span>
+  <nav><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">Instagram</a><a href="mailto:agbajamajoe8@gmail.com">Email</a><a href="book/">Book</a><a href="#top">Top ↑</a></nav>
 </footer>
 
 <script src="script.js"></script>

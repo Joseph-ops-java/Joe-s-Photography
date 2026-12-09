@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Studio — Joe</title>
+<meta name="description" content="About Joe: photographer and filmmaker in Cork. Event photos, recap reels and brand films.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="styles.css">
+<style>
+.st-top{background:var(--accent);padding:calc(var(--top) + clamp(40px,8vh,90px)) var(--pad) clamp(50px,8vw,90px);display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:clamp(24px,4vw,60px);align-items:end}
+.st-top h1{font-weight:500;font-size:clamp(3.4rem,10vw,9.6rem);line-height:.98;letter-spacing:-.06em}
+.st-top h1 .sel{padding:0}
+.st-top h1 .hl-paper{padding:0 .06em .03em}
+.st-top p{font-size:clamp(1.05rem,1.6vw,1.3rem);line-height:1.35;letter-spacing:-.01em;max-width:34ch}
+.st-top .num{color:var(--ink)}
+.st-body{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:clamp(30px,5vw,80px);padding:clamp(50px,8vw,110px) var(--pad)}
+.st-name{font-weight:500;font-size:clamp(3rem,8.4vw,8rem);line-height:.9;letter-spacing:-.06em}
+.st-name .sel{padding:0;--h:var(--ink)}
+.st-name .hl{padding:0 .06em .03em}
+.st-arrow{display:inline-block;transition:transform .4s}
+.st-name a:hover .st-arrow{transform:translateX(.12em)}
+.st-portrait{aspect-ratio:4/5;background:var(--ink);display:grid;place-items:center;max-width:460px}
+.st-portrait img{width:100%;height:100%;object-fit:cover}
+.st-portrait .mark{width:38%;height:auto}
+.st-cols{display:grid;grid-template-columns:1fr 1fr;gap:clamp(20px,3vw,40px);margin-top:28px;max-width:560px}
+.st-cols h2{font-family:var(--mono);font-size:.68rem;font-weight:400;text-transform:uppercase;color:var(--muted);margin-bottom:12px}
+.st-cols ul{list-style:none;display:grid;gap:6px;font-family:var(--mono);font-size:.74rem;text-transform:uppercase}
+.st-cols li{display:flex;gap:8px}
+.st-cols .sq li::before{content:"";flex:none;width:7px;height:7px;margin-top:.45em;background:var(--accent)}
+.st-cols a:hover{background:var(--accent)}
+.st-quote{padding:0 var(--pad) clamp(40px,6vw,80px)}
+.st-quote p{max-width:22ch;font-weight:500;font-size:clamp(2rem,5vw,4.4rem);line-height:.98;letter-spacing:-.05em}
+.st-page .nav{background:none}
+@media (max-width:900px){
+  .st-top,.st-body{grid-template-columns:1fr}
+  .st-portrait{max-width:none}
+}
+</style>
+</head>
+<body id="top" class="st-page">
+<div class="loader" aria-hidden="true"><span class="sel"><img src="logo/joe-mark-dark.svg" alt=""></span></div>
+<nav class="nav">
+  <div class="nav-links"><a href="index.html">Index</a> <a href="film.html">Film</a> <a href="studio.html" aria-current="page">Studio</a> <a href="book/">Book</a></div>
+  <a class="brand" href="index.html" aria-label="Joe — home"><img src="logo/joe-mark-dark.svg" width="34" height="34" alt=""></a>
+  <a class="nav-mail mono sel" href="mailto:agbajamajoe8@gmail.com">agbajamajoe8@gmail.com</a>
+  <span class="nav-loc mono">Cork, IE&nbsp;&nbsp;<b data-clock>--:--</b></span>
+  <span class="nav-handle mono">@joesaw_this&nbsp;&nbsp;<b data-date></b></span>
+</nav>
+<span class="cross tl" aria-hidden="true"></span><span class="cross tr" aria-hidden="true"></span>
+
+<header class="st-top">
+  <div>
+    <span class="mono num">( 1 ) Studio</span>
+    <h1><span class="sel"><span class="hl-paper">Photographer</span></span><br>&amp; filmmaker</h1>
+  </div>
+  <div>
+    <span class="mono num">( 1 ) About</span>
+    <p>I'm Joe. I photograph and film nights out, gigs and the people in them around Cork, then cut them into short films with their own grade and original music. Let's make something.</p>
+  </div>
+</header>
+
+<main>
+  <section class="st-body dots">
+    <div>
+      <p class="st-name"><span class="sel"><span class="hl">joesaw_this</span></span><br><a href="book/">cork<span class="st-arrow">→</span></a></p>
+    </div>
+    <div>
+      <figure class="st-portrait handles"><img class="mark" src="logo/joe-mark-light.svg" alt="Joe's logo"></figure>
+      <div class="st-cols">
+        <div>
+          <h2>( 2 ) Services</h2>
+          <ul class="sq">
+            <li>Event &amp; nightlife photos</li>
+            <li>Recap reels</li>
+            <li>Full-night coverage</li>
+            <li>Brand &amp; product reels</li>
+            <li>Edit &amp; colour grade</li>
+          </ul>
+        </div>
+        <div>
+          <h2>( 3 ) Contact</h2>
+          <ul>
+            <li><a href="mailto:agbajamajoe8@gmail.com">agbajamajoe8@gmail.com</a></li>
+            <li><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">@joesaw_this</a></li>
+            <li>Cork, Ireland</li>
+            <li><a href="book/">Prices from €150 →</a></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="st-quote">
+    <span class="mono num">( 4 ) Worked with</span>
+    <p style="margin-top:14px">OTR — Off The Record, Jazz The OTR Way, Back Outside.</p>
+  </section>
+</main>
+
+<a class="next" href="book/">
+  <span class="eyebrow">( 5 ) Bookings</span>
+  <h2>Book a night →</h2>
+</a>
+
+<footer class="footer">
+  <span class="sel">Joe. — Photo · Film · Cork</span>
+  <nav><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">Instagram</a><a href="mailto:agbajamajoe8@gmail.com">Email</a><a href="book/">Book</a><a href="#top">Top ↑</a></nav>
+</footer>
+
+<script src="script.js"></script>
+</body>
+</html>

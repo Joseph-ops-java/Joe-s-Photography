@@ -8,29 +8,22 @@
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@300;400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="styles.css">
 <link rel="stylesheet" href="film.css">
 </head>
 <body class="film-page">
+<div class="loader" aria-hidden="true"><span class="sel"><img src="logo/joe-mark-dark.svg" alt=""></span></div>
 
-<div class="loader" aria-hidden="true"><img src="logo/joe-mark-light.svg" alt="" width="96" height="96"></div>
 
-<nav class="nav scrolled">
-  <a class="brand" href="index.html">Joe<em>.</em></a>
-  <div class="nav-links">
-    <a href="index.html#work">Photos</a>
-    <a href="film.html" aria-current="page">Film</a>
-    <a href="book/">Book</a>
-  </div>
+<nav class="nav">
+  <div class="nav-links"><a href="index.html">Index</a> <a href="film.html" aria-current="page">Film</a> <a href="studio.html">Studio</a> <a href="book/">Book</a></div>
+  <a class="brand" href="index.html" aria-label="Joe — home"><img src="logo/joe-mark-dark.svg" width="34" height="34" alt=""></a>
+  <a class="nav-mail mono sel" href="mailto:agbajamajoe8@gmail.com">agbajamajoe8@gmail.com</a>
+  <span class="nav-loc mono">Cork, IE&nbsp;&nbsp;<b data-clock>--:--</b></span>
+  <span class="nav-handle mono">@joesaw_this&nbsp;&nbsp;<b data-date></b></span>
 </nav>
-
-<div class="meta-bar mono" aria-hidden="true">
-  <span>Cork, IE&nbsp;&nbsp;<b id="clock">--:--</b></span>
-  <span>@joesaw_this&nbsp;&nbsp;<b id="today"></b></span>
-</div>
 <span class="cross tl" aria-hidden="true"></span><span class="cross tr" aria-hidden="true"></span>
-<span class="cross bl" aria-hidden="true"></span><span class="cross br" aria-hidden="true"></span>
 
 <main class="stage" aria-roledescription="carousel" aria-label="Films">
   <button class="peek p-prev" type="button" aria-label="Previous film"><span class="mono num"></span><img alt=""></button>
@@ -41,9 +34,8 @@
       <span class="tag mono"></span>
     </div>
 
-    <button class="frame" type="button" aria-label="Play film">
-      <i class="h h1"></i><i class="h h2"></i>
-      <img class="poster" alt="">
+    <button class="frame handles" type="button" aria-label="Play film">
+      <img class="poster" alt=""><video class="pv" muted loop playsinline preload="none" aria-hidden="true"></video>
       <span class="play mono">Play ▸</span>
     </button>
 
@@ -51,6 +43,7 @@
       <div class="wire mono">
         <i></i><i></i><i></i><i></i>
         <span class="year"></span>
+        <span class="len muted"></span>
         <span class="role"></span>
       </div>
       <p class="note"></p>
@@ -60,31 +53,35 @@
   <button class="peek p-next" type="button" aria-label="Next film"><span class="mono num"></span><img alt=""></button>
 </main>
 
-<footer class="film-foot mono">
-  <span>Joe. — Photo · Film</span>
-  <span><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">Instagram</a></span>
-</footer>
+<div class="dock">
+  <span class="sel">Joe. — Photo · Film · Cork</span>
+  <nav><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">Instagram</a><a href="book/">Book</a></nav>
+</div>
+<span class="cross bl" aria-hidden="true"></span><span class="cross br" aria-hidden="true"></span>
 
 <div class="player" role="dialog" aria-modal="true" aria-label="Film player">
   <button class="lb-btn lb-close" aria-label="Close">&#10005;</button>
   <div class="player-box"></div>
 </div>
 
-<!-- Films: add one object per film. `video` (an .mp4 in the repo) is used if present,
-     otherwise the Instagram reel is embedded. -->
+<!-- Films: one object per film. `video` plays on the site; `preview` is a short silent loop for the carousel. -->
 <script>
 window.FILMS = [
-  { title: "AFTRS", year: "2026", role: "Shot + Edit", date: "28.11",
-    note: "Birthday night, 28 November.",
-    poster: "web/film/aftrs.jpg", ar: 1.7778, reel: "DgdQfdBy2w_" },
-  { title: "Back Outside II", year: "2026", role: "Shot + Edit", date: "Waterford",
+  { title: "AFTRS", year: "2026", date: "28.11", role: "Shot + Edit", length: "0:30",
+    note: "Saturday 28 November. One night, start to finish.",
+    poster: "web/film/aftrs.jpg", preview: "film/aftrs-preview.mp4", video: "film/aftrs.mp4", reel: "DgdQfdBy2w_" },
+  { title: "Back Outside II", year: "2026", date: "Waterford", role: "Shot + Edit", length: "0:32",
     note: "Some nights you don't hear about. You had to be there. The Reg, Waterford.",
-    poster: "web/film/back-outside.jpg", ar: 1.7778, reel: "DgLKFijNiVn" },
-  { title: "Games Night", year: "2026", role: "Shot + Edit", date: "17.11",
+    poster: "web/film/back-outside.jpg", preview: "film/back-outside-preview.mp4", video: "film/back-outside.mp4", reel: "DgLKFijNiVn" },
+  { title: "Back Outside II — Full", year: "2026", date: "Waterford", role: "Shot + Edit", length: "0:51",
+    note: "The longer cut: the bus down, the hotel and the night at The Reg.",
+    poster: "web/film/back-outside-extended.jpg", preview: "film/back-outside-extended-preview.mp4", video: "film/back-outside-extended.mp4" },
+  { title: "Games Night", year: "2026", date: "17.11", role: "Shot + Edit", length: "1:16",
     note: "Games night.",
-    poster: "web/film/games-night.jpg", ar: 1.7778, reel: "Df2P9ZhNGLR" }
+    poster: "web/film/games-night.jpg", preview: "film/games-night-preview.mp4", video: "film/games-night.mp4", reel: "Df2P9ZhNGLR" }
 ];
 </script>
+<script src="script.js"></script>
 <script src="film.js"></script>
 </body>
 </html>

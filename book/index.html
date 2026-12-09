@@ -15,13 +15,13 @@
 <meta name="twitter:card" content="summary_large_image">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@300;400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../styles.css">
 <style>
 /* Booking page: built on the portfolio's styles.css, nothing new to learn. */
 [hidden] { display: none !important; }
-html { color-scheme: dark; }
+html { color-scheme: light; }
 
 .bk-intro { display: grid; gap: clamp(32px, 5vw, 72px); padding: 0 var(--pad); align-items: start; }
 @media (min-width: 900px) { .bk-intro { grid-template-columns: minmax(0, 1fr) minmax(0, 380px); } }
@@ -30,8 +30,8 @@ html { color-scheme: dark; }
 .bk-video figcaption { margin-top: 12px; font-size: .68rem; letter-spacing: .22em; text-transform: uppercase; color: var(--muted); }
 .bk-text { max-width: 640px; padding-top: clamp(0px, 2vw, 20px); }
 .bk-lead { font-family: var(--serif); font-size: clamp(1.75rem, 3.4vw, 2.7rem); line-height: 1.14; letter-spacing: -.01em; }
-.bk-text p + p { margin-top: 18px; color: #cfc8bd; max-width: 52ch; }
-.bk-jump { display: inline-block; margin-top: 30px; padding-bottom: 6px; border-bottom: 1px solid var(--accent); font-size: .72rem; letter-spacing: .2em; text-transform: uppercase; transition: color .3s; }
+.bk-text p + p { margin-top: 18px; color: var(--ink-2); max-width: 52ch; }
+.bk-jump { display: inline-block; margin-top: 30px; padding-bottom: 4px; border-bottom: 1px solid var(--ink); font-family: var(--mono); font-size: .72rem; letter-spacing: .02em; text-transform: uppercase; transition: color .3s; }
 .bk-jump:hover { color: var(--accent); }
 
 .bk-prices { list-style: none; }
@@ -39,19 +39,19 @@ html { color-scheme: dark; }
 .bk-prices li:first-child { padding-top: 4px; }
 .bk-prices h3, .bk-price { font-family: var(--serif); font-weight: 400; font-size: clamp(1.7rem, 3vw, 2.4rem); line-height: 1.05; }
 .bk-price { grid-column: 2; grid-row: 1; font-variant-numeric: tabular-nums; }
-.bk-prices p { grid-column: 1 / -1; margin-top: 10px; max-width: 58ch; color: #cfc8bd; }
-.bk-when { grid-column: 1 / -1; margin-top: 10px; font-size: .68rem; letter-spacing: .22em; text-transform: uppercase; color: var(--accent); }
+.bk-prices p { grid-column: 1 / -1; margin-top: 10px; max-width: 58ch; color: var(--ink-2); }
+.bk-when { grid-column: 1 / -1; justify-self: start; margin-top: 12px; padding: 2px 6px; font-family: var(--mono); font-size: .66rem; letter-spacing: .02em; text-transform: uppercase; background: var(--accent); color: var(--ink); }
 
 .bk-small { display: grid; gap: 36px; margin-top: clamp(40px, 6vw, 64px); }
 @media (min-width: 900px) { .bk-small { grid-template-columns: 1fr 1fr; gap: 72px; } }
 .bk-small h3 { margin-bottom: 14px; font-size: .7rem; font-weight: 400; letter-spacing: .26em; text-transform: uppercase; color: var(--muted); }
-.bk-small ul { list-style: none; display: grid; gap: 12px; color: #cfc8bd; }
+.bk-small ul { list-style: none; display: grid; gap: 12px; color: var(--ink-2); }
 .bk-addons li { display: flex; justify-content: space-between; gap: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
 .bk-addons span { color: var(--ink); font-variant-numeric: tabular-nums; }
 
 .bk-book { display: grid; gap: clamp(28px, 4vw, 64px); }
 @media (min-width: 900px) { .bk-book { grid-template-columns: minmax(0, .75fr) minmax(0, 1.25fr); } }
-.bk-aside p { max-width: 38ch; color: #cfc8bd; }
+.bk-aside p { max-width: 38ch; color: var(--ink-2); }
 .bk-aside p + p { margin-top: 16px; }
 .bk-aside a { border-bottom: 1px solid var(--accent); }
 .bk-aside a:hover { color: var(--accent); }
@@ -59,10 +59,10 @@ html { color-scheme: dark; }
 .bk-row { display: grid; gap: 18px; }
 @media (min-width: 560px) { .bk-row { grid-template-columns: 1fr 1fr; } }
 .bk-field { display: grid; gap: 8px; font-size: .9rem; font-weight: 400; color: var(--muted); }
-.bk-field i { font-style: normal; color: #6f685f; }
+.bk-field i { font-style: normal; color: var(--muted); }
 .bk-field input, .bk-field select, .bk-field textarea {
   width: 100%; min-height: 50px; padding: 12px 14px;
-  border: 1px solid var(--line); border-radius: 4px; background: var(--bg-soft);
+  border: 1px solid var(--line); border-radius: 0; background: var(--bg-soft);
   color: var(--ink); font: 400 1rem/1.4 var(--sans);
   transition: border-color .25s;
 }
@@ -72,32 +72,36 @@ html { color-scheme: dark; }
   background: var(--bg-soft) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%239a9288' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 16px center;
 }
 .bk-field input:focus, .bk-field select:focus, .bk-field textarea:focus { outline: none; border-color: var(--accent); }
-.bk-field [aria-invalid="true"] { border-color: #e0725f; }
-.bk-error { color: #f0907e; }
-.bk-send { justify-self: start; min-height: 52px; padding: 0 28px; border: 0; border-radius: 4px; background: var(--accent); color: #140d05; font: 500 1rem var(--sans); cursor: pointer; transition: background .3s; }
-.bk-send:hover { background: #f0b06c; }
+.bk-field [aria-invalid="true"] { border-color: #b4412b; }
+.bk-error { color: #b4412b; }
+.bk-send { justify-self: start; min-height: 52px; padding: 0 28px; border: 0; border-radius: 0; background: var(--accent); color: var(--ink); font: 500 1rem var(--sans); cursor: pointer; transition: background .3s; }
+.bk-send:hover { background: var(--ink); color: var(--paper); }
 .bk-note { font-size: .9rem; color: var(--muted); }
 .bk-done { padding: 18px 20px; border: 1px solid var(--line); border-left: 2px solid var(--accent); background: var(--bg-soft); color: var(--ink); }
 .bk-done a { border-bottom: 1px solid var(--accent); }
 
-.page-head p b.bk-from { font-size: 2.4rem; }
+.bk-lead { font-weight: 500; letter-spacing: -.035em; line-height: 1.05; }
+.bk-prices h3, .bk-price { font-weight: 500 !important; letter-spacing: -.04em; }
+.bk-small h3 { font-family: var(--mono); letter-spacing: .02em !important; }
+.page-head p b.bk-from { font-family: var(--grot); font-size: 2.6rem; font-weight: 500; letter-spacing: -.04em; text-transform: none; color: var(--ink); }
 </style>
 </head>
 <body id="top">
+<div class="loader" aria-hidden="true"><span class="sel"><img src="../logo/joe-mark-dark.svg" alt=""></span></div>
 
 <nav class="nav">
-  <a class="brand" href="../index.html">Joe<em>.</em></a>
-  <div class="nav-links">
-    <a href="../index.html#work">Photos</a>
-    <a href="../film.html">Film</a>
-    <a href="./" aria-current="page">Book</a>
-  </div>
+  <div class="nav-links"><a href="../index.html">Index</a> <a href="../film.html">Film</a> <a href="../studio.html">Studio</a> <a href="./" aria-current="page">Book</a></div>
+  <a class="brand" href="../index.html" aria-label="Joe — home"><img src="../logo/joe-mark-dark.svg" width="34" height="34" alt=""></a>
+  <a class="nav-mail mono sel" href="mailto:agbajamajoe8@gmail.com">agbajamajoe8@gmail.com</a>
+  <span class="nav-loc mono">Cork, IE&nbsp;&nbsp;<b data-clock>--:--</b></span>
+  <span class="nav-handle mono">@joesaw_this&nbsp;&nbsp;<b data-date></b></span>
 </nav>
+<span class="cross tl" aria-hidden="true"></span><span class="cross tr" aria-hidden="true"></span>
 
 <header class="page-head">
   <div>
-    <span class="eyebrow">Events · Cork</span>
-    <h1>Book<em>ings</em></h1>
+    <span class="mono num">( 4 ) Events · Cork</span>
+    <h1><span class="hl">Book</span> a night</h1>
   </div>
   <p><b class="bk-from">from €150</b>Photos and recap videos for nights out, gigs, launches and society events.</p>
 </header>
@@ -212,16 +216,17 @@ html { color-scheme: dark; }
   </section>
 </main>
 
-<a class="next" href="../cinematic.html">
-  <span class="eyebrow">See the photography</span>
-  <h2>Cinematic →</h2>
+<a class="next" href="../index.html#work">
+  <span class="eyebrow">See the work</span>
+  <h2>All work →</h2>
 </a>
 
 <footer class="footer">
-  <span>© 2026 Joe · Cork, Ireland</span>
-  <a href="#top">Back to top ↑</a>
+  <span class="sel">Joe. — Photo · Film · Cork</span>
+  <nav><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">Instagram</a><a href="mailto:agbajamajoe8@gmail.com">Email</a><a href="../book/">Book</a><a href="#top">Top ↑</a></nav>
 </footer>
 
+<script src="../script.js"></script>
 <script>
 (function () {
   var EMAIL = "agbajamajoe8@gmail.com";

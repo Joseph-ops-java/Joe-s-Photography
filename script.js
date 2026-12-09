@@ -1,9 +1,36 @@
 (function () {
-  // Nav background once the page is scrolled
-  var nav = document.querySelector('.nav');
-  function onScroll() { if (nav) nav.classList.toggle('scrolled', window.scrollY > 30); }
-  onScroll();
-  window.addEventListener('scroll', onScroll, { passive: true });
+  // Live Cork clock + date in the top bar
+  function tick() {
+    var now = new Date();
+    var t = now.toLocaleTimeString('en-IE', { timeZone: 'Europe/Dublin', hour: '2-digit', minute: '2-digit' });
+    var d = now.toLocaleDateString('en-IE', { timeZone: 'Europe/Dublin', day: '2-digit', month: '2-digit', year: 'numeric' }).replace(/\//g, '.');
+    document.querySelectorAll('[data-clock]').forEach(function (el) { el.textContent = t; });
+    document.querySelectorAll('[data-date]').forEach(function (el) { el.textContent = d; });
+  }
+  tick(); setInterval(tick, 15000);
+
+  // Loader: once per visit
+  var loader = document.querySelector('.loader');
+  if (loader) {
+    var seen = false;
+    try { seen = sessionStorage.getItem('joe-loaded') === '1'; sessionStorage.setItem('joe-loaded', '1'); } catch (e) {}
+    if (seen) loader.remove();
+    else window.addEventListener('load', function () {
+      setTimeout(function () { loader.classList.add('done'); setTimeout(function () { loader.remove(); }, 900); }, 700);
+    });
+  }
+
+  // Index list: image follows the cursor
+  var peek = document.querySelector('.peek-img');
+  if (peek && window.matchMedia('(hover:hover)').matches) {
+    var pimg = peek.querySelector('img'), x = 0, y = 0, px = 0, py = 0, raf = null;
+    function loop() { px += (x - px) * .18; py += (y - py) * .18; peek.style.transform = 'translate(' + (px + 24) + 'px,' + (py - 80) + 'px)'; raf = requestAnimationFrame(loop); }
+    document.querySelectorAll('.work-list a').forEach(function (a) {
+      a.addEventListener('mouseenter', function () { pimg.src = a.dataset.img; peek.classList.add('on'); if (!raf) loop(); });
+      a.addEventListener('mouseleave', function () { peek.classList.remove('on'); });
+    });
+    window.addEventListener('mousemove', function (e) { x = e.clientX; y = e.clientY; }, { passive: true });
+  }
 
   // Reveal on scroll
   var items = document.querySelectorAll('.reveal');

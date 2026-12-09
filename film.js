@@ -2,32 +2,33 @@
   var films = window.FILMS || [];
   if (!films.length) return;
   var $ = function (s) { return document.querySelector(s); };
-  var stage = $('.stage'), frame = $('.frame'), poster = $('.poster');
+  var stage = $('.stage'), frame = $('.frame'), poster = $('.poster'), pv = $('.pv');
   var prev = $('.peek.p-prev'), next = $('.peek.p-next');
   var player = $('.player'), box = $('.player-box');
   var i = 0, busy = false;
   function pad(n) { return (n < 10 ? '0' : '') + n; }
 
-  // live Cork clock + date
-  function tick() {
-    var now = new Date();
-    var t = now.toLocaleTimeString('en-IE', { timeZone: 'Europe/Dublin', hour: '2-digit', minute: '2-digit' });
-    var d = now.toLocaleDateString('en-IE', { timeZone: 'Europe/Dublin', day: '2-digit', month: '2-digit', year: 'numeric' });
-    $('#clock').textContent = t; $('#today').textContent = d.replace(/\//g, '.');
-  }
-  tick(); setInterval(tick, 15000);
+  // start on the film named in the link (film.html#2)
+  var h = parseInt(location.hash.slice(1), 10);
+  if (h >= 1 && h <= films.length) i = h - 1;
 
   function peek(el, k) {
     if (k < 0 || k >= films.length) { el.hidden = true; return; }
     el.hidden = false;
     el.querySelector('.num').textContent = '( ' + (k + 1) + ' )';
-    el.querySelector('img').src = films[k].poster;
+    el.querySelector('img').src = films[k].poster; el.setAttribute('aria-label', (k < i ? 'Previous: ' : 'Next: ') + films[k].title);
   }
 
   function render() {
     var f = films[i];
     frame.style.setProperty('--ar', f.ar || 1.7778);
     poster.src = f.poster; poster.alt = f.title + ' — still';
+    pv.classList.remove('on');
+    if (f.preview && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      pv.src = f.preview; pv.load();
+      var p = pv.play(); if (p && p.then) p.then(function () { pv.classList.add('on'); }).catch(function () {});
+    }
+    $('.len').textContent = f.length || '';
     frame.setAttribute('aria-label', 'Play ' + f.title);
     $('.count').textContent = pad(i + 1) + '/' + pad(films.length);
     $('.tag').textContent = f.title;
@@ -41,7 +42,7 @@
     if (busy || k < 0 || k >= films.length || k === i) return;
     busy = true; stage.classList.add('swapping');
     setTimeout(function () {
-      i = k; render(); stage.classList.remove('swapping');
+      i = k; render(); history.replaceState(null, '', '#' + (i + 1)); stage.classList.remove('swapping');
       setTimeout(function () { busy = false; }, 350);
     }, 280);
   }
@@ -71,14 +72,15 @@
   var lastFocus = null;
   function open() {
     var f = films[i]; lastFocus = document.activeElement;
-    box.className = 'player-box' + (f.video && (f.ar || 1.7778) > 1 ? ' wide' : '');
+    box.className = 'player-box' + (f.video ? ' wide' : '');
+    pv.pause();
     box.innerHTML = f.video
       ? '<video src="' + f.video + '" controls autoplay playsinline poster="' + f.poster + '"></video>'
       : '<iframe src="https://www.instagram.com/reel/' + f.reel + '/embed" allowfullscreen loading="lazy" title="' + f.title + '"></iframe>';
     player.classList.add('open'); player.querySelector('.lb-close').focus();
   }
   function close() {
-    player.classList.remove('open'); box.innerHTML = '';
+    player.classList.remove('open'); box.innerHTML = ''; pv.play().catch(function () {});
     if (lastFocus) lastFocus.focus();
   }
   frame.addEventListener('click', open);
@@ -86,5 +88,4 @@
   player.addEventListener('click', function (e) { if (e.target === player) close(); });
 
   render();
-  window.addEventListener('load', function () { setTimeout(function () { document.body.classList.add('loaded'); }, 500); });
 })();
