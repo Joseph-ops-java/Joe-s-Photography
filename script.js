@@ -28,7 +28,14 @@
     document.querySelectorAll('.work-list a').forEach(function (a) {
       a.addEventListener('mouseenter', function () {
         pimg.src = a.dataset.img; peek.classList.remove('vid');
-        if (a.dataset.vid && pvid) { pvid.src = a.dataset.vid; pvid.play().then(function () { peek.classList.add('vid'); }).catch(function () {}); }
+        if (a.dataset.vid && pvid) {
+          var soundOn = true; try { soundOn = localStorage.getItem('joe-sound-v2') !== 'off'; } catch (e) {}
+          var active = navigator.userActivation ? navigator.userActivation.hasBeenActive : false;
+          pvid.src = a.dataset.vid; pvid.muted = !(soundOn && active);
+          pvid.play().then(function () { peek.classList.add('vid'); }).catch(function () {
+            pvid.muted = true; pvid.play().then(function () { peek.classList.add('vid'); }).catch(function () {});
+          });
+        }
         peek.classList.add('on'); if (!raf) loop();
       });
       a.addEventListener('mouseleave', function () { peek.classList.remove('on'); if (pvid) pvid.pause(); });

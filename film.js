@@ -5,8 +5,9 @@
   var stage = $('.stage'), frame = $('.frame'), poster = $('.poster'), pv = $('.pv');
   var prev = $('.peek.p-prev'), next = $('.peek.p-next');
   var player = $('.player'), box = $('.player-box');
-  var i = 0, busy = false, sound = false;
-  try { sound = localStorage.getItem('joe-sound') === 'on'; } catch (e) {}
+  // Sound is on by default; a visitor can still mute with the Sound switch
+  var i = 0, busy = false, sound = true;
+  try { sound = localStorage.getItem('joe-sound-v2') !== 'off'; } catch (e) {}
   var soundBtn = $('[data-sound]');
   function pad(n) { return (n < 10 ? '0' : '') + n; }
 
@@ -78,10 +79,26 @@
   function paintSound() { if (soundBtn) { soundBtn.textContent = sound ? 'Sound on' : 'Sound off'; soundBtn.setAttribute('aria-pressed', sound); } }
   if (soundBtn) soundBtn.addEventListener('click', function () {
     sound = !sound; pv.muted = !sound; if (sound) pv.play().catch(function () {});
-    try { localStorage.setItem('joe-sound', sound ? 'on' : 'off'); } catch (e) {}
+    try { localStorage.setItem('joe-sound-v2', sound ? 'on' : 'off'); } catch (e) {}
     paintSound();
+
+  // Browsers only allow sound after the visitor's first tap, click or key press.
+  // Until then the loop plays silently; the first interaction turns the sound on.
+  function wake() {
+    if (sound && pv.muted) { pv.muted = false; pv.play().catch(function () {}); }
+    ['pointerdown', 'keydown', 'touchend'].forEach(function (t) { window.removeEventListener(t, wake, true); });
+  }
+  ['pointerdown', 'keydown', 'touchend'].forEach(function (t) { window.addEventListener(t, wake, true); });
   });
   paintSound();
+
+  // Browsers only allow sound after the visitor's first tap, click or key press.
+  // Until then the loop plays silently; the first interaction turns the sound on.
+  function wake() {
+    if (sound && pv.muted) { pv.muted = false; pv.play().catch(function () {}); }
+    ['pointerdown', 'keydown', 'touchend'].forEach(function (t) { window.removeEventListener(t, wake, true); });
+  }
+  ['pointerdown', 'keydown', 'touchend'].forEach(function (t) { window.addEventListener(t, wake, true); });
 
   // follow links like film.html#3 while already on the page
   window.addEventListener('hashchange', function () {
