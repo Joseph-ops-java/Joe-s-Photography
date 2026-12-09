@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Film — Joe</title>
+<meta name="description" content="Short films and event recaps by Joe, Cork-based photographer and filmmaker.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@300;400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="film.css">
+</head>
+<body class="film-page">
+
+<div class="loader" aria-hidden="true"><img src="logo/joe-mark-light.svg" alt="" width="96" height="96"></div>
+
+<nav class="nav scrolled">
+  <a class="brand" href="index.html">Joe<em>.</em></a>
+  <div class="nav-links">
+    <a href="cinematic.html">Cinematic</a>
+    <a href="lifestyle.html">Lifestyle</a>
+    <a href="portraits.html">Portraits</a>
+    <a href="otr.html">OTR</a>
+    <a href="film.html" aria-current="page">Film</a>
+    <a href="book/">Book</a>
+  </div>
+</nav>
+
+<div class="meta-bar mono" aria-hidden="true">
+  <span>Cork, IE&nbsp;&nbsp;<b id="clock">--:--</b></span>
+  <span>@joesaw_this&nbsp;&nbsp;<b id="today"></b></span>
+</div>
+<span class="cross tl" aria-hidden="true"></span><span class="cross tr" aria-hidden="true"></span>
+<span class="cross bl" aria-hidden="true"></span><span class="cross br" aria-hidden="true"></span>
+
+<main class="stage" aria-roledescription="carousel" aria-label="Films">
+  <button class="peek p-prev" type="button" aria-label="Previous film"><span class="mono num"></span><img alt=""></button>
+
+  <div class="slot">
+    <div class="side left">
+      <span class="mono count"></span>
+      <span class="tag mono"></span>
+    </div>
+
+    <button class="frame" type="button" aria-label="Play film">
+      <i class="h h1"></i><i class="h h2"></i>
+      <img class="poster" alt="">
+      <span class="play mono">Play ▸</span>
+    </button>
+
+    <div class="side right">
+      <div class="wire mono">
+        <i></i><i></i><i></i><i></i>
+        <span class="year"></span>
+        <span class="role"></span>
+      </div>
+      <p class="note"></p>
+    </div>
+  </div>
+
+  <button class="peek p-next" type="button" aria-label="Next film"><span class="mono num"></span><img alt=""></button>
+</main>
+
+<footer class="film-foot mono">
+  <span>Joe. — Photo · Film</span>
+  <span><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">Instagram</a></span>
+</footer>
+
+<div class="player" role="dialog" aria-modal="true" aria-label="Film player">
+  <button class="lb-btn lb-close" aria-label="Close">&#10005;</button>
+  <div class="player-box"></div>
+</div>
+
+<!-- Films: add one object per film. `video` (an .mp4 in the repo) is used if present,
+     otherwise the Instagram reel is embedded. -->
+<script>
+window.FILMS = [
+  { title: "AFTRS", year: "2026", role: "Shot + Edit", date: "28.11",
+    note: "Birthday night, 28 November.",
+    poster: "web/film/aftrs.jpg", ar: 1.7778, reel: "DgdQfdBy2w_" },
+  { title: "Back Outside II", year: "2026", role: "Shot + Edit", date: "Waterford",
+    note: "Some nights you don't hear about. You had to be there. The Reg, Waterford.",
+    poster: "web/film/back-outside.jpg", ar: 1.7778, reel: "DgLKFijNiVn" },
+  { title: "Games Night", year: "2026", role: "Shot + Edit", date: "17.11",
+    note: "Games night.",
+    poster: "web/film/games-night.jpg", ar: 1.7778, reel: "Df2P9ZhNGLR" }
+];
+</script>
+<script src="film.js"></script>
+</body>
+</html>

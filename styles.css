@@ -144,3 +144,11 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;opa
   .reveal{opacity:1;transform:none}
   html{scroll-behavior:auto}
 }
+
+/* small screens: nav links scroll sideways instead of overflowing */
+@media (max-width:560px){
+  .nav{gap:12px}
+  .nav-links{overflow-x:auto;scrollbar-width:none;-webkit-mask-image:linear-gradient(90deg,#000 85%,transparent);mask-image:linear-gradient(90deg,#000 85%,transparent);padding-right:18px}
+  .nav-links::-webkit-scrollbar{display:none}
+  .nav-links a{flex:none}
+}

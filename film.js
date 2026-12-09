@@ -1,0 +1,90 @@
+(function () {
+  var films = window.FILMS || [];
+  if (!films.length) return;
+  var $ = function (s) { return document.querySelector(s); };
+  var stage = $('.stage'), frame = $('.frame'), poster = $('.poster');
+  var prev = $('.peek.p-prev'), next = $('.peek.p-next');
+  var player = $('.player'), box = $('.player-box');
+  var i = 0, busy = false;
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+
+  // live Cork clock + date
+  function tick() {
+    var now = new Date();
+    var t = now.toLocaleTimeString('en-IE', { timeZone: 'Europe/Dublin', hour: '2-digit', minute: '2-digit' });
+    var d = now.toLocaleDateString('en-IE', { timeZone: 'Europe/Dublin', day: '2-digit', month: '2-digit', year: 'numeric' });
+    $('#clock').textContent = t; $('#today').textContent = d.replace(/\//g, '.');
+  }
+  tick(); setInterval(tick, 15000);
+
+  function peek(el, k) {
+    if (k < 0 || k >= films.length) { el.hidden = true; return; }
+    el.hidden = false;
+    el.querySelector('.num').textContent = '( ' + (k + 1) + ' )';
+    el.querySelector('img').src = films[k].poster;
+  }
+
+  function render() {
+    var f = films[i];
+    frame.style.setProperty('--ar', f.ar || 1.7778);
+    poster.src = f.poster; poster.alt = f.title + ' — still';
+    frame.setAttribute('aria-label', 'Play ' + f.title);
+    $('.count').textContent = pad(i + 1) + '/' + pad(films.length);
+    $('.tag').textContent = f.title;
+    $('.year').textContent = f.year + (f.date ? ' · ' + f.date : '');
+    $('.role').textContent = f.role;
+    $('.note').textContent = f.note || '';
+    peek(prev, i - 1); peek(next, i + 1);
+  }
+
+  function go(k) {
+    if (busy || k < 0 || k >= films.length || k === i) return;
+    busy = true; stage.classList.add('swapping');
+    setTimeout(function () {
+      i = k; render(); stage.classList.remove('swapping');
+      setTimeout(function () { busy = false; }, 350);
+    }, 280);
+  }
+
+  // input: wheel, keys, swipe, peeks
+  var wheelLock = 0;
+  window.addEventListener('wheel', function (e) {
+    if (player.classList.contains('open')) return;
+    var now = Date.now(); if (now - wheelLock < 700 || Math.abs(e.deltaY) < 12) return;
+    wheelLock = now; go(i + (e.deltaY > 0 ? 1 : -1));
+  }, { passive: true });
+  document.addEventListener('keydown', function (e) {
+    if (player.classList.contains('open')) { if (e.key === 'Escape') close(); return; }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') go(i + 1);
+    if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') go(i - 1);
+  });
+  var y0 = null;
+  stage.addEventListener('touchstart', function (e) { y0 = e.touches[0].clientY; }, { passive: true });
+  stage.addEventListener('touchend', function (e) {
+    if (y0 === null) return; var dy = y0 - e.changedTouches[0].clientY; y0 = null;
+    if (Math.abs(dy) > 40) go(i + (dy > 0 ? 1 : -1));
+  });
+  prev.addEventListener('click', function () { go(i - 1); });
+  next.addEventListener('click', function () { go(i + 1); });
+
+  // player: local .mp4 if given, otherwise the Instagram reel embed
+  var lastFocus = null;
+  function open() {
+    var f = films[i]; lastFocus = document.activeElement;
+    box.className = 'player-box' + (f.video && (f.ar || 1.7778) > 1 ? ' wide' : '');
+    box.innerHTML = f.video
+      ? '<video src="' + f.video + '" controls autoplay playsinline poster="' + f.poster + '"></video>'
+      : '<iframe src="https://www.instagram.com/reel/' + f.reel + '/embed" allowfullscreen loading="lazy" title="' + f.title + '"></iframe>';
+    player.classList.add('open'); player.querySelector('.lb-close').focus();
+  }
+  function close() {
+    player.classList.remove('open'); box.innerHTML = '';
+    if (lastFocus) lastFocus.focus();
+  }
+  frame.addEventListener('click', open);
+  player.querySelector('.lb-close').addEventListener('click', close);
+  player.addEventListener('click', function (e) { if (e.target === player) close(); });
+
+  render();
+  window.addEventListener('load', function () { setTimeout(function () { document.body.classList.add('loaded'); }, 500); });
+})();
