@@ -260,3 +260,9 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:60;opa
 .peek-img video{width:100%;aspect-ratio:16/9;object-fit:cover;box-shadow:0 20px 50px rgba(0,0,0,.35);display:none}
 .peek-img.vid video{display:block}.peek-img.vid img{display:none}
 .work-list a:hover .t{text-decoration:none}
+
+.cta-btns{display:flex;flex-wrap:wrap;gap:10px}
+.cta .btn-line{background:none;color:var(--on-accent);box-shadow:inset 0 0 0 1px var(--on-accent)}
+
+/* keep anchored sections clear of the fixed top bar */
+[id]{scroll-margin-top:calc(var(--top) + 12px)}
