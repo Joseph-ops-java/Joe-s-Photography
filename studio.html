@@ -44,7 +44,7 @@
 .st-page .st-top{margin-top:0}
 .st-rates{padding:clamp(60px,9vw,120px) var(--pad) 0;border-top:1px solid var(--line)}
 .rate-list{list-style:none;border-top:1px solid var(--line)}
-.rate-list li{display:grid;grid-template-columns:56px minmax(0,1fr) auto;gap:16px;align-items:start;padding:22px 4px;border-bottom:1px solid var(--line)}
+.rate-list li{display:grid;grid-template-columns:56px minmax(0,1fr);gap:16px;align-items:start;padding:22px 4px;border-bottom:1px solid var(--line)}
 .rate-list h3{font-weight:500;font-size:clamp(1.5rem,2.6vw,2.2rem);line-height:1;letter-spacing:-.04em}
 .rate-list p{margin-top:8px;max-width:58ch;color:var(--ink-2)}
 .rate-list .when{display:inline-block;margin-top:10px;padding:2px 6px;background:var(--accent);color:var(--on-accent)}
@@ -58,7 +58,7 @@
 .rate-cta p{max-width:46ch}
 @media (max-width:900px){
   .rate-small{grid-template-columns:1fr}
-  .rate-list li{grid-template-columns:30px minmax(0,1fr) auto;gap:10px}
+  .rate-list li{grid-template-columns:30px minmax(0,1fr);gap:10px}
   .st-top,.st-body{grid-template-columns:1fr}
   .st-portrait{max-width:none}
 }
@@ -89,7 +89,7 @@
 <main>
   <section class="st-body dots">
     <div>
-      <p class="st-name"><span class="sel"><span class="hl">joesaw_this</span></span><br><a href="#rates">cork<span class="st-arrow">→</span></a></p>
+      <p class="st-name"><span class="sel"><span class="hl">joesaw_this</span></span><br><a href="#enquire">cork<span class="st-arrow">→</span></a></p>
     </div>
     <div>
       <figure class="st-portrait handles"><img src="web/joe.jpg" width="1200" height="1500" alt="Joe on a night bus, lit red" loading="lazy"></figure>
@@ -110,7 +110,7 @@
             <li><a href="mailto:agbajamajoe8@gmail.com">agbajamajoe8@gmail.com</a></li>
             <li><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">@joesaw_this</a></li>
             <li>Cork, Ireland</li>
-            <li><a href="#rates">Prices from €150 →</a></li>
+            <li><a href="#enquire">Enquire →</a></li>
           </ul>
         </div>
       </div>
@@ -122,51 +122,32 @@
     <p style="margin-top:14px">OTR — Off The Record, Jazz The OTR Way, Back Outside.</p>
   </section>
 
-  <section class="st-rates" id="rates">
+  <section class="st-rates" id="enquire">
     <div class="section-head">
-      <h2><em>Rates</em></h2>
-      <span>Cork city travel included</span>
+      <h2><em>Work</em> with me</h2>
+      <span>Cork &amp; beyond</span>
     </div>
     <ul class="rate-list">
-      <li><span class="num">( 1 )</span><div><h3>Night Photos</h3><p>Up to 3 hours at your event and 40+ edited photos in an online gallery.</p><span class="mono when">Ready in 48 hours</span></div><b>€150</b></li>
-      <li><span class="num">( 2 )</span><div><h3>Recap Reel</h3><p>Up to 3 hours of filming, cut into one 30–45 second vertical video with colour grading, titles and original music.</p><span class="mono when">Ready in 72 hours</span></div><b>€220</b></li>
-      <li><span class="num">( 3 )</span><div><h3>Full Night</h3><p>Up to 4 hours. The recap reel, a 15-second teaser and 60 edited photos. Cheaper than booking photos and a reel separately.</p><span class="mono when">Teaser next day, the rest in 72 hours</span></div><b>€350</b></li>
-      <li><span class="num">( 4 )</span><div><h3>Brand Reel</h3><p>Up to 4 hours of filming for a business or product: one 30-second ad, plus 15 and 6-second versions, in vertical and square.</p><span class="mono when">Ready in 5 days</span></div><b>€300</b></li>
+      <li><span class="num">( 1 )</span><div><h3>Night photos</h3><p>Your event shot start to finish, delivered as a fully edited online gallery.</p></div></li>
+      <li><span class="num">( 2 )</span><div><h3>Recap reels</h3><p>Short vertical films of your night, with their own colour grade, titles and original music.</p></div></li>
+      <li><span class="num">( 3 )</span><div><h3>Full-night coverage</h3><p>Photos and a recap reel together, plus a teaser for the next day.</p></div></li>
+      <li><span class="num">( 4 )</span><div><h3>Brand &amp; product reels</h3><p>Short ads for a business or product, cut for vertical and square.</p></div></li>
     </ul>
-    <div class="rate-small">
-      <div>
-        <h3 class="mono muted">Extras</h3>
-        <ul class="mono">
-          <li><span>Extra hour</span><span>€40</span></li>
-          <li><span>24-hour turnaround</span><span>+€50</span></li>
-          <li><span>Widescreen (16:9) version</span><span>€40</span></li>
-          <li><span>Raw files</span><span>€50</span></li>
-        </ul>
-      </div>
-      <div>
-        <h3 class="mono muted">Good to know</h3>
-        <ul class="good">
-          <li>A 30% deposit holds your date. The rest is due when I deliver.</li>
-          <li>Videos come with two rounds of changes. Photos come fully edited.</li>
-          <li>Travel within Cork city is included. Further out, I'll quote you.</li>
-        </ul>
-      </div>
-    </div>
     <div class="rate-cta">
-      <p>Send me your date, the venue and what you need. I usually reply within a day.</p>
-      <a class="btn" href="mailto:agbajamajoe8@gmail.com?subject=Booking%20enquiry&amp;body=Name%3A%0ADate%3A%0AVenue%3A%0AWhat%20I%20need%3A%0A">Get in touch →</a>
+      <p>Every job is quoted to fit. Send me your date, the venue and what you have in mind, and I'll come back to you, usually within a day.</p>
+      <a class="btn" href="mailto:agbajamajoe8@gmail.com?subject=Enquiry&amp;body=Name%3A%0ADate%3A%0AVenue%3A%0AWhat%20I%20have%20in%20mind%3A%0A">Get in touch →</a>
     </div>
   </section>
 </main>
 
-<a class="next" href="mailto:agbajamajoe8@gmail.com?subject=Booking%20enquiry">
+<a class="next" href="mailto:agbajamajoe8@gmail.com?subject=Enquiry">
   <span class="eyebrow">( 6 ) Get in touch</span>
   <h2>Book a night →</h2>
 </a>
 
 <footer class="footer">
   <span class="sel">Joe. — Photo · Film · Cork</span>
-  <nav><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">Instagram</a><a href="mailto:agbajamajoe8@gmail.com">Email</a><a href="studio.html#rates">Rates</a><button class="theme-btn" type="button" data-theme-toggle>Light</button><a href="#top">Top ↑</a></nav>
+  <nav><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">Instagram</a><a href="mailto:agbajamajoe8@gmail.com">Email</a><a href="studio.html#enquire">Enquire</a><button class="theme-btn" type="button" data-theme-toggle>Light</button><a href="#top">Top ↑</a></nav>
 </footer>
 
 <script src="script.js"></script>
