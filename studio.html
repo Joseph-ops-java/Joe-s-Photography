@@ -5,12 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <script>try{document.documentElement.dataset.theme=localStorage.getItem("joe-theme")||"dark"}catch(e){document.documentElement.dataset.theme="dark"}</script>
 <title>Studio — Joe</title>
-<meta name="description" content="About Joe: photographer and filmmaker in Cork. Event photos, recap reels and brand films.">
+<meta name="description" content="Joe is a photographer and filmmaker in Cork shooting nightlife, events and short films. About, services and how to get in touch.">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Studio — Joe">
-<meta property="og:description" content="About Joe: photographer and filmmaker in Cork. Event photos, recap reels and brand films.">
+<meta property="og:description" content="Joe is a photographer and filmmaker in Cork shooting nightlife, events and short films. About, services and how to get in touch.">
 <meta property="og:url" content="https://joseph-ops-java.github.io/Joe-s-Photography/studio.html">
-<meta property="og:image" content="https://joseph-ops-java.github.io/Joe-s-Photography/web/og.jpg">
+<meta property="og:image" content="https://joseph-ops-java.github.io/Joe-s-Photography/web/joe.jpg">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -18,30 +18,47 @@
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="styles.css">
 <style>
+.ab-hero{min-height:92svh;padding:calc(var(--top) + clamp(30px,6vh,70px)) var(--pad) clamp(40px,6vw,80px);display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:clamp(24px,4vw,64px);align-items:end}
+.ab-hero h1{font-weight:500;font-size:clamp(2.8rem,7.2vw,7.4rem);line-height:.98;letter-spacing:-.06em}
+.ab-hero h1 .sel{padding:0}
+.ab-hero h1 .hl{padding:0 .06em .03em}
+.ab-hero h1 small{display:block;margin-top:.35em;font-size:.32em;line-height:1.1;letter-spacing:-.03em;color:var(--ink-2)}
+.ab-frame{aspect-ratio:4/5;max-height:76svh;justify-self:end;width:100%;max-width:520px;background:var(--paper-2);border:1px solid var(--line);display:grid;place-items:center;position:relative;overflow:hidden}
+.ab-frame img.photo{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:50% 40%}
+.ab-frame .ab-cap{z-index:2;color:#ecebe6}
+.ab-rec{z-index:2;color:#ecebe6!important;bottom:auto!important}
+.ab-frame .mono{position:absolute;left:10px;bottom:8px}
+.ab-rec{position:absolute;top:10px;left:10px;display:flex;align-items:center;gap:6px;color:var(--ink)}
+.ab-rec::before{content:"";width:7px;height:7px;border-radius:50%;background:#e5484d;animation:rec 1.4s steps(2) infinite}
+@keyframes rec{50%{opacity:0}}
+
+.ab-story{display:grid;grid-template-columns:minmax(0,.6fr) minmax(0,1.4fr);gap:clamp(20px,4vw,60px);padding:clamp(60px,9vw,120px) var(--pad);border-top:1px solid var(--line)}
+.ab-story .lead{font-weight:500;font-size:clamp(1.7rem,3.4vw,3rem);line-height:1.04;letter-spacing:-.045em;max-width:24ch}
+.ab-story .lead .hl{padding:0 .08em}
+.ab-story p+p{margin-top:1.1em}
+.ab-story .body{max-width:60ch;color:var(--ink-2);font-size:1.02rem;margin-top:28px}
+
+.ab-facts{padding:0 var(--pad) clamp(60px,9vw,120px)}
+.ab-facts ul{list-style:none;border-top:1px solid var(--line)}
+.ab-facts li{display:grid;grid-template-columns:56px minmax(0,.8fr) minmax(0,1.6fr);gap:16px;padding:14px 4px;border-bottom:1px solid var(--line);font-family:var(--mono);font-size:.74rem;text-transform:uppercase}
+.ab-facts li span:nth-child(2){color:var(--muted)}
+
+.ab-roll{display:grid;grid-template-columns:repeat(5,1fr);gap:clamp(6px,1vw,14px);padding:0 var(--pad)}
+.ab-roll img{width:100%;aspect-ratio:2/3;object-fit:cover;filter:grayscale(.15)}
+.ab-roll figure:nth-child(even){margin-top:clamp(20px,4vw,60px)}
+.ab-roll-cap{padding:14px var(--pad) 0;color:var(--muted)}
+
+.ab-cols{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(24px,4vw,56px);padding:clamp(60px,9vw,120px) var(--pad) 0}
+.ab-cols h2{font-family:var(--mono);font-size:.68rem;font-weight:400;text-transform:uppercase;color:var(--muted);margin-bottom:14px}
+.ab-cols p{font-weight:500;font-size:clamp(1.3rem,2.2vw,1.9rem);line-height:1.08;letter-spacing:-.035em}
+.ab-cols p.small{font-weight:400;font-size:.95rem;line-height:1.5;letter-spacing:0;color:var(--ink-2);margin-top:12px}
+
 .st-top{background:var(--accent);color:var(--on-accent);padding:calc(var(--top) + clamp(40px,8vh,90px)) var(--pad) clamp(50px,8vw,90px);display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:clamp(24px,4vw,60px);align-items:end}
 .st-top h1{font-weight:500;font-size:clamp(3.4rem,10vw,9.6rem);line-height:.98;letter-spacing:-.06em}
 .st-top h1 .sel{padding:0;--h:var(--on-accent)}
 .st-top h1 .hl-paper{padding:0 .06em .03em}
 .st-top p{font-size:clamp(1.05rem,1.6vw,1.3rem);line-height:1.35;letter-spacing:-.01em;max-width:34ch}
 .st-top .num{color:var(--on-accent)}
-.st-body{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:clamp(30px,5vw,80px);padding:clamp(50px,8vw,110px) var(--pad)}
-.st-name{font-weight:500;font-size:clamp(3rem,8.4vw,8rem);line-height:.9;letter-spacing:-.06em}
-.st-name .sel{padding:0;--h:var(--ink)}
-.st-name .hl{padding:0 .06em .03em}
-.st-arrow{display:inline-block;transition:transform .4s}
-.st-name a:hover .st-arrow{transform:translateX(.12em)}
-.st-portrait{aspect-ratio:4/5;background:var(--paper-2);border:1px solid var(--line);display:grid;place-items:center;max-width:460px}
-.st-portrait img{width:100%;height:100%;object-fit:cover}
-.st-portrait .mark{width:38%;height:auto}
-.st-cols{display:grid;grid-template-columns:1fr 1fr;gap:clamp(20px,3vw,40px);margin-top:28px;max-width:560px}
-.st-cols h2{font-family:var(--mono);font-size:.68rem;font-weight:400;text-transform:uppercase;color:var(--muted);margin-bottom:12px}
-.st-cols ul{list-style:none;display:grid;gap:6px;font-family:var(--mono);font-size:.74rem;text-transform:uppercase}
-.st-cols li{display:flex;gap:8px}
-.st-cols .sq li::before{content:"";flex:none;width:7px;height:7px;margin-top:.45em;background:var(--accent)}
-.st-cols a:hover{background:var(--accent);color:var(--on-accent)}
-.st-quote{padding:0 var(--pad) clamp(40px,6vw,80px)}
-.st-quote p{max-width:22ch;font-weight:500;font-size:clamp(2rem,5vw,4.4rem);line-height:.98;letter-spacing:-.05em}
-.st-page .st-top{margin-top:0}
 .st-rates{padding:clamp(60px,9vw,120px) var(--pad) 0;border-top:1px solid var(--line)}
 .rate-list{list-style:none;border-top:1px solid var(--line)}
 .rate-list li{display:grid;grid-template-columns:56px minmax(0,1fr);gap:16px;align-items:start;padding:22px 4px;border-bottom:1px solid var(--line)}
@@ -49,25 +66,36 @@
 .rate-list p{margin-top:8px;max-width:58ch;color:var(--ink-2)}
 .rate-list .when{display:inline-block;margin-top:10px;padding:2px 6px;background:var(--accent);color:var(--on-accent)}
 .rate-list b{font-weight:500;font-size:clamp(1.5rem,2.6vw,2.2rem);letter-spacing:-.04em;font-variant-numeric:tabular-nums}
-.rate-small{display:grid;grid-template-columns:1fr 1fr;gap:clamp(24px,5vw,72px);margin-top:clamp(36px,5vw,56px)}
-.rate-small h3{font-weight:400;margin-bottom:12px}
-.rate-small ul{list-style:none;display:grid;gap:10px}
-.rate-small ul.mono li{display:flex;justify-content:space-between;gap:16px;padding-bottom:10px;border-bottom:1px solid var(--line);font-size:.74rem}
-.rate-small .good{color:var(--ink-2)}
 .rate-cta{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:18px;margin-top:clamp(36px,5vw,56px);padding:22px;background:var(--paper-2);border:1px solid var(--line)}
 .rate-cta p{max-width:46ch}
+.st-top{align-items:start}
+.st-top h2{font-weight:500;font-size:clamp(3rem,8.6vw,8.4rem);line-height:.98;letter-spacing:-.06em}
+.st-top h2 .hl-paper{padding:0 .06em .03em}
+.st-top .lead{font-weight:500;font-size:clamp(1.5rem,2.6vw,2.3rem);line-height:1.06;letter-spacing:-.04em;max-width:22ch}
+.st-top .body{margin-top:22px;max-width:52ch;font-size:1.02rem;line-height:1.5}
+.st-top .body p+p{margin-top:1em}
+.ab-cols{grid-template-columns:repeat(2,minmax(0,1fr))}
+.ab-facts{padding-top:clamp(50px,8vw,100px)}
 @media (max-width:900px){
-  .rate-small{grid-template-columns:1fr}
+  .st-top{grid-template-columns:1fr}
   .rate-list li{grid-template-columns:30px minmax(0,1fr);gap:10px}
-  .st-top,.st-body{grid-template-columns:1fr}
-  .st-portrait{max-width:none}
+  .ab-hero,.ab-story{grid-template-columns:1fr}
+  .ab-hero{min-height:auto}
+  .ab-frame{aspect-ratio:4/3}
+  .ab-cols{grid-template-columns:1fr}
+  .ab-roll{grid-template-columns:repeat(3,1fr)}
+  .ab-roll figure:nth-child(n+4){display:none}
+  .ab-facts li{grid-template-columns:34px minmax(0,.9fr) minmax(0,1.4fr)}
 }
+.st-page .st-top{padding-top:clamp(50px,8vw,100px)}
+.ab-facts .num{white-space:nowrap}
+@media (max-width:900px){.ab-facts li{grid-template-columns:46px minmax(0,.9fr) minmax(0,1.4fr)}}
 </style>
 </head>
 <body id="top" class="st-page">
 <div class="loader" aria-hidden="true"><span class="sel"><img src="logo/joe-mark-dark.svg" alt=""></span></div>
 <nav class="nav">
-  <div class="nav-links"><a href="index.html">Index</a> <a href="film.html">Film</a> <a href="about.html">About</a> <a href="studio.html" aria-current="page">Studio</a></div>
+  <div class="nav-links"><a href="index.html">Index</a> <a href="film.html">Films</a> <a href="studio.html" aria-current="page">Studio</a></div>
   <a class="brand" href="index.html" aria-label="Joe — home"><img class="logo-dark" src="logo/joe-mark-dark.svg" width="34" height="34" alt=""><img class="logo-light" src="logo/joe-mark-light.svg" width="34" height="34" alt=""></a>
   <a class="nav-mail mono sel" href="mailto:agbajamajoe8@gmail.com">agbajamajoe8@gmail.com</a>
   <span class="nav-loc mono">Cork, IE&nbsp;&nbsp;<b data-clock>--:--</b></span>
@@ -75,57 +103,57 @@
 </nav>
 <span class="cross tl" aria-hidden="true"></span><span class="cross tr" aria-hidden="true"></span>
 
-<header class="st-top">
+<header class="ab-hero">
   <div>
-    <span class="mono num">( 1 ) Studio</span>
-    <h1><span class="sel"><span class="hl-paper">Photographer</span></span><br>&amp; filmmaker</h1>
+    <span class="mono num" style="display:block;margin-bottom:clamp(14px,2.4vw,30px)">( 1 ) Studio</span>
+    <h1>Everyone<br>calls me <span class="hl">Joe.</span><small>Photographer and filmmaker, Cork.</small></h1>
   </div>
-  <div>
-    <span class="mono num">( 1 ) About</span>
-    <p>I'm Joe. I photograph and film nights out, gigs and the people in them around Cork, then cut them into short films with their own grade and original music. Let's make something.</p>
-  </div>
+  <figure class="ab-frame handles">
+    <span class="ab-rec mono">Rec</span>
+    <img class="photo" src="web/joe.jpg" width="1200" height="1500" alt="Joe on a night bus, lit red" fetchpriority="high">
+    <span class="mono ab-cap">Self-portrait · Night bus</span>
+  </figure>
 </header>
 
 <main>
-  <section class="st-body dots">
+  <section class="st-top">
     <div>
-      <p class="st-name"><span class="sel"><span class="hl">joesaw_this</span></span><br><a href="#enquire">cork<span class="st-arrow">→</span></a></p>
+      <span class="mono num">( 2 ) The story</span>
+      <h2><span class="hl-paper">Photographer</span><br>&amp; filmmaker</h2>
     </div>
     <div>
-      <figure class="st-portrait handles"><img src="web/joe.jpg" width="1200" height="1500" alt="Joe on a night bus, lit red" loading="lazy"></figure>
-      <div class="st-cols">
-        <div>
-          <h2>( 2 ) Services</h2>
-          <ul class="sq">
-            <li>Event &amp; nightlife photos</li>
-            <li>Recap reels</li>
-            <li>Full-night coverage</li>
-            <li>Brand &amp; product reels</li>
-            <li>Edit &amp; colour grade</li>
-          </ul>
-        </div>
-        <div>
-          <h2>( 3 ) Contact</h2>
-          <ul>
-            <li><a href="mailto:agbajamajoe8@gmail.com">agbajamajoe8@gmail.com</a></li>
-            <li><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">@joesaw_this</a></li>
-            <li>Cork, Ireland</li>
-            <li><a href="#enquire">Enquire →</a></li>
-          </ul>
-        </div>
+      <p class="lead">I shoot the nights people talk about the next day, and I'm working my way towards directing.</p>
+      <div class="body">
+        <p>I'm a photographer and filmmaker based in Cork. Most of my work happens after dark: nights out, gigs, house parties and the people who make them, shot close and graded moody.</p>
+        <p>The goal is to direct: to take a concept from my head and get it on screen the way I saw it. Directors like Dammy Twitch are the standard I'm chasing.</p>
       </div>
     </div>
   </section>
 
-  <section class="st-quote">
-    <span class="mono num">( 4 ) Worked with</span>
-    <p style="margin-top:14px">OTR — Off The Record, Jazz The OTR Way, Back Outside.</p>
+  <section class="ab-facts">
+    <ul>
+      <li><span class="num">( a )</span><span>Based</span><span>Cork, Ireland</span></li>
+      <li><span class="num">( b )</span><span>Shoots on</span><span>Sony a6100 · Insta360 Ace Pro 2 (log) · phone</span></li>
+      <li><span class="num">( c )</span><span>Heading</span><span>Director</span></li>
+      <li><span class="num">( d )</span><span>Worked with</span><span>OTR — Off The Record · Back Outside</span></li>
+    </ul>
+  </section>
+
+  <section>
+    <div class="ab-roll">
+      <figure><img src="web/046.jpg" alt="Cork street at night" loading="lazy"></figure>
+      <figure><img src="web/otr-062.jpg" alt="Crowd at an OTR night" loading="lazy" style="object-position:40% 50%"></figure>
+      <figure><img src="web/062.jpg" alt="Portrait" loading="lazy" style="object-position:38% 50%"></figure>
+      <figure><img src="web/otr-139.jpg" alt="OTR night" loading="lazy"></figure>
+      <figure><img src="web/031.jpg" alt="Lifestyle photograph" loading="lazy"></figure>
+    </div>
+    <p class="ab-roll-cap mono">( 4 ) Camera roll — all shot by me</p>
   </section>
 
   <section class="st-rates" id="enquire">
     <div class="section-head">
       <h2><em>Work</em> with me</h2>
-      <span>Cork &amp; beyond</span>
+      <span>( 5 ) Cork &amp; beyond</span>
     </div>
     <ul class="rate-list">
       <li><span class="num">( 1 )</span><div><h3>Night photos</h3><p>Your event shot start to finish, delivered as a fully edited online gallery.</p></div></li>
@@ -138,11 +166,24 @@
       <a class="btn" href="mailto:agbajamajoe8@gmail.com?subject=Enquiry&amp;body=Name%3A%0ADate%3A%0AVenue%3A%0AWhat%20I%20have%20in%20mind%3A%0A">Get in touch →</a>
     </div>
   </section>
+
+  <section class="ab-cols">
+    <div>
+      <h2>( 6 ) Off camera</h2>
+      <p>DJing, streetwear and MMA.</p>
+      <p class="small">Mostly blending amapiano with trap.</p>
+    </div>
+    <div>
+      <h2>( 7 ) Say hello</h2>
+      <p><a class="sel" href="mailto:agbajamajoe8@gmail.com">agbajamajoe8@gmail.com</a></p>
+      <p class="small"><a href="https://www.instagram.com/joesaw_this/" target="_blank" rel="noopener">@joesaw_this</a> on Instagram · Cork, Ireland</p>
+    </div>
+  </section>
 </main>
 
-<a class="next" href="mailto:agbajamajoe8@gmail.com?subject=Enquiry">
-  <span class="eyebrow">( 6 ) Get in touch</span>
-  <h2>Book a night →</h2>
+<a class="next" href="film.html">
+  <span class="eyebrow">( 8 ) See it moving</span>
+  <h2>Watch the films →</h2>
 </a>
 
 <footer class="footer">
