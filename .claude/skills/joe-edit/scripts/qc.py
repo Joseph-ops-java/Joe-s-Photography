@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""qc.py <film.mp4> [--lufs -14] [--tp -1] [--draft] : delivery checks on the ENCODED file, before Joe sees it.
+
+One line per check, PASS / FAIL / NOTE, exit 1 on any FAIL. Checks what a file can show:
+  loudness     integrated loudness within 0.5 LU of the target (ebur128)
+  true peak    at or below the ceiling, measured on the encoded audio (AAC overshoots the mix it was made from)
+  audio gaps   every audio packet starts where the one before ended (a gap or overlap is a click or a sync slip)
+  sync frame   video starts at 0 and video and audio lengths agree within one frame + one audio packet
+  picture      1080 px or more on the short side, square pixels, BT.709 tags, a common constant frame rate
+  container    H.264 + AAC, moov atom at the front (plays while it downloads)
+  black        black stretches listed with their times: expected only at the end card and deliberate gaps
+NOT checked here (look at the contact sheet and listen): faces readable at phone size, titles inside the safe
+area, captions not clipped, speech clear over the music, effects landing where they were meant.
+--draft skips the resolution check (a draft is half size and never delivered).
+"""
+import json, re, subprocess, sys
+
+
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def main():
+    a = [x for x in sys.argv[1:] if not x.startswith("--")]
+    def opt(n, d):
+        return float(sys.argv[sys.argv.index(n) + 1]) if n in sys.argv else d
+    vals = [sys.argv[sys.argv.index(n) + 1] for n in ("--lufs", "--tp") if n in sys.argv]
+    a = [x for x in a if x not in vals]
+    if len(a) != 1:
+        sys.exit(__doc__.split("\n\n")[0])
+    f, target, ceil = a[0], opt("--lufs", -14.0), opt("--tp", -1.0)
+    j = json.loads(run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", f]).stdout or "{}")
+    v = next((s for s in j.get("streams", []) if s["codec_type"] == "video"), None)
+    au = next((s for s in j.get("streams", []) if s["codec_type"] == "audio"), None)
+    if not v:
+        sys.exit(f"qc.py: no video in {f}")
+    res, fails = [], 0
+
+    def say(ok, name, text):
+        nonlocal fails
+        fails += ok is False
+        res.append(f"{'PASS' if ok else 'NOTE' if ok is None else 'FAIL'}  {name:11s} {text}")
+
+    w, h = v["width"], v["height"]
+    num, den = map(int, v["r_frame_rate"].split("/"))
+    fps = num / den
+    an, ad = map(int, (v.get("avg_frame_rate") or "0/1").split("/"))
+    vfr = ad and abs(an / ad - fps) > 0.01 * fps
+    common = any(abs(fps - c) < 0.01 for c in (23.976, 24, 25, 29.97, 30, 50, 59.94, 60))
+    tags = (v.get("color_space"), v.get("color_transfer"), v.get("color_primaries"))
+    okpic = (min(w, h) >= 1080 or "--draft" in sys.argv) and v.get("sample_aspect_ratio", "1:1") in ("1:1", "0:1") \
+        and tags == ("bt709",) * 3 and common and not vfr and v.get("pix_fmt") == "yuv420p"
+    say(okpic, "picture", f"{w}x{h} {fps:.3f} fps{' VARIABLE' if vfr else ''} {v.get('pix_fmt')} "
+        f"tags {'/'.join(str(t) for t in tags)}")
+    head = open(f, "rb").read(4 * 1024 * 1024)
+    front = b"moov" in head and (b"mdat" not in head or head.index(b"moov") < head.index(b"mdat"))
+    say(v["codec_name"] == "h264" and (not au or au["codec_name"] == "aac") and front, "container",
+        f"{v['codec_name']} + {au['codec_name'] if au else 'no audio'}, moov {'at the front' if front else 'NOT at the front'}")
+    vs = float(v.get("start_time", 0) or 0)
+    vd = float(v.get("duration", 0) or j["format"].get("duration", 0))
+    if not au:
+        say(False, "audio", "no audio stream")
+    else:
+        r = run(["ffmpeg", "-hide_banner", "-nostdin", "-i", f, "-vn", "-af", "ebur128=peak=true", "-f", "null", "-"]).stderr
+        tail = r[r.rfind("Summary:"):]
+        I = float(re.search(r"I:\s+(-?[\d.]+) LUFS", tail).group(1))
+        tp = float(re.search(r"Peak:\s+(-?[\d.]+|-inf) dBFS", tail).group(1).replace("-inf", "-99"))
+        lra = float(re.search(r"LRA:\s+(-?[\d.]+) LU", tail).group(1))
+        say(abs(I - target) <= 0.5, "loudness", f"{I:.1f} LUFS (target {target:g} +-0.5), range {lra:.1f} LU")
+        say(tp <= ceil + 0.05, "true peak", f"{tp:.1f} dBTP (ceiling {ceil:g})")
+        pk = run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time,duration_time",
+                  "-of", "csv=p=0", f]).stdout.split()
+        pts = [tuple(float(x) for x in l.split(",")[:2]) for l in pk if l and l[0] in "-0123456789" and "N/A" not in l]
+        gaps = [(round(p0 + d0, 4), round(p1 - p0 - d0, 4)) for (p0, d0), (p1, _) in zip(pts, pts[1:]) if abs(p1 - p0 - d0) > 0.001]
+        say(not gaps, "audio gaps", f"{len(gaps)} of {len(pts)} packets not contiguous" + (f": first at {gaps[0][0]} s ({gaps[0][1] * 1000:+.0f} ms)" if gaps else ""))
+        a_end = pts[-1][0] + pts[-1][1] if pts else 0
+        a_start = max(pts[0][0], 0) if pts else 0
+        slack = 1 / fps + 1024 / float(au.get("sample_rate", 48000)) + 0.005
+        say(abs(vs) < 0.001 and abs(a_start) <= 0.03 and abs((vs + vd) - a_end) <= slack, "sync frame",
+            f"video starts {vs:.3f} s, audio {a_start:.3f} s; video ends {vs + vd:.3f} s, audio {a_end:.3f} s")
+    r = run(["ffmpeg", "-hide_banner", "-nostdin", "-i", f, "-an", "-vf", "scale=320:-2,blackdetect=d=0.03:pix_th=0.08",
+             "-f", "null", "-"]).stderr
+    bl = re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", r)
+    say(None, "black", ", ".join(f"{float(s):.2f}-{float(e):.2f}" for s, e in bl) if bl else "none")
+    print(f"{f}  {vd:.2f} s")
+    print("\n".join(res))
+    print("not checked: faces at phone size, title safe area, caption clipping, speech over music, effect placement")
+    sys.exit(1 if fails else 0)
+
+
+if __name__ == "__main__":
+    main()

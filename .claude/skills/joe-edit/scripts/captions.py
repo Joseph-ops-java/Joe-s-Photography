@@ -6,18 +6,36 @@ from source time to the timeline through each clip's in / speed, grouped into sh
 spoken is drawn in the title colour. Only clips with nat > 0 are captioned: no sound, no caption.
 
 words.json: AssemblyAI transcript JSON ({"words": [{"text", "start", "end"}]}, times in milliseconds) or a bare list.
-Times in seconds are accepted too (detected when the last word ends before 1000).
+Times in seconds are accepted too: the unit is read from the file (see load_words).
 """
 import json, re, sys
 
 
-def load_words(j):
+def load_words(j, dur=None):
+    """Word list with times in SECONDS. AssemblyAI gives whole milliseconds; a hand-made file may be in seconds.
+    Read as milliseconds when the file says so (AssemblyAI's "audio_duration" is in seconds and the words run past
+    it), when the words run past the clip (dur, seconds), when every time is a whole number, or when the last
+    word ends after 1000. Words already loaded are passed through."""
     ws = j.get("words", []) if isinstance(j, dict) else j
-    out = [{"text": str(w["text"]).strip(), "start": float(w["start"]), "end": float(w["end"])} for w in ws if str(w.get("text", "")).strip()]
-    if out and out[-1]["end"] > 1000:           # milliseconds
-        for w in out:
-            w["start"] /= 1000
-            w["end"] /= 1000
+    if not isinstance(ws, list):
+        raise ValueError("\"words\" must be a list of {\"text\", \"start\", \"end\"}")
+    if ws and isinstance(ws[0], dict) and ws[0].get("_s"):
+        return ws
+    out = []
+    for w in ws:
+        if not isinstance(w, dict) or "start" not in w or "end" not in w:
+            raise ValueError(f"a word without \"start\"/\"end\": {json.dumps(w)[:60]}")
+        if str(w.get("text", "")).strip():
+            out.append({"text": str(w["text"]).strip(), "start": float(w["start"]), "end": float(w["end"]), "_s": True})
+    if out:
+        last = max(w["end"] for w in out)
+        limit = j.get("audio_duration") if isinstance(j, dict) else None
+        limit = float(limit) if isinstance(limit, (int, float)) and limit else dur
+        whole = all(float(w["start"]).is_integer() and float(w["end"]).is_integer() for w in out) and last >= 20
+        if last > 1000 or (limit and last > limit * 1.5 + 1) or whole:
+            for w in out:
+                w["start"] /= 1000
+                w["end"] /= 1000
     return out
 
 
@@ -86,15 +104,19 @@ def build_ass(words_by_src, segs, w, h, family, size, y, hi_rgb, max_words=3, me
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
+    if len(sys.argv) < 3 or sys.argv[1] in ("-h", "--help"):
         sys.exit(__doc__)
     import os
-    edl = json.load(open(sys.argv[1]))
+    try:
+        edl = json.load(open(sys.argv[1]))
+        words = load_words(json.load(open(sys.argv[2])))
+        clips = edl["clips"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as ex:
+        sys.exit(f"captions.py: cannot read input: {ex}")
     src = os.path.abspath(sys.argv[3]) if len(sys.argv) > 3 else None
-    words = json.load(open(sys.argv[2]))
     segs, t = [], 0.0
-    for c in edl["clips"]:
-        if "src" not in c:
+    for c in clips:
+        if "src" not in c or "out" not in c:
             t += float(c.get("black", c.get("bars", c.get("dur", 0))))
             continue
         sp = float(c.get("speed", 1))

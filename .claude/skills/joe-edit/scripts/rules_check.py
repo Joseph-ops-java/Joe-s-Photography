@@ -42,6 +42,7 @@ LIMITS = {
     "drop_window": 2.5,               # length of the drop window when sections.json gives none
     "slow_passage_shot": (2.0, 6.0),
     "slow_passage_min_shots": 2,      # ours: "a run" = at least two such shots in a row
+    "slow_single_under": 35.0,        # a film shorter than this (before the end card) needs only ONE 2-6 s quiet shot
     "holds_max": 2,
     "hold": (4.0, 20.0),
     "holds_share_max": 1 / 3,
@@ -65,11 +66,11 @@ LIMITS = {
     "fx_after_drop": 4.0,             # flash, strobe and whip: from the drop to 4 s after
     "ramp_before_drop": 2.0,          # a ramp may start 2 s before
     "sfx_max": 4,
-    "sfx_gain": (0.4, 0.6),
-    "sfx_window": (2.5, 0.5),         # seconds before / after the moment it sits under
+    "sfx_gain": (0.6, 0.8),
+    "sfx_window": (3.1, 0.5),         # seconds before / after the moment it sits under
     "say_so_fx": ("shake", "punch", "reverse", "freeze", "dissolve"),
     "hard_cut_share": 0.9,            # describes the references; reported, never a FAIL
-    "burst_flash_default": True,      # render.py: a burst puts a white pop on the next clip unless "flash": false
+    "burst_flash_default": False,     # render.py: a burst adds a white pop to the next clip only with "flash": true
     # rule 4: club grade (only what an edit list shows)
     "lut_strength_max": 0.7,
     "saturation_max": 1.1,
@@ -422,7 +423,11 @@ class Checker:
                 r.add("ramp")
             else:
                 try:
-                    if float(c.get("speed", 1)) < 1:
+                    sp = float(c.get("speed", 1))
+                    sf = self.src_fps(c)
+                    # a 60 fps clip played frame for frame in a 50 fps film (speed 50/60) is a conform, not slow motion
+                    conform = sf and sf > self.fps and abs(sp - self.fps / sf) < 0.002
+                    if sp < 1 and not conform:
                         r.add("slow")
                 except (TypeError, ValueError):
                     pass
@@ -527,14 +532,17 @@ class Checker:
                      [self.off(s, "longer than any band; tag the why \"hold:\" if it is a hold" if s["dur"] > union[1]
                                else "shorter than any band" + ("; has nat (speech), so WARN only"
                                                                if "spoken" in s["roles"] else "")) for s in bad])
+        self.find_slow()
         self.r1_sections()
         self.r1_bursts()
         self.r1_slow_passage()
-        # rising pace
+        # rising pace: the slow passage is the film's one deliberate rest, so it is not part of the trend
         third = self.body_end / 3
-        a = [s["dur"] for s in shots if s["start"] + s["dur"] / 2 < third]
-        b = [s["dur"] for s in shots if 2 * third <= s["start"] + s["dur"] / 2 < self.body_end]
-        nums = {"first_third_median": median(a), "last_third_median": median(b), "first_n": len(a), "last_n": len(b)}
+        fast = [s for s in shots if s["n"] not in self.slow_ids]
+        a = [s["dur"] for s in fast if s["start"] + s["dur"] / 2 < third]
+        b = [s["dur"] for s in fast if 2 * third <= s["start"] + s["dur"] / 2 < self.body_end]
+        nums = {"first_third_median": median(a), "last_third_median": median(b), "first_n": len(a), "last_n": len(b),
+                "slow_passage_shots_left_out": len(self.slow_ids)}
         if not a or not b:
             self.add("1.pace", "Pace rises toward the end", "WARN", f"not enough ordinary shots to compare "
                      f"(first third {len(a)}, last third {len(b)})", nums)
@@ -544,6 +552,7 @@ class Checker:
             self.add("1.pace", "Pace rises toward the end", st,
                      f"median shot {ma:.2f} s in the first third (0-{third:.1f} s, {len(a)} shots), {mb:.2f} s in the "
                      f"last third ({2 * third:.1f}-{self.body_end:.1f} s, {len(b)} shots)"
+                     + (f"; the {len(self.slow_ids)} slow-passage shot(s) are left out" if self.slow_ids else "")
                      + ("" if st == "PASS" else ": the end is not faster than the start"), nums)
         # holds
         holds = [s for s in self.items if "hold" in s["roles"]]
@@ -637,7 +646,13 @@ class Checker:
             inside = [s for s in self.shots if x["start"] <= s["start"] + s["dur"] / 2 < x["end"]]
             if lab == "drop":
                 inside = [s for s in inside if s["n"] not in images]
+            n_slow = 0
+            if lab in ("groove", "drop"):                     # the slow passage sits in the groove when the song has
+                n_slow = sum(s["n"] in self.slow_ids for s in inside)        # no breakdown: judged by 1.slow-passage
+                inside = [s for s in inside if s["n"] not in self.slow_ids]
             name = f"{lab} {x['start']:.1f}-{x['end']:.1f}"
+            if n_slow:
+                name += f" ({n_slow} slow-passage shot{'s' if n_slow > 1 else ''} not counted)"
             if band is None:
                 parts.append(f"{name}: unknown label, not checked")
                 worst = max(worst, "WARN", key=ORDER.get)
@@ -721,27 +736,42 @@ class Checker:
         runs.append(cur)
         return [r for r in runs if len(r) >= LIMITS["slow_passage_min_shots"]]
 
-    def r1_slow_passage(self):
-        title = "Exactly one slow passage"
+    def find_slow(self):
+        """Decide what the film's slow passage is, before the bands and the pace are judged (both leave it out).
+        Sets self.slow_ids (shot numbers) and self.slow_verdict = (status, detail, numbers, offenders)."""
+        L = LIMITS
+        band = L["slow_passage_shot"]
+        short = self.body_end < L["slow_single_under"]
+        self.slow_ids = set()
 
         def where(r):
-            return f"{r[0]['start']:.2f}-{r[-1]['end']:.2f} s ({len(r)} shots)"
+            return f"{r[0]['start']:.2f}-{r[-1]['end']:.2f} s ({len(r)} shot{'s' if len(r) > 1 else ''})"
+
+        def last_note(r):
+            later = [s for s in self.shots if s["start"] >= r[-1]["end"] - 1e-9]
+            return ("" if not later else f". SKILL.md's shape puts the quiet beat last, before the end card: "
+                    f"{len(later)} ordinary shot(s) follow it here")
+
+        def keep(r):
+            self.slow_ids = {s["n"] for s in r}
+
         if self.sec_raw is None:
             runs = self.slow_runs(self.shots)
-            lone = [s for s in self.shots if self.inside(s["dur"], LIMITS["slow_passage_shot"])]
+            lone = [s for s in self.shots if self.inside(s["dur"], band)]
             if not runs and lone:
-                self.add("1.slow-passage", title, "WARN", f"no run of two or more 2-6 s shots; {len(lone)} single "
-                         "shot(s) that long. One is enough only inside a breakdown: pass --sections to tell",
-                         {"runs": 0}, [self.off(s) for s in lone])
+                self.slow_verdict = ("WARN", f"no run of two or more 2-6 s shots; {len(lone)} single shot(s) that "
+                                     "long. One is enough inside a breakdown, or in a film under "
+                                     f"{L['slow_single_under']:g} s: pass --sections to tell", {"runs": 0},
+                                     [self.off(s) for s in lone])
             elif not runs:
-                self.add("1.slow-passage", title, "FAIL", "no 2-6 s shot anywhere in the film", {"runs": 0})
+                self.slow_verdict = ("FAIL", "no 2-6 s shot anywhere in the film", {"runs": 0}, [])
             elif len(runs) == 1:
-                self.add("1.slow-passage", title, "PASS", f"one run of 2-6 s shots at {where(runs[0])}. Without "
-                         "--sections it cannot be told from an intro or outro", {"runs": 1})
+                self.slow_verdict = ("PASS", f"one run of 2-6 s shots at {where(runs[0])}. Without --sections it "
+                                     "cannot be told from an intro or outro", {"runs": 1}, [])
             else:
-                self.add("1.slow-passage", title, "WARN", f"{len(runs)} runs of 2-6 s shots at "
-                         + ", ".join(where(r) for r in runs) + ". Intro and outro shots may be this long: pass "
-                         "--sections to tell them apart", {"runs": len(runs)}, [self.off(r[0]) for r in runs])
+                self.slow_verdict = ("WARN", f"{len(runs)} runs of 2-6 s shots at " + ", ".join(where(r) for r in runs)
+                                     + ". Intro and outro shots may be this long: pass --sections to tell them apart",
+                                     {"runs": len(runs)}, [self.off(r[0]) for r in runs])
             return
         loud = [x for x in self.sections if x["label"] in ("groove", "drop") and x["start"] < self.body_end]
         brk = [x for x in self.sections if x["label"] == "breakdown" and x["start"] < self.body_end]
@@ -750,35 +780,95 @@ class Checker:
         def in_secs(s, secs):
             m = s["start"] + s["dur"] / 2
             return any(x["start"] <= m < x["end"] for x in secs)
-        gruns = [] if first is None else self.slow_runs([s for s in self.shots if in_secs(s, loud)])
+        gshots = [] if first is None else [s for s in self.shots if in_secs(s, loud)]
+        gruns = self.slow_runs(gshots)
         if brk:
             big = max(brk, key=lambda x: x["end"] - x["start"])
-            has = [s for s in self.shots if in_secs(s, [big]) and self.inside(s["dur"], LIMITS["slow_passage_shot"])]
+            has = [s for s in self.shots if in_secs(s, [big]) and self.inside(s["dur"], band)]
             hold = [s for s in self.items if "hold" in s["roles"] and in_secs(s, [big])]
             st, det, offs = "PASS", f"the longest breakdown ({big['start']:.1f}-{big['end']:.1f} s) is the slow passage", []
+            keep(has)
             if not has and not hold:
                 st, det = "FAIL", det + " but holds no 2-6 s shot"
             if gruns:
                 st = "FAIL"
                 det += f"; {len(gruns)} more slow run(s) in the groove at " + ", ".join(where(r) for r in gruns)
                 offs = [self.off(r[0], "second slow passage") for r in gruns]
-            self.add("1.slow-passage", title, st, det, {"breakdowns": len(brk), "groove_runs": len(gruns)}, offs)
+            self.slow_verdict = (st, det, {"breakdowns": len(brk), "groove_runs": len(gruns)}, offs)
         elif first is None:
-            self.add("1.slow-passage", title, "WARN", "the song has no groove or breakdown section inside the film: "
-                     "cut by energy and judge the slow passage by hand", {})
+            self.slow_verdict = ("WARN", "the song has no groove or breakdown section inside the film: cut by energy "
+                                 "and judge the slow passage by hand", {}, [])
         elif len(gruns) == 1:
-            self.add("1.slow-passage", title, "PASS", f"no breakdown in the song; one run of 2-6 s shots in the groove "
-                     f"at {where(gruns[0])}", {"groove_runs": 1})
+            keep(gruns[0])
+            self.slow_verdict = ("PASS", "no breakdown in the song; one run of 2-6 s shots in the groove at "
+                                 f"{where(gruns[0])}" + last_note(gruns[0]), {"groove_runs": 1}, [])
         else:
-            self.add("1.slow-passage", title, "FAIL", "no breakdown in the song; " + (
-                "and no run of two or more 2-6 s shots after the first groove" if not gruns else
-                f"{len(gruns)} runs of 2-6 s shots in the groove at " + ", ".join(where(r) for r in gruns)),
-                {"groove_runs": len(gruns)}, [self.off(r[0], "slow run") for r in gruns])
+            lone = [s for s in gshots if self.inside(s["dur"], band)]
+            if not gruns and short and len(lone) == 1:
+                keep(lone)
+                self.slow_verdict = ("PASS", f"no breakdown in the song; one quiet 2-6 s shot at {where(lone)} (a film "
+                                     f"under {L['slow_single_under']:g} s needs only one)" + last_note(lone),
+                                     {"groove_runs": 0, "single": 1}, [])
+            elif not gruns and short and len(lone) > 1:
+                self.slow_verdict = ("FAIL", f"no breakdown in the song; {len(lone)} separate 2-6 s shots in the groove: "
+                                     "keep one quiet beat (or put two together as one run)", {"groove_runs": 0},
+                                     [self.off(s, "slow shot") for s in lone])
+            else:
+                self.slow_verdict = ("FAIL", "no breakdown in the song; " + (
+                    ("and no 2-6 s shot after the first groove (one is enough in a film under "
+                     f"{L['slow_single_under']:g} s)" if short else
+                     "and no run of two or more 2-6 s shots after the first groove") if not gruns else
+                    f"{len(gruns)} runs of 2-6 s shots in the groove at " + ", ".join(where(r) for r in gruns)),
+                    {"groove_runs": len(gruns)}, [self.off(r[0], "slow run") for r in gruns])
+
+    def r1_slow_passage(self):
+        st, det, nums, offs = self.slow_verdict
+        self.add("1.slow-passage", "Exactly one slow passage", st, det, nums, offs)
 
     # -- rule 2
+    def src_fps(self, c):
+        try:
+            return probe_fps(self.path(str(c.get("src", ""))))
+        except (TypeError, ValueError):
+            return None
+
+    def r2_track(self, m):
+        """The track must reach the end of the film: a track that stops under the end card is heard as a mistake."""
+        title = "The track covers the film"
+        if not m or not isinstance(m.get("src"), str):
+            return
+        dur = None
+        p = self.path(m["src"])
+        if os.path.isfile(p):
+            try:
+                out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", p],
+                                     capture_output=True, text=True, timeout=30).stdout.strip()
+                dur = float(out)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                dur = None
+        if dur is None and isinstance(self.sec_raw, dict):
+            try:
+                dur = float(self.sec_raw.get("duration"))
+            except (TypeError, ValueError):
+                dur = None
+        if dur is None:
+            self.add("2.track", title, "WARN", "the track's length could not be read (file not found here)")
+            return
+        end = num(m.get("at", 0) or 0, "music.at") + dur - num(m.get("start", 0) or 0, "music.start")
+        nums = {"music_end": round(end, 3), "film_end": round(self.total, 3), "end_card_from": round(self.body_end, 3)}
+        if end >= self.total - 0.1:
+            self.add("2.track", title, "PASS", f"music runs to {min(end, self.total):.2f} s, the film to {self.total:.2f} s", nums)
+        else:
+            st = "FAIL" if end < self.body_end - 0.1 else "WARN"
+            self.add("2.track", title, st, f"music ends at {end:.2f} s, {self.total - end:.2f} s before the film does "
+                     f"({self.total:.2f} s; end card from {self.body_end:.2f} s)"
+                     + (": picture runs on without the track" if st == "FAIL" else
+                        ": it stops under the end card. Use a longer track, a lower \"start\", or a shorter card"), nums)
+
     def r2(self):
         L = LIMITS
         m = self.edl.get("music") if isinstance(self.edl.get("music"), dict) else {}
+        self.r2_track(m)
         if not self.drops:
             if self.sec_raw is None:
                 self.need_song("2.setup", "Setup before the drop", "this")
@@ -865,7 +955,7 @@ class Checker:
 
         def fnote(s):
             if "flash_from_burst" in s:
-                return f"white pop added by the burst at clips[{s['flash_from_burst']}] (set \"flash\": false to drop it)"
+                return f"white pop added by the burst at clips[{s['flash_from_burst']}] (it has \"flash\": true; drop that or the other flash)"
             return "fx " + "+".join(x for x in s["fx"] if x in ("flash", "invert")) if set(s["fx"]) & {"flash", "invert"} \
                 else "flash clip"
         st = "FAIL" if len(flashes) > L["flash_max"] else "PASS"

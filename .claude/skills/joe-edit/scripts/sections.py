@@ -742,7 +742,20 @@ def main(argv):
         except OSError as e:
             die("cannot write %s: %s" % (out_path, e.strerror or e))
     try:
-        print(text)
+        if out_path:                       # the file holds the full result (energy and beat arrays run to several
+            secs = res.get("sections") or []          # KB on one line): print only what an editor reads
+            print("%s: %.1f s, %d section(s), drops at %s" % (
+                out_path, float(res.get("duration") or 0), len(secs),
+                ", ".join("%.2f" % d for d in (res.get("drops") or [])) or "none"))
+            for x in secs:
+                band = x.get("shot_s") or []
+                print("  %7.2f - %7.2f  %-9s energy %s%s" % (
+                    x["start"], x["end"], x["label"], x.get("energy", "?"),
+                    ("  shots %g-%g s" % (band[0], band[1])) if len(band) == 2 else ""))
+            for w in res.get("warnings") or []:
+                print("  warning: " + str(w))
+        else:
+            print(text)
         sys.stdout.flush()
     except BrokenPipeError:
         pass

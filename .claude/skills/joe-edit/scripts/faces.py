@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""faces.py <edl.json> [--write out.json] [--all] : find a "face" box for every clip of an edit that has none.
+
+selects.json holds one box per ranked moment, read at its `face_t`; an edit list uses many clips it does not cover
+(and on an already-cut source a box is only good until the next cut). This runs the same detector (YuNet,
+models/yunet.onnx, needs onnxruntime) on three frames of every EDL clip without a "face" key (bursts are skipped:
+too short to expose for), on the frame as shot and on a brightened copy, since club faces are dark.
+
+One line per clip: the box to paste as "face": [x0, y0, x1, y1] (0..1 of the SOURCE frame), the face's median luma
+and the frame's black, and a flag:
+  face-dark        face under 40/255: needs the box (the renderer then exposes the clip for it)
+  face-silhouette  face within 8 levels of the frame's black: no grade recovers it, use another take
+  no face found    nothing the detector trusts: a back, a crowd, a wide. Look at the frame yourself
+
+  --write FILE  write the edit list with the boxes added (never overwrites the input unless you name it)
+  --all         also re-check clips that already have a box, and report where the detector disagrees
+Exit 0 always when the edit list could be read; 2 on bad input or when the detector is unavailable.
+"""
+import json, os, subprocess, sys
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+S = 640
+
+
+class Detector:
+    """YuNet through selects.py's wrapper. .why says what is missing when .ok is False."""
+
+    def __init__(self):
+        argv, sys.argv = sys.argv, [sys.argv[0]]
+        try:
+            import selects
+            self.f = selects.Faces()
+        finally:
+            sys.argv = argv
+        self.ok, self.why = self.f.sess is not None, self.f.why
+
+    def best(self, rgb, thr=0.75):
+        """rgb: (h, w, 3) uint8, any size. Largest trusted face as (box 0..1 of the frame, score) or None.
+        Looks at the frame as it is and at a brightened copy."""
+        h, w = rgb.shape[:2]
+        k = S / max(w, h)
+        cw, ch = max(2, int(round(w * k))), max(2, int(round(h * k)))
+        yi = np.minimum((np.arange(ch) / k).astype(int), h - 1)
+        xi = np.minimum((np.arange(cw) / k).astype(int), w - 1)
+        small = rgb[yi][:, xi]
+        ox, oy = (S - cw) // 2, (S - ch) // 2
+        found = []
+        for gam in (1.0, 0.5):
+            pad = np.zeros((S, S, 3), np.uint8)
+            img = small if gam == 1.0 else (255 * (small / 255.0) ** gam).astype(np.uint8)
+            pad[oy:oy + ch, ox:ox + cw] = img
+            for sc, x0, y0, x1, y1 in self.f.find(pad, thr):
+                b = [(x0 - ox) / cw, (y0 - oy) / ch, (x1 - ox) / cw, (y1 - oy) / ch]
+                b = [round(float(min(max(v, 0.0), 1.0)), 3) for v in b]
+                if b[2] - b[0] > 0.02 and b[3] - b[1] > 0.02:
+                    found.append((b, float(sc)))
+        if not found:
+            return None
+        return max(found, key=lambda f: (f[0][2] - f[0][0]) * (f[0][3] - f[0][1]) * f[1])
+
+
+def frames(src, times, w=640):
+    """RGB frames of a source at the given times, (h, w, 3) uint8, display orientation."""
+    out = []
+    for t in times:
+        r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{max(t, 0):.3f}", "-i", src, "-frames:v", "1",
+                            "-vf", f"scale={w}:-2:flags=bilinear,format=rgb24", "-f", "rawvideo", "-"], capture_output=True)
+        n = len(r.stdout) // (w * 3)
+        if n >= 2:
+            out.append(np.frombuffer(r.stdout[:n * w * 3], np.uint8).reshape(n, w, 3))
+    return out
+
+
+def measure(rgb, box):
+    """(median luma inside the box, darkest 2% of the frame), 0-255."""
+    y = rgb.astype(np.float32) @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    h, w = y.shape
+    r0, r1 = int(box[1] * h), max(int(box[3] * h), int(box[1] * h) + 2)
+    c0, c1 = int(box[0] * w), max(int(box[2] * w), int(box[0] * w) + 2)
+    return float(np.median(y[r0:r1, c0:c1])), float(np.percentile(y, 2))
+
+
+def find(det, src, t_in, t_out):
+    """Best face over three frames of [t_in, t_out): {"face", "t", "luma", "black", "flag"} or None."""
+    span = max(t_out - t_in, 0.04)
+    ts = [t_in + span * k for k in (0.5, 0.15, 0.85)] if span > 0.3 else [t_in + span / 2]
+    best = None
+    for t, fr in zip(ts, frames(src, ts)):
+        hit = det.best(fr)
+        if hit and (best is None or hit[1] > best[1] + 0.05):
+            luma, blk = measure(fr, hit[0])
+            best = ({"face": hit[0], "t": round(t, 2), "luma": round(luma), "black": round(blk),
+                     "flag": "face-silhouette" if luma < blk + 8 else "face-dark" if luma < 40 else ""}, hit[1])
+    return best[0] if best else None
+
+
+def main():
+    a = sys.argv[1:]
+    if "-h" in a or "--help" in a:
+        print(__doc__)
+        return
+    out = a[a.index("--write") + 1] if "--write" in a and a.index("--write") + 1 < len(a) else None
+    if "--write" in a and not out:
+        sys.exit("faces.py: --write needs a file name")
+    pos = [x for k, x in enumerate(a) if not x.startswith("--") and (k == 0 or a[k - 1] != "--write")]
+    bad = [x for x in a if x.startswith("--") and x not in ("--write", "--all")]
+    if len(pos) != 1 or bad:
+        sys.stderr.write(__doc__.split("\n\n")[0] + "\n")
+        sys.exit(2)
+    try:
+        edl = json.load(open(pos[0]))
+        clips = edl["clips"]
+    except (OSError, ValueError, KeyError, TypeError) as ex:
+        sys.stderr.write(f"faces.py: cannot read the edit list: {ex}\n")
+        sys.exit(2)
+    det = Detector()
+    if not det.ok:
+        sys.stderr.write(f"faces.py: {det.why}. Read the boxes from stills instead: [x0, y0, x1, y1] as shares of "
+                         "the source frame\n")
+        sys.exit(2)
+    base = os.path.dirname(os.path.abspath(pos[0]))
+
+    def path(p):
+        return p if os.path.isabs(p) or os.path.exists(p) else os.path.join(base, p)
+
+    todo = []
+    for i, c in enumerate(clips):
+        if not isinstance(c, dict):
+            continue
+        if "src" in c and "in" in c and "out" in c:
+            todo.append((f"clips[{i}]", c, float(c["in"]), float(c["out"])))
+        for kind in ("split", "grid"):
+            for j, s in enumerate(c.get(kind) or []):
+                if isinstance(s, dict) and "src" in s and "in" in s:
+                    todo.append((f"clips[{i}].{kind}[{j}]", s, float(s["in"]),
+                                 float(s["in"]) + float(c.get("dur", 1)) * float(s.get("speed", 1))))
+    added = n_dark = 0
+    for where, c, t0, t1 in todo:
+        had = c.get("face")
+        if had and "--all" not in a:
+            continue
+        src = path(c["src"])
+        name = f"{where} {os.path.basename(src)} {t0:.2f}-{t1:.2f}"
+        if not os.path.exists(src):
+            print(f"{name}: source not found")
+            continue
+        hit = find(det, src, t0, t1)
+        if not hit:
+            print(f"{name}: no face found" + (" (the clip has a box: check it by eye)" if had else ""))
+            continue
+        n_dark += bool(hit["flag"])
+        line = (f"{name}: \"face\": {json.dumps(hit['face'])}  luma {hit['luma']} black {hit['black']} at {hit['t']}s"
+                + (f"  [{hit['flag']}]" if hit["flag"] else ""))
+        if had:
+            cx, cy = (hit["face"][0] + hit["face"][2]) / 2, (hit["face"][1] + hit["face"][3]) / 2
+            inside = had[0] <= cx <= had[2] and had[1] <= cy <= had[3]
+            line += "  (agrees with the clip's box)" if inside else f"  (the clip's box {json.dumps(had)} is somewhere else)"
+        else:
+            c["face"] = hit["face"]
+            added += 1
+        print(line)
+    print(f"{added} box(es) found for clips without one" + (f"; {n_dark} dark or silhouette face(s): read the flags" if n_dark else ""))
+    if out:
+        json.dump(edl, open(out, "w"), indent=1)
+        print(f"wrote {out}")
+    elif added:
+        print("nothing written: paste the boxes, or add --write <file>")
+
+
+if __name__ == "__main__":
+    main()

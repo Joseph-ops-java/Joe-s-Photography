@@ -27,23 +27,25 @@ else if (s.pos === 'right') box = `right:${W * 0.025}px;top:50%;transform:transl
 else if (s.pos === 'sub') box = `left:0;width:${W}px;top:${H * (port ? 0.70 : 0.80)}px;text-align:center`;
 else box = `left:0;width:${W}px;top:50%;transform:translateY(-50%);text-align:center`;
 let body, dur;
+const br = t => esc(t).replace(/\r?\n/g, '<br>');       // a line break in the text is a line break on screen
 if (s.template === 'stagger') {
-  const chars = [...s.text];
-  body = `<div class="t" style="${box}"><span class="m">${chars.map((c, i) =>
-    `<span class="c" style="animation-delay:${(i * 0.035).toFixed(3)}s">${c === ' ' ? '&nbsp;' : esc(c)}</span>`).join('')}</span></div>`;
-  dur = 0.36 + chars.length * 0.035;
+  let i = 0;                               // each line is its own mask, so letters rise inside their own line
+  const lines = String(s.text).split(/\r?\n/).map(line => `<span class="m">${[...line].map(c =>
+    `<span class="c" style="animation-delay:${(i++ * 0.035).toFixed(3)}s">${c === ' ' ? '&nbsp;' : esc(c)}</span>`).join('')}</span>`);
+  body = `<div class="t" style="${box}">${lines.join('<br>')}</div>`;
+  dur = 0.36 + i * 0.035;
 } else if (s.template === 'wipe') {
-  body = `<div class="t" style="${box}"><span class="w">${esc(s.text)}</span></div>`;
+  body = `<div class="t" style="${box}"><span class="w">${br(s.text)}</span></div>`;
   dur = 0.4;
 } else {
-  body = `<div class="t lt" style="${box}"><div class="bar"></div><div class="n"><span class="w">${esc(s.text)}</span></div>` +
+  body = `<div class="t lt" style="${box}"><div class="bar"></div><div class="n"><span class="w">${br(s.text)}</span></div>` +
     (s.sub ? `<div class="r"><span class="w2">${esc(s.sub)}</span></div>` : '') + `</div>`;
   dur = 0.6;
 }
 const html = `<html><style>@font-face{font-family:T;src:url(file://${s.font})}
 html,body{margin:0;width:${W}px;height:${H}px;background:transparent;overflow:hidden}
-.t{position:absolute;font-family:T;font-size:${size}px;line-height:1;color:${s.color};white-space:nowrap;text-shadow:0 0 ${Math.max(2, size / 40)}px rgba(0,0,0,.35)}
-.m{display:inline-block;overflow:hidden;padding:${size * 0.06}px 0}
+.t{position:absolute;font-family:T;font-size:${size}px;line-height:1;color:${s.color};white-space:nowrap;text-shadow:0 ${Math.max(1, size / 24)}px ${Math.max(3, size / 10)}px rgba(0,0,0,.6),0 0 ${Math.max(2, size / 30)}px rgba(0,0,0,.55)}
+.m{display:inline-block;overflow:hidden;padding:${size * 0.06}px ${size * 0.12}px;margin:0 ${-size * 0.12}px;vertical-align:top}
 .c{display:inline-block;animation:up .36s ${ease} both}
 .w{display:inline-block;clip-path:inset(0 100% 0 0);animation:wipe .4s ${ease} forwards}
 .w2{display:inline-block;clip-path:inset(0 100% 0 0);animation:wipe .35s .22s ${ease} forwards}

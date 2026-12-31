@@ -46,12 +46,12 @@
         "preset": "slow",
         "crf": 18,
         "maxrate": "10M",
-        "max_width": 1080,
+        "max_short": 1080,
         "gop_s": 2,
         "bframes": 2,
         "level": "4.2",
         "audio": "256k",
-        "note": "Width capped at 1080, keyframe every 2 s, level 4.2. Frame rate is left at the footage rate. UNTESTED on a real upload: post one 25 fps and one 30 fps test privately and record here which survives better"
+        "note": "Short side capped at 1080 (a 16:9 film stays 1920x1080, a 9:16 reel 1080x1920, a 2K master is scaled down), keyframe every 2 s, level 4.2. Frame rate is left at the footage rate. UNTESTED on a real upload: post one 25 fps and one 30 fps test privately and record here which survives better"
       },
       "youtube": {
         "preset": "slow",
@@ -101,12 +101,16 @@
   "sound": {
     "note": "His films are music-led and loud (-9 to -13 LUFS, narrow range). Deliver at -14 LUFS with ONE static gain: platforms turn louder masters down, and an automatic leveller flattens the drop. A limiter is used only when peaks would pass the ceiling.",
     "true_peak_db": -1.0,
+    "true_peak_note": "Checked on the encoded file. If the AAC encode overshoots the ceiling the mix is limited and encoded again. Every film gets a 30 ms fade-in and 10 ms fade-out, because AAC overshoots by up to 4 dB when sound starts at full level on the first sample.",
     "duck_db": 10,
     "duck_note": "Music drops this many dB (0.25 s ramps) under clips with nat >= 0.5, which are treated as speech. Quieter nat is ambience: no duck, no processing.",
     "speech_chain": "highpass=f=110,lowpass=f=11000,equalizer=f=3000:t=q:w=1:g=3,acompressor=threshold=0.06:ratio=3:attack=8:release=120:makeup=2",
     "speech_chain_note": "Applied to speech clips before the mix. Tested on synthetic speech only; set to \"\" to switch off.",
     "sfx_duck": true,
-    "sfx_sidechain": "sidechaincompress=threshold=0.05:ratio=5:attack=3:release=280:knee=3:link=maximum",
+    "sfx_duck_db": 2.5,
+    "sfx_duck_hold_ms": 60,
+    "sfx_duck_release_ms": 50,
+    "sfx_duck_note": "The music dips this much under the ATTACK of a hit (an effect that reaches half its peak within 0.15 s: impact, subdrop, shutter, tick): 5 ms down, held, then released. Risers, swells, whooshes and every effect's tail leave the music alone. It replaced a side-chain compressor keyed on the whole effect, which measured 3-8 dB out of the first 0.75 s of the drop.",
     "sfx_gain": [
       0.6,
       0.8
@@ -158,9 +162,10 @@
     },
     "none": {}
   },
-  "looks_note": "Order: denoise -> lift mids (faces) -> LUT blended at partial strength -> saturation -> light sharpen. Full-strength LUTs crush this footage; never exceed 0.7.",
+  "looks_note": "Order in render.py: source -> BT.709 -> denoise -> black point -> face lift (hue-preserving mid-tone curve, black pinned) -> LUT -> black trim + soft highlight ceiling (245/255) -> saturation -> sharpen (clean clips only) -> deband. \"strength\" is the share of the LUT in the mix (0.5 = half LUT, half ungraded). The Neon and Night folders of the pack map the bottom 6% of the range to black and darken dark skin; these three were picked from all 2,278 for keeping faces up without adding crush. Strengths were chosen on Joe's finished exports, not camera originals: judge them again on the first raw shoot. Alternatives that tested close: club 'Retro Tone LUTs/Retro 80s/Retro 80s 16 - Purple Retro.cube', room 'Luxury Lifestyle LUTs/Luxury Life/Luxury Life 04 - Modern Luxury.cube'.",
+  "looks_provisional": "PROVISIONAL until checked on a real raw shoot. Every LUT, strength and face_target here was tuned on film/*.mp4, which are Joe's finished exports: they already carry his matte grade (darkest 1% of luma at 26-29 on aftrs, 36-39 on the bus-station film, where a camera original sits near 0-16) and burned-in titles. The per-clip black point and face exposure run before the LUT so the look sees a similar input from any source, but that has only been simulated. On the first raw shoot, before trusting a look: take about 10 clips per scene type (club, room, street), give each a face box (scripts/selects.py prints one), render them with the look and with \"look\": \"none\", and compare face brightness, the black level and the share of clipped pixels; then set strength and face_target here and delete this note. Tell Joe the first raw grade is a first pass.",
   "grade": {
     "noisy_above": 1.0,
-    "note": "Per clip: sources are converted to BT.709 first. Black point is pulled so the darkest 0.5% lands near 10/255 (never lifted). With a \"face\" box the clip gets a gamma so the face reaches the look's face_target (brightest channel, 0-255), applied at 75%, range 0.62-1 (it only brightens). Clips sharing a \"scene\" share one exposure. Clips measured noisy (flat-area residual above noisy_above) or lifted below gamma 0.75 get the strong denoise, no sharpen and deband."
+    "note": "Per clip: sources are converted to BT.709 first. Black point: the darkest 0.5% of the picture is pulled toward 10/255 (by at most 16%, never raised). With a \"face\" box the clip gets a mid-tone lift so the face (brightest channel, measured on the frame of five where the box is brightest, so a face that drifts out of the box does not over-lift the shot) reaches the look's face_target; the lift is a curve that leaves the bottom 2% untouched, blends in up to 12%, and scales R, G and B together (hue and saturation kept, no saturation compensation needed); applied at 75%, equivalent gamma range 0.625-1, it only brightens. After the LUT a final step trims black again (the LUT and the lift can raise it: the trim is measured by running the clip's sampled pixels through the same LUT, at most 12%) and rolls highlights off from 80% to a ceiling of 245/255. Clips sharing a \"scene\" share one lift: use it for shots in the same room and light, not for a whole venue. Without a face box only the black point and the ceiling act, which makes a matte export darker. Clips measured noisy (flat-area residual above noisy_above) or lifted below gamma 0.75 get the strong denoise, no sharpen and deband. After every render the film is read back: darkest 1%, brightest 1% and face median per clip, with warnings above 20 (milky), above 250 (clipped) and for faces under 40 or within 8 of black."
   }
 }

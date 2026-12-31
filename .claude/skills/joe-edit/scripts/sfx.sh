@@ -26,7 +26,7 @@ aeval='val(0)*cos(PI/2*clip(t/0.6,0,1))|val(0)*sin(PI/2*clip(t/0.6,0,1))':c=ster
 fin "$t/whoosh.wav" whoosh
 ff -i "$o/whoosh.wav" -af "areverse" "$t/wr.wav"; fin "$t/wr.wav" whoosh_rev
 
-# IMPACT 2.4 s: sub with a pitch drop (170->38 Hz), saturated mid body a phone speaker can reproduce, noise crack, low thud, stereo tail
+# IMPACT 1.8 s (the file ends where the fade does: no silent tail to hold anything open): sub with a pitch drop (170->38 Hz), saturated mid body a phone speaker can reproduce, noise crack, low thud, stereo tail
 ff -f lavfi -i "aevalsrc='sin(2*PI*(38*t+6*(1-exp(-22*t))))*exp(-3*t)':d=2.4:s=48000" \
    -f lavfi -i "aevalsrc='sin(2*PI*(110*t+9*(1-exp(-30*t))))*exp(-9*t)':d=2.4:s=48000" \
    -f lavfi -i "anoisesrc=c=white:d=2.4:a=1:r=48000:seed=3" -f lavfi -i "anoisesrc=c=pink:d=2.4:a=1:r=48000:seed=5" -i "$t/ir.wav" -filter_complex "
@@ -37,7 +37,7 @@ ff -f lavfi -i "aevalsrc='sin(2*PI*(38*t+6*(1-exp(-22*t))))*exp(-3*t)':d=2.4:s=4
 [body][crack][thud]amix=inputs=3:normalize=0,asplit[dry][w];
 [w]aeval='val(0)|val(0)':c=stereo,apad=pad_dur=1.5[w2];[w2][4:a]afir=dry=1:wet=1:gtype=none,lowpass=f=4500,volume=0.35[wet];
 [dry]aeval='val(0)|val(0)':c=stereo[d2];[sub]aeval='val(0)|val(0)':c=stereo[s2];
-[d2][wet][s2]amix=inputs=3:normalize=0:duration=longest,afade=t=out:st=1.6:d=0.8" "$t/impact.wav"
+[d2][wet][s2]amix=inputs=3:normalize=0:duration=longest,afade=t=out:st=1.0:d=0.8,atrim=0:1.8" "$t/impact.wav"
 fin "$t/impact.wav" impact
 
 # SUB DROP 1.6 s: 90->30 Hz glide with a touch of 2nd/3rd harmonic so it is not silent on phones

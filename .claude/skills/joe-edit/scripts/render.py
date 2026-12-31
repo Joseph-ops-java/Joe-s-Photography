@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""render.py <edl.json> [--check] [--plan] [--draft] [--keep] : build a film from an edit decision list with ffmpeg.
+"""render.py <edl.json> [--check] [--plan] [--draft] [--keep] [--no-cache] [--no-luts] : build a film from an edit decision list with ffmpeg.
 
-  --check  validate the EDL and the sources, print the timeline, render nothing
+  --check  validate the EDL, the sources and the LUTs, print the timeline, render nothing
   --plan   like --check but print the timeline as JSON (start/dur of every segment, for placing sfx and titles)
-  --draft  fast half-size preview (lossy parts, quick encode); never deliver a draft
+  --draft  fast half-size preview (lossy parts, quick encode, first deliverable only); never deliver a draft
   --keep   keep the temp folder (it is removed otherwise)
+  --no-luts  render without the looks' LUTs. A full render otherwise STOPS when a LUT is missing ($JOE_LUTS not
+           set or wrong); a draft goes on with a warning
+  render.py <edl.json> <film.mp4> --levels : read a rendered film back and print, per clip, the darkest 1%, the
+           brightest 1% and the face brightness (the same check every render ends with)
+  --no-cache  re-encode every clip. By default a clip whose ffmpeg command and source files are unchanged since an
+           earlier render is reused, so changing one cut, a title or the sound re-encodes only what changed.
+           The cache is $JOE_CACHE (default <tmp>/joe-edit-cache), trimmed to $JOE_CACHE_GB (default 4).
 
 This docstring is the EDL reference. Times are seconds. Unknown keys are an error ("why", "note", "section",
 "stage", "id", "tags" and any key starting with "_" are free-form and ignored).
@@ -23,10 +30,14 @@ This docstring is the EDL reference. Times are seconds. Unknown keys are an erro
 
   "music": {"src": "track.mp3", "start": 0,    # start = offset into the track
             "at": 0,                           # timeline time the music starts
-            "gain": 1.0, "fade_in": 0, "fade_out": 0.6,
+            "gain": 1.0, "fade_in": 0.02, "fade_out": 0.6,   # seconds; fade_out 0 = hard stop (the film itself
+                                               # always ends on a 10 ms fade, so a cut on a bar line cannot click)
             "duck": 10,                        # dB the music drops under speech clips (0 = never)
-            "sfx_duck": true,                  # music dips under sound effects (side-chained to the sfx bus)
+            "sfx_duck": true,                  # music dips 2.5 dB for about 0.1 s under the attack of a hit (impact,
+                                               # subdrop, shutter): never under a tail, a riser or a whoosh
             "mute": [[13.9, 14.0]],            # deliberate drop-outs (5 ms ramps)
+            "tape_stop": {"at": 20.0, "dur": 0.6, "resume": 21.5},   # music slows to a stop like a record being
+                                               # held, stays silent, and (optional) comes back in at "resume"
             "filter_until": 6.0},              # muffled (low-passed) until this time, opens over 0.15 s
 
   "clips": [
@@ -34,7 +45,9 @@ This docstring is the EDL reference. Times are seconds. Unknown keys are an erro
      "speed": 1.0,                             # constant speed
      "ramp": [[0, 4], [1.0, 0.5], [2.0, 4]],   # or a speed ramp: [seconds after "in", speed]; "ease": true glides
      "reverse": false, "freeze": 0.8,          # play backwards; hold the last frame (seconds, or {"dur","flash"})
-     "nat": 0.0,                               # natural-sound level 0..1 (0.25x-4x speed only; not with ramp/reverse)
+     "nat": 0.0,                               # natural-sound level 0..1 (0.25x-4x speed only; not with ramp/reverse).
+                                               # At other speeds the sound is stretched at the same pitch and its
+                                               # onsets are kept on the picture
      "a_lead": 0.0, "a_tail": 0.0,             # sound starts before / runs past the picture (J and L cuts)
      "duck": 10,                               # music duck under this clip in dB; default: 10 when nat >= 0.5
      "fit": "cover"|"pillar"|"fisheye",        # crop to fill (default), fit inside black, or square bulge insert
@@ -44,25 +57,33 @@ This docstring is the EDL reference. Times are seconds. Unknown keys are an erro
      "scene": "bar",                           # clips sharing a label share one exposure (no pumping in one room)
      "denoise": "off"|"light"|"strong"|"hero", # default: by look, strong when the clip is noisy or lifted a lot
      "log": "slog3", "input_lut": "x.cube",    # camera log footage: built-in S-Log3/S-Gamut3.Cine, or your own LUT
-     "fps_mode": "blend",                      # frame-blend an odd source rate instead of drop/duplicate
+     "fps_mode": "blend",                      # frame-blend an odd source rate (60 fps in a 50 fps film) instead of
+                                               # dropping frames: smoother pans, softer picture. Or conform it:
+                                               # "speed": 0.8333 plays 60 fps footage frame for frame at 50
      "fx": "bw"|"flash"|"strobe"|"shake"|"invert"|"cctv" or a list,   # flash = white pop decaying over 0.12 s
      "punch": 0.12,                            # zoom pulse on every beat (needs "beat"), else once at the clip head
      "trans": "whip"|"whip-right"|"dissolve",  # transition INTO this clip from the one before (default: hard cut)
-     "trans_dur": 0.2},
+     "trans_dur": 0.2,
+     "snap": true|"beat"|"half"|"down",        # ignored here: marks the cut INTO this clip for scripts/snap.py
+     "in_min": 26.16, "out_max": 29.6},        # ignored here: source seconds snap.py may never roll this clip past
     {"black": 1.5}, {"bars": 0.4},             # black gap / colour-bars break
     {"black": 1.5, "signoff": "JOE SAW THIS"}, # sign-off card: white pop, text, impact sfx if a kit is found
     {"burst": [{"src": "a.mov", "in": 7.0}, {"src": "b.mov", "in": 2.1}], "frames": 3,
-     "at": 14.8, "flash": true},               # N clips of exactly "frames" frames each; "at" = the hit the burst must
+     "at": 14.8, "flash": false},              # N clips of exactly "frames" frames each; "at" = the hit the burst must
                                                # end on (the clip before is trimmed/extended to make it so);
-                                               # "flash" puts the white pop on the clip after the burst
+                                               # "flash": true (default false) puts a white pop on the clip after
+                                               # the burst: it is then the film's one flash (rules.md rule 3)
     {"split": [clipA, clipB, clipC], "dur": 1.5, "stagger": 0.0},    # vertical panels side by side on black
     {"grid": [a, b, c, d], "dur": 2.0, "stagger": 0.23} ],          # 2x2; cells appear "stagger" seconds apart
-                                               # (split/grid cells take src, in, speed, look, focus, face, fx)
+                                               # (burst, split and grid entries take src, in, speed, look, focus,
+                                               # face, fx, fps_mode; stagger * (cells - 1) must be under "dur")
 
   "sfx": [ {"src": "sfx/whoosh.wav", "at": 14.5, "gain": 0.8} ],     # "at" = seconds on the final timeline
   "titles": [ {"text": "AFTRS", "start": 0, "end": 12, "pos": "left"|"right"|"center"|"sub",
                "anim": "fade"(default)|"pop"|"rise"|"stagger"|"wipe"|"lowerthird",
-               "size": 1.0, "color": "#F2A03D", "sub": "second line (lowerthird only)"} ],
+               "size": 1.0, "color": "#F2A03D",    # "#RRGGBB". Titles get a dark edge and a drop shadow; the
+                                               # renderer warns when the picture under one is bright. "\\n" = new line
+               "sub": "second line (lowerthird only)"} ],
   "captions": {"words": {"a.mov": "a.words.json"},   # AssemblyAI word timings per source; captions are made for the
                "max_words": 3, "color": "#F2A03D",   # clips of that source with nat > 0, active word highlighted
                "size": 1.0, "y": 0.84} }
@@ -70,8 +91,12 @@ This docstring is the EDL reference. Times are seconds. Unknown keys are an erro
 Rules the renderer enforces: every segment is a whole number of frames and boundaries follow the nominal timeline
 (no drift against the music); sound is built on its own sample-accurate timeline; sources are converted to BT.709
 before grading (BT.601, full range, HLG/PQ; S-Log only when the clip says so); LUT strength is the share of the LUT.
+Grade per clip: black point -> face lift (mid-tones only, black pinned, hue kept) -> LUT -> black trimmed back to
+10/255 and highlights rolled off under 245 -> saturation. Every render ends by reading the film back: "levels" lists
+each clip's darkest 1% / brightest 1% / face, and warns on milky blacks (over 20), clipping (over 250), a face under
+40 or a silhouette. The summary also prints the time each stage took.
 """
-import concurrent.futures as cf, json, math, os, re, shutil, struct, subprocess, sys, tempfile
+import concurrent.futures as cf, hashlib, json, math, os, re, shutil, struct, subprocess, sys, tempfile, threading, time
 from fractions import Fraction
 import numpy as np
 
@@ -81,7 +106,7 @@ STYLE = json.load(open(os.path.join(SKILL, "style.json")))
 FONT_DEFAULTS = [os.path.join(SKILL, "fonts", "BebasNeue-Regular.ttf"),
                  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
 SR = 48000
-META = {"why", "note", "notes", "section", "stage", "id", "tags", "label"}
+META = {"why", "note", "notes", "section", "stage", "id", "tags", "label", "snap", "in_min", "out_max"}
 TOP_KEYS = {"out", "format", "fps", "size", "deliver", "look", "looks", "lufs", "beat", "font", "sfx_dir", "music",
             "clips", "sfx", "titles", "captions"}
 CLIP_KEYS = {"src", "in", "out", "speed", "ramp", "ease", "reverse", "freeze", "nat", "a_lead", "a_tail", "duck", "fit",
@@ -92,6 +117,10 @@ TRANS = {"whip": "slideleft", "whip-right": "slideright", "whip-up": "slideup", 
          "dissolve": "fade"}
 ANIMS = {"fade", "pop", "rise", "stagger", "wipe", "lowerthird"}
 WARN = []
+try:
+    FFVER = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout.split("\n")[0]
+except OSError:
+    FFVER = ""
 
 
 class EDLError(Exception):
@@ -266,14 +295,19 @@ def slog3_cube(path, n=65):
 
 # ---------------------------------------------------------------- the render
 class Render:
-    def __init__(self, edl, edl_path, draft=False, keep=False):
-        self.edl, self.draft, self.keep = edl, draft, keep
+    def __init__(self, edl, edl_path, draft=False, keep=False, cache=True, no_luts=False):
+        self.edl, self.draft, self.keep, self.no_luts = edl, draft, keep, no_luts
+        self.cache, self.cache_hits = None, 0
+        if cache:
+            self.cache = os.environ.get("JOE_CACHE") or os.path.join(tempfile.gettempdir(), "joe-edit-cache")
         self.base = os.path.dirname(os.path.abspath(edl_path))
         self.tmp = None
         self.looks = {k: dict(v) for k, v in STYLE["looks"].items()}
-        for k, v in (edl.get("looks") or {}).items():
-            self.looks.setdefault(k, {}).update(v)
-        self._lut, self._meas, self._tw = {}, {}, {}
+        lk = edl.get("looks") or {}
+        for k, v in (lk.items() if isinstance(lk, dict) else []):
+            if isinstance(v, dict):                        # anything else is reported by validate()
+                self.looks.setdefault(k, {}).update(v)
+        self._lut, self._meas, self._tw, self._flat, self._stretch, self._cube = {}, {}, {}, {}, {}, {}
 
     # ------------------------------------------------------------ validation
     def path(self, p):
@@ -288,56 +322,107 @@ class Render:
         if bad:
             raise EDLError(f"{where}: unknown key(s) {', '.join(sorted(bad))}. Allowed: {', '.join(sorted(allowed))}")
 
+    @staticmethod
+    def num(d, key, where, lo=None, hi=None, above=None, need=False, default=None):
+        """A number from the EDL, or an EDLError that names the key. Strings and booleans are not numbers."""
+        if key not in d:
+            if need:
+                raise EDLError(f"{where}: needs \"{key}\" (a number)")
+            return default
+        v = d[key]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or abs(v) == float("inf"):
+            raise EDLError(f"{where}: \"{key}\" must be a number, got {json.dumps(v)[:40]}")
+        if (lo is not None and v < lo) or (hi is not None and v > hi) or (above is not None and v <= above):
+            rng = (f"above {above}" if above is not None else f"at least {lo}" if hi is None else
+                   f"at most {hi}" if lo is None else f"between {lo} and {hi}")
+            raise EDLError(f"{where}: \"{key}\" must be {rng} (got {v})")
+        return v
+
+    @staticmethod
+    def colour(d, where):
+        v = d.get("color")
+        if v is not None and not (isinstance(v, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", v)):
+            raise EDLError(f"{where}: \"color\" must be \"#RRGGBB\" (six hex digits), got {json.dumps(v)[:40]}")
+
     def check_clip(self, c, where, sub=False):
+        if not isinstance(c, dict):
+            raise EDLError(f"{where}: must be an object like {{\"src\": ..., \"in\": ...}}")
         self.check_keys(c, CLIP_KEYS, where)
         if "src" not in c or "in" not in c:
             raise EDLError(f"{where}: needs \"src\" and \"in\"")
+        if not isinstance(c["src"], str):
+            raise EDLError(f"{where}: \"src\" must be a file path")
         c["src"] = self.path(c["src"])
         p = probe(c["src"])
         if not p["video"]:
             raise EDLError(f"{where}: {c['src']} has no video")
         if not sub and "out" not in c:
             raise EDLError(f"{where}: needs \"out\"")
+        self.num(c, "in", where, need=True)
+        self.num(c, "out", where, need=not sub)
         frame = 1 / float(p["fps"])
         if c["in"] < 0 or ("out" in c and c["out"] <= c["in"]):
             raise EDLError(f"{where}: in/out must satisfy 0 <= in < out (got {c['in']} .. {c.get('out')})")
         if "out" in c and c["out"] > p["vdur"] + frame:
             raise EDLError(f"{where}: out={c['out']} is past the end of {os.path.basename(c['src'])} ({p['vdur']:.2f}s)")
-        if c["in"] >= p["vdur"]:
-            raise EDLError(f"{where}: in={c['in']} is past the end of {os.path.basename(c['src'])} ({p['vdur']:.2f}s)")
+        if c["in"] > p["vdur"] - frame * 0.999:
+            raise EDLError(f"{where}: in={c['in']} leaves no frame before the end of {os.path.basename(c['src'])} "
+                           f"({p['vdur']:.2f}s; its last frame starts at {p['vdur'] - frame:.3f}s)")
         fx = c.get("fx") or []
         fx = [fx] if isinstance(fx, str) else fx
+        if not isinstance(fx, list):
+            raise EDLError(f"{where}: fx must be a name or a list of names")
         for f in fx:
             if f not in FX:
                 raise EDLError(f"{where}: unknown fx \"{f}\". Allowed: {', '.join(sorted(FX))}")
         c["fx"] = fx
         look = c.get("look")
-        if look is not None and look not in self.looks:
+        if look is not None and (not isinstance(look, str) or look not in self.looks):
             raise EDLError(f"{where}: unknown look \"{look}\". Allowed: {', '.join(self.looks)}")
         if c.get("fit", "cover") not in ("cover", "pillar", "fisheye"):
             raise EDLError(f"{where}: fit must be cover, pillar or fisheye")
         if c.get("trans") and c["trans"] not in TRANS:
             raise EDLError(f"{where}: unknown trans \"{c['trans']}\". Allowed: {', '.join(TRANS)}")
+        self.num(c, "trans_dur", where, above=0)
         if c.get("denoise", "light") not in ("off", "light", "strong", "hero"):
             raise EDLError(f"{where}: denoise must be off, light, strong or hero")
+        if c.get("fps_mode") not in (None, "blend"):
+            raise EDLError(f"{where}: fps_mode can only be \"blend\"")
         if c.get("log") and c["log"] != "slog3":
             raise EDLError(f"{where}: only \"log\": \"slog3\" is built in; give other cameras an \"input_lut\"")
         if c.get("input_lut"):
-            c["input_lut"] = self.path(c["input_lut"])
-            if not os.path.exists(c["input_lut"]):
+            c["input_lut"] = self.path(str(c["input_lut"]))
+            if not os.path.isfile(c["input_lut"]):
                 raise EDLError(f"{where}: input_lut not found: {c['input_lut']}")
-        if c.get("face") and (len(c["face"]) != 4 or not all(0 <= float(x) <= 1 for x in c["face"])
-                              or c["face"][2] <= c["face"][0] or c["face"][3] <= c["face"][1]):
+        fb = c.get("face")
+        if fb is not None and (not isinstance(fb, list) or len(fb) != 4
+                               or not all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x <= 1 for x in fb)
+                               or fb[2] <= fb[0] or fb[3] <= fb[1]):
             raise EDLError(f"{where}: face must be [x0, y0, x1, y1] with 0..1 values of the source frame")
-        sp = float(c.get("speed", 1))
-        if sp <= 0:
-            raise EDLError(f"{where}: speed must be above 0")
-        if c.get("ramp"):
+        self.num(c, "speed", where, above=0)
+        self.num(c, "nat", where, lo=0, hi=4)
+        self.num(c, "a_lead", where, lo=0)
+        self.num(c, "a_tail", where, lo=0)
+        self.num(c, "duck", where)
+        self.num(c, "focus", where, lo=0, hi=1)
+        self.num(c, "focus_y", where, lo=0, hi=1)
+        self.num(c, "punch", where, lo=0, hi=1)
+        fr = c.get("freeze")
+        if isinstance(fr, dict):
+            if set(fr) - {"dur", "flash"}:
+                raise EDLError(f"{where}: freeze takes {{\"dur\": seconds, \"flash\": true}}")
+            self.num(fr, "dur", where + ".freeze", lo=0, need=True)
+        elif fr is not None:
+            self.num(c, "freeze", where, lo=0)
+        if c.get("ramp") is not None:
             r = c["ramp"]
             if "speed" in c:
                 raise EDLError(f"{where}: give \"speed\" or \"ramp\", not both")
-            if not all(len(x) == 2 and x[1] > 0 for x in r) or any(r[i + 1][0] <= r[i][0] for i in range(len(r) - 1)):
-                raise EDLError(f"{where}: ramp must be [[seconds_after_in, speed], ...] with rising times")
+            ok = isinstance(r, list) and len(r) >= 1 and all(
+                isinstance(x, list) and len(x) == 2 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in x)
+                and x[1] > 0 and x[0] >= 0 for x in r)
+            if not ok or any(r[i + 1][0] <= r[i][0] for i in range(len(r) - 1)):
+                raise EDLError(f"{where}: ramp must be [[seconds_after_in, speed], ...] with rising times and speeds above 0")
         if c.get("reverse") and c.get("out", c["in"]) - c["in"] > 6:
             raise EDLError(f"{where}: reverse holds the whole clip in memory; keep it under 6 s")
         if p["trc"] in ("arib-std-b67", "smpte2084") and not self._has_zscale():
@@ -352,77 +437,242 @@ class Render:
             Render._zs = " zscale " in r.stdout and " tonemap " in r.stdout
         return Render._zs
 
+    def find_lut(self, rel):
+        """Where a look's LUT is in the licensed pack ($JOE_LUTS: the pack root or any folder inside it), or None."""
+        root = os.environ.get(STYLE["luts"]["dir_env"], "")
+        if os.path.isabs(rel):
+            return rel if os.path.isfile(rel) else None
+        if not root or not os.path.isdir(root):
+            return None
+        cands = [os.path.join(root, rel), os.path.join(os.path.dirname(root.rstrip("/")), rel)]
+        cands += [os.path.join(root, d, rel) for d in sorted(os.listdir(root))]
+        return next((x for x in cands if os.path.isfile(x)), None)
+
+    def used_looks(self):
+        look0 = self.edl.get("look", "club")
+        used = set()
+        for c in self.edl["clips"]:
+            if "src" in c:
+                used.add(c.get("look") or look0)
+            for k in ("burst", "split", "grid"):
+                for s_ in c.get(k, []):
+                    used.add(s_.get("look") or c.get("look") or look0)
+        return used
+
     def validate(self):
         e = self.edl
         self.check_keys(e, TOP_KEYS, "EDL")
-        if not e.get("clips"):
-            raise EDLError("EDL has no clips")
-        if "out" not in e:
-            raise EDLError("EDL needs \"out\"")
+        if not isinstance(e.get("clips"), list) or not e["clips"]:
+            raise EDLError("EDL has no clips (\"clips\" must be a list)")
+        out = e.get("out")
+        if not isinstance(out, str) or not out:
+            raise EDLError("EDL needs \"out\": the file to write, e.g. \"film/name.mp4\"")
+        if os.path.isdir(out):
+            raise EDLError(f"\"out\" is a folder ({out}); give a file name such as {os.path.join(out, 'film.mp4')}")
+        if os.path.splitext(out)[1].lower() not in (".mp4", ".mov", ".m4v"):
+            raise EDLError(f"\"out\" must end in .mp4, .mov or .m4v (got {os.path.basename(out)})")
         if e.get("format", "native") not in ("native", "wide", "reel"):
             raise EDLError("format must be native, wide or reel")
-        if e.get("look", "club") not in self.looks:
+        if not isinstance(e.get("looks", {}), dict) or not all(isinstance(v, dict) for v in e.get("looks", {}).values()):
+            raise EDLError("looks must be {\"<look>\": {\"strength\": 0.4, ...}}")
+        for name, g in self.looks.items():
+            if g:
+                self.num(g, "strength", f"looks.{name}", lo=0, hi=1)
+                self.num(g, "saturation", f"looks.{name}", lo=0, hi=3)
+                self.num(g, "face_target", f"looks.{name}", lo=1, hi=255)
+                self.num(g, "sharpen", f"looks.{name}", lo=0, hi=3)
+        if not isinstance(e.get("look", "club"), str) or e.get("look", "club") not in self.looks:
             raise EDLError(f"unknown look \"{e['look']}\". Allowed: {', '.join(self.looks)}")
-        for d in e.get("deliver", ["master"]):
+        if "fps" in e:
+            try:
+                if isinstance(e["fps"], bool):
+                    raise ValueError
+                f = Fraction(str(e["fps"]))
+            except (ValueError, ZeroDivisionError):
+                raise EDLError(f"fps must be a number or a fraction such as \"30000/1001\" (got {json.dumps(e['fps'])})")
+            if not 1 <= f <= 60:
+                raise EDLError(f"fps must be between 1 and 60 (got {e['fps']})")
+        if "size" in e:
+            sz = e["size"]
+            if not (isinstance(sz, list) and len(sz) == 2 and all(isinstance(v, int) and not isinstance(v, bool) for v in sz)
+                    and all(16 <= v <= 8192 and v % 2 == 0 for v in sz)):
+                raise EDLError(f"size must be [width, height] in even whole pixels, 16 to 8192 (got {json.dumps(sz)})")
+        self.num(e, "lufs", "EDL", lo=-40, hi=-5)
+        bt = e.get("beat")
+        if isinstance(bt, dict):
+            if set(bt) - {"period", "offset"}:
+                raise EDLError("beat must be a period in seconds or {\"period\": s, \"offset\": s}")
+            self.num(bt, "period", "beat", above=0, need=True)
+            self.num(bt, "offset", "beat")
+        elif bt is not None:
+            self.num(e, "beat", "EDL", above=0)
+        dl = e.get("deliver", ["master"])
+        if not isinstance(dl, list) or not dl:
+            raise EDLError("deliver must be a list such as [\"master\", \"instagram\"]")
+        for d in dl:
             if d not in STYLE["delivery"]["presets"]:
                 raise EDLError(f"unknown deliver preset \"{d}\". Allowed: {', '.join(STYLE['delivery']['presets'])}")
         for i, c in enumerate(e["clips"]):
             w = f"clips[{i}]"
+            if not isinstance(c, dict):
+                raise EDLError(f"{w}: must be an object")
             if "black" in c or "bars" in c:
                 self.check_keys(c, {"black", "bars", "signoff"}, w)
-                if float(c.get("black", c.get("bars"))) <= 0:
-                    raise EDLError(f"{w}: duration must be above 0")
+                self.num(c, "black" if "black" in c else "bars", w, above=0, need=True)
+                if c.get("signoff") is not None and not isinstance(c["signoff"], (str, bool)):
+                    raise EDLError(f"{w}: signoff must be the text to show")
             elif "burst" in c:
                 self.check_keys(c, {"burst", "frames", "at", "flash", "look"}, w)
-                if not c["burst"]:
-                    raise EDLError(f"{w}: burst is empty")
+                if not isinstance(c["burst"], list) or not c["burst"]:
+                    raise EDLError(f"{w}: burst must be a list of clips")
+                fr = c.get("frames", 3)
+                if isinstance(fr, bool) or not isinstance(fr, int) or fr < 1:
+                    raise EDLError(f"{w}: burst \"frames\" must be a whole number, 1 or more")
+                self.num(c, "at", w, lo=0)
+                if not isinstance(c.get("flash", False), bool):
+                    raise EDLError(f"{w}: burst \"flash\" must be true or false")
+                if c.get("look") is not None and c["look"] not in self.looks:
+                    raise EDLError(f"{w}: unknown look \"{c['look']}\"")
                 for j, s in enumerate(c["burst"]):
                     self.check_clip(s, f"{w}.burst[{j}]", sub=True)
             elif "split" in c or "grid" in c:
                 kind = "split" if "split" in c else "grid"
                 self.check_keys(c, {kind, "dur", "stagger", "look"}, w)
-                if "dur" not in c or c["dur"] <= 0:
-                    raise EDLError(f"{w}: {kind} needs \"dur\"")
+                if not isinstance(c[kind], list):
+                    raise EDLError(f"{w}: {kind} must be a list of clips")
+                self.num(c, "dur", w, above=0, need=True)
+                st = self.num(c, "stagger", w, lo=0, default=0)
                 if kind == "grid" and len(c["grid"]) != 4:
                     raise EDLError(f"{w}: grid takes exactly four clips")
                 if kind == "split" and not 2 <= len(c["split"]) <= 4:
                     raise EDLError(f"{w}: split takes two to four clips")
+                if c.get("look") is not None and c["look"] not in self.looks:
+                    raise EDLError(f"{w}: unknown look \"{c['look']}\"")
+                n = len(c[kind])
+                if st * (n - 1) >= c["dur"]:
+                    raise EDLError(f"{w}: with \"stagger\": {st} the last of {n} cells would appear at {st * (n - 1):.2f}s, "
+                                   f"after the {kind} ends ({c['dur']}s). Lower the stagger or lengthen \"dur\"")
+                if st and st * (n - 1) > c["dur"] * 0.6:
+                    warn(f"{w}: the last cell appears at {st * (n - 1):.2f}s of a {c['dur']}s {kind}: all {n} cells are "
+                         f"on screen together for only {c['dur'] - st * (n - 1):.2f}s")
                 for j, s in enumerate(c[kind]):
                     self.check_clip(s, f"{w}.{kind}[{j}]", sub=True)
             else:
                 self.check_clip(c, w)
         m = e.get("music")
-        if m:
+        if m is not None:
+            if not isinstance(m, dict):
+                raise EDLError("music must be an object: {\"src\": \"track.mp3\", ...}")
             self.check_keys(m, {"src", "start", "at", "gain", "fade_in", "fade_out", "duck", "sfx_duck", "mute",
-                                "filter_until"}, "music")
+                                "filter_until", "tape_stop"}, "music")
+            if not isinstance(m.get("src"), str):
+                raise EDLError("music: needs \"src\" (the track file)")
+            for k_ in ("start", "gain", "fade_in", "fade_out"):
+                self.num(m, k_, "music", lo=0)
+            for k_ in ("at", "duck", "filter_until"):
+                self.num(m, k_, "music")
+            if not isinstance(m.get("sfx_duck", True), bool):
+                raise EDLError("music: sfx_duck must be true or false")
+            mu = m.get("mute", [])
+            if not isinstance(mu, list) or not all(
+                    isinstance(x, list) and len(x) == 2 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in x)
+                    and x[0] < x[1] for x in mu):
+                raise EDLError("music: mute must be a list of [from, to] pairs in seconds, e.g. [[13.9, 14.0]]")
+            ts = m.get("tape_stop")
+            if ts is not None:
+                if not isinstance(ts, dict) or set(ts) - {"at", "dur", "resume"}:
+                    raise EDLError("music: tape_stop must be {\"at\": t, \"dur\": 0.6, \"resume\": t2} with resume after the stop")
+                self.num(ts, "at", "music.tape_stop", lo=0, need=True)
+                self.num(ts, "dur", "music.tape_stop", above=0)
+                self.num(ts, "resume", "music.tape_stop")
+                if ts.get("resume", ts["at"] + 1e9) < ts["at"] + ts.get("dur", 0.6):
+                    raise EDLError("music: tape_stop must be {\"at\": t, \"dur\": 0.6, \"resume\": t2} with resume after the stop")
             m["src"] = self.path(m["src"])
-            if not probe(m["src"])["audio"]:
+            pm = probe(m["src"])
+            if not pm["audio"]:
                 raise EDLError(f"music: {m['src']} has no audio")
+            if float(m.get("start", 0)) >= pm["dur"] > 0:
+                raise EDLError(f"music: start={m['start']} is past the end of the track ({pm['dur']:.2f}s)")
+        if not isinstance(e.get("sfx", []), list):
+            raise EDLError("sfx must be a list")
         for i, x in enumerate(e.get("sfx", [])):
+            if not isinstance(x, dict):
+                raise EDLError(f"sfx[{i}]: must be an object")
             self.check_keys(x, {"src", "at", "gain"}, f"sfx[{i}]")
+            if not isinstance(x.get("src"), str):
+                raise EDLError(f"sfx[{i}]: needs \"src\" (the sound file)")
+            self.num(x, "at", f"sfx[{i}]", need=True)
+            self.num(x, "gain", f"sfx[{i}]", lo=0, hi=8)
             x["src"] = self.path(x["src"])
             if not probe(x["src"])["audio"]:
                 raise EDLError(f"sfx[{i}]: {x['src']} has no audio")
             if x["at"] < 0:
                 raise EDLError(f"sfx[{i}]: \"at\" is before the start of the film")
+        if not isinstance(e.get("titles", []), list):
+            raise EDLError("titles must be a list")
         for i, t in enumerate(e.get("titles", [])):
-            self.check_keys(t, {"text", "start", "end", "pos", "anim", "size", "color", "sub"}, f"titles[{i}]")
+            w = f"titles[{i}]"
+            if not isinstance(t, dict):
+                raise EDLError(f"{w}: must be an object")
+            self.check_keys(t, {"text", "start", "end", "pos", "anim", "size", "color", "sub"}, w)
+            if not isinstance(t.get("text"), (str, int, float)) or isinstance(t.get("text"), bool) or not str(t["text"]).strip():
+                raise EDLError(f"{w}: needs \"text\"")
             if t.get("pos", "center") not in ("left", "right", "center", "sub"):
-                raise EDLError(f"titles[{i}]: pos must be left, right, center or sub")
+                raise EDLError(f"{w}: pos must be left, right, center or sub")
             if t.get("anim", "fade") not in ANIMS:
-                raise EDLError(f"titles[{i}]: unknown anim \"{t['anim']}\". Allowed: {', '.join(sorted(ANIMS))}")
+                raise EDLError(f"{w}: unknown anim \"{t['anim']}\". Allowed: {', '.join(sorted(ANIMS))}")
+            self.num(t, "start", w, lo=0, need=True)
+            self.num(t, "end", w, need=True)
+            self.num(t, "size", w, above=0, hi=6)
+            self.colour(t, w)
+            if t.get("sub") is not None and not isinstance(t["sub"], str):
+                raise EDLError(f"{w}: sub must be text")
             if t["end"] <= t["start"]:
-                raise EDLError(f"titles[{i}]: end must be after start")
+                raise EDLError(f"{w}: end must be after start")
         cap = e.get("captions")
         if cap:
+            if not isinstance(cap, dict):
+                raise EDLError("captions must be an object: {\"words\": {\"clip.mov\": \"clip.words.json\"}}")
             self.check_keys(cap, {"words", "max_words", "color", "size", "y"}, "captions")
+            if not isinstance(cap.get("words") or {}, dict):
+                raise EDLError("captions: words must be {\"<source file>\": \"<word timings json>\"}")
+            mw = cap.get("max_words", 3)
+            if isinstance(mw, bool) or not isinstance(mw, int) or mw < 1:
+                raise EDLError("captions: max_words must be a whole number, 1 or more")
+            self.num(cap, "size", "captions", above=0, hi=6)
+            self.num(cap, "y", "captions", lo=0, hi=1)
+            self.colour(cap, "captions")
+            srcs = {os.path.abspath(c["src"]) for c in e["clips"] if "src" in c}
             for s, wj in (cap.get("words") or {}).items():
-                if not os.path.exists(self.path(wj)):
+                if not isinstance(wj, str) or not os.path.isfile(self.path(wj)):
                     raise EDLError(f"captions: word file not found: {wj}")
+                if os.path.abspath(self.path(s)) not in srcs:
+                    warn(f"captions: no clip uses \"{s}\"; its words are never drawn (the key must be a clip's \"src\")")
+                try:
+                    json.load(open(self.path(wj)))
+                except ValueError as ex:
+                    raise EDLError(f"captions: {wj} is not JSON ({ex})")
         font = e.get("font") or next((f for f in FONT_DEFAULTS if os.path.exists(f)), None)
-        if not font or not os.path.exists(font):
+        if not font or not os.path.isfile(str(font)):
             raise EDLError(f"font not found: {font}")
+        if open(font, "rb").read(4) not in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf"):
+            raise EDLError(f"font: {font} is not a TrueType/OpenType font file")
         self.font_src = font
+        # every LUT the edit uses must be there: a film rendered without its look is not the film
+        self.missing_luts = []
+        for name in sorted(self.used_looks()):
+            g = self.looks.get(name) or {}
+            if g.get("lut") and float(g.get("strength", 0)) > 0 and not self.no_luts and not self.find_lut(g["lut"]):
+                self.missing_luts.append(name)
+                env = STYLE["luts"]["dir_env"]
+                cur = os.environ.get(env)
+                warn(f"LUT not found for look \"{name}\": \"{g['lut']}\". ${env} is "
+                     + (f"\"{cur}\"" + ("" if os.path.isdir(cur) else ", which is not a folder") if cur else "not set")
+                     + ": point it at the LUT pack (scripts/luts_fetch.sh). A full render stops here; --no-luts renders "
+                       "without the LUTs, which is not the look and not a deliverable")
+        if self.no_luts:
+            warn("--no-luts: every look is rendered WITHOUT its LUT (black point, face exposure and saturation only); "
+                 "not a deliverable")
 
     # ------------------------------------------------------------ format and timeline
     def all_src_clips(self):
@@ -432,6 +682,15 @@ class Render:
             for k in ("burst", "split", "grid"):
                 for s in c.get(k, []):
                     yield s, float(c.get("dur", 0.1))
+
+    def src_clips_where(self):
+        """(clip, seconds, "clips[i]" or "clips[i].burst[j]") for every entry that reads a source."""
+        for i, c in enumerate(self.edl["clips"]):
+            if "src" in c:
+                yield c, c["out"] - c["in"], f"clips[{i}]"
+            for k in ("burst", "split", "grid"):
+                for j, s in enumerate(c.get(k, [])):
+                    yield s, float(c.get("dur", 0.1)), f"clips[{i}].{k}[{j}]"
 
     def choose_format(self):
         e = self.edl
@@ -471,30 +730,46 @@ class Render:
         self.w, self.h, self.fps = int(w), int(h), fps
         self.fpsf = float(fps)
         self.fps_s = f"{fps.numerator}/{fps.denominator}" if fps.denominator != 1 else str(fps.numerator)
-        for c, d in self.all_src_clips():
+        notes = {}
+
+        def note(kind, name, text, where):
+            notes.setdefault((kind, name, text), []).append(where)
+
+        for c, d, where in self.src_clips_where():
             p = probe(c["src"])
             name = os.path.basename(c["src"])
             if c.get("fit") != "pillar" and min(p["w"], p["h"]) * 1.02 < min(self.w, self.h) and not self.draft:
                 warn(f"upscaled: {name} is {p['w']}x{p['h']}, smaller than the {self.w}x{self.h} film")
             ratio = p["fps"] / fps
-            if ratio.denominator != 1 and (1 / ratio).denominator != 1 and c.get("fps_mode") != "blend":
-                warn(f"frame rate: {name} is {float(p['fps']):.3f} fps in a {self.fpsf:.3f} fps film; frames are "
-                     "dropped/repeated unevenly (judder on movement). Set \"fps_mode\": \"blend\" on the clip, or cut "
-                     "the film at that clip's rate")
             slow = min([float(c.get("speed", 1))] + [x[1] for x in c.get("ramp", [])])
+            eff = float(ratio) * float(c.get("speed", 1)) if not c.get("ramp") else None
+            conformed = eff is not None and abs(eff - round(eff)) < 0.002 and round(eff) >= 1
+            if ratio.denominator != 1 and (1 / ratio).denominator != 1 and c.get("fps_mode") != "blend" and not conformed:
+                fix = ""
+                if 1 < float(ratio) <= 1.34 and not c.get("ramp") and "speed" not in c:
+                    fix = (f", or conform it: \"speed\": {float(1 / ratio):.4f} shows every frame once, "
+                           f"{(1 - float(1 / ratio)) * 100:.0f}% slower (silent shots only)")
+                note("frame rate", name,
+                     f"is {float(p['fps']):.3f} fps in a {self.fpsf:.3f} fps film: frames are dropped/repeated unevenly "
+                     "(slight judder on pans, sharp frames). \"fps_mode\": \"blend\" on those entries smooths movement "
+                     f"but softens the picture{fix}", where)
             if float(p["fps"]) * slow < self.fpsf * 0.99 and c.get("fps_mode") != "blend":
                 if slow < 1:
-                    warn(f"slow motion: {name} at {slow}x gives {float(p['fps']) * slow:.1f} source frames per second in "
-                         f"a {self.fpsf:.3f} fps film; frames repeat (stutter). Slow only 50/60 fps footage")
+                    note("slow motion", name,
+                         f"at {slow}x gives {float(p['fps']) * slow:.1f} source frames per second in a {self.fpsf:.3f} fps "
+                         "film; frames repeat (stutter). Slow only 50/60 fps footage", where)
                 elif ratio.denominator == 1 or (1 / ratio).denominator == 1:
-                    warn(f"frame rate: {name} is {float(p['fps']):.3f} fps in a {self.fpsf:.3f} fps film; each frame is "
-                         "shown more than once (no smoother than the source)")
+                    note("frame rate", name, f"is {float(p['fps']):.3f} fps in a {self.fpsf:.3f} fps film; each frame is "
+                         "shown more than once (no smoother than the source)", where)
             if p["trc"] in ("arib-std-b67", "smpte2084"):
-                warn(f"HDR: {name} is {p['trc']}; converted to Rec.709"
-                     + (" with a mobius tone map (untested on real PQ footage; check highlights)" if p["trc"] == "smpte2084" else ""))
+                warn(f"HDR: {name} is {'HLG' if p['trc'] == 'arib-std-b67' else 'PQ'}; converted to Rec.709 (HDR white -> SDR "
+                     "white, brighter highlights rolled off). Tuned on a test chart, not on camera footage: check a frame"
+                     + ("" if p["trc"] == "arib-std-b67" else "; PQ is untested"))
             if c.get("log"):
                 warn(f"log: {name} converted with the built-in S-Log3 curve (derived from Sony's formulas, not "
                      "checked against camera footage; compare a frame with Sony's own LUT)")
+        for (kind, name, text), wh in notes.items():
+            warn(f"{kind}: {name} {text}. In: {', '.join(wh[:10])}" + (f" and {len(wh) - 10} more" if len(wh) > 10 else ""))
 
     def ramp_points(self, c):
         """Speed curve as [(t, speed)] over source seconds after "in", starting at 0."""
@@ -569,7 +844,7 @@ class Render:
                     subs.append({"kind": "clip", "c": s, "d": n / fps, "nf": n, "idx": i, "burst": True})
                 if "at" in c:
                     subs[0]["burst_at"] = float(c["at"])
-                subs[-1]["flash_next"] = c.get("flash", True)
+                subs[-1]["flash_next"] = bool(c.get("flash", False))
                 items += subs
             elif "black" in c or "bars" in c:
                 items.append({"kind": "black" if "black" in c else "bars", "c": c, "idx": i,
@@ -642,6 +917,13 @@ class Render:
             warn("the first clip has a \"trans\" but nothing before it; ignored")
         self.groups = groups
         self.signoff_sfx()
+        m = e.get("music")
+        if m:
+            left = probe(m["src"])["dur"] - float(m.get("start", 0))
+            end = float(m.get("at", 0)) + left
+            if end < self.total - 0.1:
+                warn(f"music ends at {end:.2f}s; the film runs to {self.total:.2f}s ({self.total - end:.2f}s without music, "
+                     f"the fade_out is applied at {end:.2f}s). Use a longer track, start earlier in it, or shorten the film")
 
     def signoff_sfx(self):
         """Sign-off cards get an impact from the kit when one is found."""
@@ -676,18 +958,8 @@ class Render:
         """Copy a LUT from the licensed pack into the temp folder under a filter-safe name. Never into the repo."""
         if rel in self._lut:
             return self._lut[rel]
-        env = STYLE["luts"]["dir_env"]
-        root = os.environ.get(env, "")
-        found = None
-        if os.path.isabs(rel) and os.path.exists(rel):
-            found = rel
-        elif root:
-            cands = [os.path.join(root, rel), os.path.join(os.path.dirname(root.rstrip("/")), rel)]
-            if os.path.isdir(root):
-                cands += [os.path.join(root, d, rel) for d in sorted(os.listdir(root))]
-            found = next((x for x in cands if os.path.exists(x)), None)
+        found = None if self.no_luts else self.find_lut(rel)
         if not found:
-            warn(f"LUT not found: \"{rel}\" (set ${env} to the LUT pack folder); that look is rendered WITHOUT its LUT")
             self._lut[rel] = None
             return None
         safe = os.path.join(self.tmp, f"lut{len(self._lut):02d}.cube")
@@ -699,12 +971,12 @@ class Render:
         """Source -> BT.709 limited-range YUV (or RGB-domain log conversion). Returns (filters, matrix, range)."""
         f = []
         mtx, rng = in_matrix(p), in_range(p)
-        if p["trc"] == "arib-std-b67":
-            f.append("zscale=tin=arib-std-b67:pin=2020:min=2020_ncl:t=bt709:p=709:m=709:r=tv,format=yuv420p10le")
-            mtx, rng = "bt709", "tv"
-        elif p["trc"] == "smpte2084":
-            f.append("zscale=tin=smpte2084:pin=2020:min=2020_ncl:t=linear:npl=203,format=gbrpf32le,zscale=p=709,"
-                     "tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=709:r=tv,format=yuv420p10le")
+        if p["trc"] in ("arib-std-b67", "smpte2084"):
+            # HDR reference white (203 nits = 75% HLG signal, BT.2408) becomes SDR white. Up to ~80% of SDR range the
+            # picture is untouched (mid grey and skin come back exactly on an HLG chart); brighter light rolls off
+            # (mobius) instead of clipping. hable was tried and rejected: it darkens the mids by a stop.
+            f.append(f"zscale=tin={p['trc']}:pin=2020:min=2020_ncl:t=linear:npl=203,format=gbrpf32le,zscale=p=709,"
+                     "tonemap=tonemap=mobius:param=0.6:desat=0,zscale=t=bt709:m=709:r=tv,format=yuv420p10le")
             mtx, rng = "bt709", "tv"
         elif c.get("log") or c.get("input_lut"):
             if c.get("log"):
@@ -738,60 +1010,147 @@ class Render:
                       "-f", "rawvideo", "-"], "sampling " + os.path.basename(c["src"]))
         n = len(raw) // (sw * sh * 3)
         if not n:
-            m = {"blk": 0.0, "fv": None, "noise": 0.0, "wht": 255.0}
+            m = {"blk": 0.0, "fv": None, "fy": None, "noise": 0.0, "wht": 255.0}
         else:
             a = np.frombuffer(raw[:n * sw * sh * 3], np.uint8).reshape(n, sh, sw, 3).astype(np.float32)
             y = a @ np.array([0.2126, 0.7152, 0.0722], np.float32)
-            fv = None
+            fv = fy = None
             if c.get("face"):
                 x0, y0, x1, y1 = c["face"]
-                box = a[:, int(y0 * sh):max(int(y1 * sh), int(y0 * sh) + 2), int(x0 * sw):max(int(x1 * sw), int(x0 * sw) + 2)]
-                fv = float(np.median(box.max(-1)))
+                r0, r1, c0, c1 = int(y0 * sh), max(int(y1 * sh), int(y0 * sh) + 2), int(x0 * sw), max(int(x1 * sw), int(x0 * sw) + 2)
+                # per frame, then the upper quartile: when the face drifts out of the box for part of the clip the
+                # box reads darker background, and the median over all frames would over-brighten the shot
+                per = np.median(a[:, r0:r1, c0:c1].max(-1).reshape(n, -1), axis=1)
+                k = int(np.argsort(per)[min(n - 1, int(round(0.75 * (n - 1))))])
+                fv, fy = float(per[k]), float(np.median(y[k, r0:r1, c0:c1]))
             # noise: residual against a 3x3 mean in the flattest 16x16 blocks
             yy = y[:, :sh // 16 * 16, :sw // 16 * 16]
             pad = np.pad(yy, ((0, 0), (1, 1), (1, 1)), mode="edge")
             blur = sum(pad[:, i:i + yy.shape[1], j:j + yy.shape[2]] for i in range(3) for j in range(3)) / 9
             res = (yy - blur).reshape(n, yy.shape[1] // 16, 16, yy.shape[2] // 16, 16).std(axis=(2, 4))
-            m = {"blk": float(np.percentile(y, 0.5)), "wht": float(np.percentile(y, 99.5)), "fv": fv,
-                 "noise": float(np.percentile(res, 10))}
+            m = {"blk": float(np.percentile(y, 0.5)), "wht": float(np.percentile(y, 99.5)), "fv": fv, "fy": fy,
+                 "noise": float(np.percentile(res, 10)), "px": a[:, ::2, ::2].astype(np.uint8)}
         if not c.get("log") and not c.get("input_lut") and m["blk"] > 22 and m["wht"] < 185 and p["trc"] not in ("arib-std-b67", "smpte2084"):
-            warn(f"flat picture: {os.path.basename(c['src'])} at {c['in']:.1f}s has black at {m['blk']:.0f} and white at "
-                 f"{m['wht']:.0f} of 255. If it was shot in a log profile set \"log\": \"slog3\" or an \"input_lut\"")
+            self._flat.setdefault(c["src"], {})[key] = (c["in"], m["blk"], m["wht"])
         self._meas[key] = m
         return m
 
+    TOE = (0.02, 0.12)        # the face lift leaves levels under 5/255 alone and is at full strength from 31/255
+    KNEE, CEIL = 0.80, 245 / 255      # highlights above 204 roll off towards 245 (rules.md rule 4: nothing at 250)
+
+    @staticmethod
+    def lift(v, gam):
+        """The face exposure: a gamma on the mid-tones with a fixed toe, so black stays black (a plain gamma of 0.68
+        takes a shadow at 20/255 to 45: milky). v = brightest channel, 0..1."""
+        v = np.clip(v, 0.0, 1.0)
+        u = np.clip((v - Render.TOE[0]) / (Render.TOE[1] - Render.TOE[0]), 0, 1)
+        return v + u * u * (3 - 2 * u) * (np.power(np.maximum(v, 1e-6), gam) - v)
+
+    def lift_cube(self, gam, n=49):
+        """3D LUT for the lift: every pixel is scaled by lift(max channel) / max channel, which keeps its hue and
+        saturation (a per-channel curve would wash coloured club light towards white)."""
+        path = os.path.join(self.tmp, f"lift{int(round(gam * 1000)):04d}.cube")
+        if not os.path.exists(path):
+            g = np.linspace(0, 1, n)
+            b, gg, r = np.meshgrid(g, g, g, indexing="ij")          # .cube order: red changes fastest
+            rgb = np.stack([r, gg, b], -1).reshape(-1, 3)
+            v = rgb.max(1)
+            out = np.clip(rgb * (self.lift(v, gam) / np.maximum(v, 1e-6))[:, None], 0, 1)
+            tmp = f"{path}.{threading.get_ident()}"
+            with open(tmp, "w") as f:
+                f.write(f"LUT_3D_SIZE {n}\n" + "\n".join("%.5f %.5f %.5f" % tuple(x) for x in out.tolist()) + "\n")
+            os.replace(tmp, path)
+        return path
+
+    def cube_table(self, path):
+        """A .cube file as an (N, N, N, 3) array indexed [blue][green][red]; None if it cannot be read."""
+        if path not in self._cube:
+            tab = None
+            try:
+                rows = [l.split() for l in open(path, encoding="utf-8", errors="ignore") if l[:1] in "0123456789-."]
+                arr = np.array([r[:3] for r in rows if len(r) >= 3], np.float32)
+                n = int(round(len(arr) ** (1 / 3)))
+                if n >= 2 and n ** 3 == len(arr):
+                    tab = arr.reshape(n, n, n, 3)
+            except (OSError, ValueError):
+                pass
+            self._cube[path] = tab
+        return self._cube[path]
+
+    @staticmethod
+    def apply_cube(tab, rgb):
+        n = tab.shape[0]
+        x = np.clip(rgb, 0, 1) * (n - 1)
+        i = np.minimum(x.astype(np.int32), n - 2)
+        f = x - i
+        r, g, b = i[..., 0], i[..., 1], i[..., 2]
+        fr, fg, fb = f[..., 0:1], f[..., 1:2], f[..., 2:3]
+        c = lambda db, dg, dr: tab[b + db, g + dg, r + dr]
+        lo = (c(0, 0, 0) * (1 - fr) + c(0, 0, 1) * fr) * (1 - fg) + (c(0, 1, 0) * (1 - fr) + c(0, 1, 1) * fr) * fg
+        hi = (c(1, 0, 0) * (1 - fr) + c(1, 0, 1) * fr) * (1 - fg) + (c(1, 1, 0) * (1 - fr) + c(1, 1, 1) * fr) * fg
+        return lo * (1 - fb) + hi * fb
+
     def exposure(self, c, look):
-        """(black point 0..0.12, gamma 0.62..1, noise) for a clip, shared across its "scene"."""
+        """(black point 0..0.16, lift gamma 0.625..1, noise, black trim after the LUT 0..0.12) for a clip.
+        The lift is shared across a "scene"; both black points are the clip's own."""
         g = self.looks.get(look, {})
         if not g:
-            return 0.0, 1.0, 0.0
+            return 0.0, 1.0, 0.0, 0.0
         m = self.sample(c)
-        blk, fv = m["blk"], m["fv"]
+        blk, fv, fy = m["blk"], m["fv"], m["fy"]
         sc = c.get("scene")
+        mates = [m]
         if sc is not None:
-            mates = [self.sample(x) for x, _ in self.all_src_clips() if x.get("scene") == sc and "out" in x]
-            if mates:
-                blk = float(np.median([x["blk"] for x in mates]))
-                fvs = [x["fv"] for x in mates if x["fv"] is not None]
-                fv = float(np.median(fvs)) if fvs else None
-        T = g.get("face_target", 115) / 255
-        b, gam = 0.0, 1.0
-        for _ in range(4):
-            t0 = (10 / 255) ** (1 / gam)                    # black lands on 10/255 AFTER the gamma
-            b = min(max((blk / 255 - t0) / (1 - t0), 0.0), 0.12) if blk > 10 else 0.0
-            if fv is None:
-                break
-            x = (fv / 255 - b) / (1 - b)
-            full = min(max(math.log(T) / math.log(x), 0.5), 1.0) if 0.004 < x < 1 else (0.5 if x <= 0.004 else 1.0)
-            gam = 1 - 0.75 * (1 - full)
-        return b, gam, m["noise"]
+            mates = [self.sample(x) for x, _ in self.all_src_clips() if x.get("scene") == sc and "out" in x] or [m]
+            faces = [x for x in mates if x["fv"] is not None]
+            fv = float(np.median([x["fv"] for x in faces])) if faces else None
+            fy = float(np.median([x["fy"] for x in faces])) if faces else None
+        T, sat0 = g.get("face_target", 115) / 255, float(g.get("saturation", 1))
+
+        def black(k):                                      # the clip's darkest 0.5% lands on 10/255, never lifted
+            return min(max((k - 10) / 245, 0.0), 0.16)
+
+        # the face is measured with its scene's shared black, so every mate gets the same lift
+        bs = black(float(np.median([x["blk"] for x in mates])))
+
+        def face_after(gam):                               # brightest face channel after black point, lift and the
+            v = max((fv / 255 - bs) / (1 - bs), 1e-4)      # saturation step that follows
+            yl = max((min(fy, fv) / 255 - bs) / (1 - bs), 1e-4)
+            v2 = float(self.lift(v, gam))
+            yl2 = yl * v2 / v
+            return yl2 + sat0 * (v2 - yl2)
+
+        gam = 1.0
+        if fv is not None and face_after(1.0) < T:         # only ever brightens
+            lo, hi = 0.5, 1.0
+            for _ in range(18):
+                mid = (lo + hi) / 2
+                lo, hi = (lo, mid) if face_after(mid) < T else (mid, hi)
+            gam = 1 - 0.75 * (1 - (lo + hi) / 2)            # applied at 75%: range 0.625-1
+        b = black(blk)
+        # what the black point, the lift and the LUT leave as this clip's black: trimmed back to 10/255 afterwards
+        b2 = 0.0
+        px = m.get("px")
+        if px is not None and px.size:
+            x = np.clip((px.reshape(-1, 3).astype(np.float32) / 255 - b) / (1 - b), 0, 1)
+            if gam < 0.995:
+                v = x.max(1)
+                x = x * (self.lift(v, gam) / np.maximum(v, 1e-6))[:, None]
+            lut = self.lut_path(g["lut"]) if g.get("lut") and float(g.get("strength", 0)) > 0 else None
+            tab = self.cube_table(lut) if lut else None
+            if tab is not None:
+                st = float(g["strength"])
+                x = self.apply_cube(tab, x) * st + x * (1 - st)
+            yl = x @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+            b2 = min(max((float(np.percentile(yl, 0.5)) * 255 - 10) / 245, 0.0), 0.12)
+        return b, gam, m["noise"], b2
 
     def grade(self, c, look):
         """Filters from BT.709 YUV to graded BT.709 8-bit YUV."""
         g = self.looks.get(look, {})
         if not g:
             return ["format=yuv420p"], ""
-        b, gam, noise = self.exposure(c, look)
+        b, gam, noise, b2 = self.exposure(c, look)
         mode = c.get("denoise")
         noisy = noise > STYLE["grade"]["noisy_above"] or gam < 0.75
         if mode is None:
@@ -803,16 +1162,20 @@ class Render:
         if b > 0.002:
             f.append(f"colorlevels=rimin={b:.4f}:gimin={b:.4f}:bimin={b:.4f}")
         if gam < 0.995:
-            e = f"pow(val/maxval,{gam:.3f})*maxval"
-            f.append(f"lutrgb=r='{e}':g='{e}':b='{e}'")
+            f.append(f"lut3d='{self.lift_cube(gam)}'")
         if g.get("curves"):
             f.append(f"curves=all='{g['curves']}'")
         lut = self.lut_path(g["lut"]) if g.get("lut") else None
         if lut and float(g.get("strength", 0)) > 0:
             # blend: first input * opacity + second * (1 - opacity); the LUT branch goes first so strength = LUT share
             f.append(f"split[ga][gb];[gb]lut3d='{lut}'[gc];[gc][ga]blend=all_mode=normal:all_opacity={g['strength']}")
+        # last in RGB: trim the black the lift and the LUT left back to 10/255, and roll highlights off under 245
+        kn, ce = self.KNEE, self.CEIL
+        x = f"clip((val/maxval-{b2:.4f})/{1 - b2:.4f},0,1)"
+        e = f"maxval*if(gt({x},{kn}),{kn}+{ce - kn:.4f}*tanh(({x}-{kn})/{ce - kn:.4f}),{x})"
+        f.append(f"lutrgb=r='{e}':g='{e}':b='{e}'")
         f.append("scale=out_color_matrix=bt709:out_range=tv:sws_dither=ed,format=yuv420p")
-        sat = float(g.get("saturation", 1)) * min(1 / math.sqrt(gam), 1.25)
+        sat = float(g.get("saturation", 1))
         if abs(sat - 1) > 0.004:
             f.append(f"hue=s={sat:.3f}")
         sh = float(g.get("sharpen", 0))
@@ -820,7 +1183,8 @@ class Render:
             f.append(f"unsharp=5:5:{sh}:5:5:0")
         if g.get("deband") or gam < 0.75:
             f.append("deband=1thr=0.02:2thr=0.02:3thr=0.02:range=16:blur=1")
-        note = f"black {b * 255:.0f} gamma {gam:.2f}" + (" noisy" if noise > STYLE["grade"]["noisy_above"] else "")
+        note = (f"black {b * 255:.0f} lift {gam:.2f}" + (f" trim {b2 * 255:.0f}" if b2 > 0.002 else "")
+                + (" noisy" if noise > STYLE["grade"]["noisy_above"] else ""))
         return f, note
 
     # ------------------------------------------------------------ per-clip video chain
@@ -837,9 +1201,16 @@ class Render:
         ss = c["in"] - lead_src
         span = (c["out"] - c["in"]) + lead_src + (tail / fps + 0.3) * max(x[1] for x in self.ramp_points(c)) + 0.2
         ins = ["-ss", f"{ss:.5f}", "-t", f"{span:.5f}", "-i", c["src"]]
-        f = ["setpts=PTS-STARTPTS"]
+        # no PTS-STARTPTS here: after -ss the first frame sits a fraction of a frame past "in", and fps (round=near)
+        # puts it on the nearest output frame, so picture is within half a frame of the sound, not up to one early
+        f = []
+        fr = c.get("freeze", 0)
+        fr_flash = isinstance(fr, dict) and fr.get("flash", False)
+        fr = float(fr.get("dur", 0) if isinstance(fr, dict) else fr)
         if c.get("reverse"):
-            f += [f"trim=duration={c['out'] - c['in']:.5f}", "reverse", "setpts=PTS-STARTPTS"]
+            f += ["setpts=PTS-STARTPTS", f"trim=duration={c['out'] - c['in']:.5f}", "reverse", "setpts=PTS-STARTPTS"]
+        elif fr > 0:
+            f.append(f"trim=end={c['out'] - c['in'] + lead_src:.5f}")       # the hold is the frame at "out", not later
         expr = self.ramp_expr(c)
         if expr and expr != "PTS":
             f.append(f"setpts='{expr}'")
@@ -870,6 +1241,9 @@ class Render:
         gf, note = self.grade(c, look)
         f += gf
         t0 = lead / fps                                   # effect clock starts at the clip's own first frame
+        if fr > 0 and fr_flash:
+            tf = t0 + self.ramp_out(c, c["out"] - c["in"])
+            f.append(f"fade=t=in:st={tf:.4f}:d=0.15:color=white:enable='gte(t,{tf:.4f})'")
         for x in c.get("fx", []):
             if x == "bw":
                 f.append("hue=s=0,eq=contrast=1.15")
@@ -914,10 +1288,66 @@ class Render:
             v = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "16"]
         else:
             v = ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0"]
-        return v + ["-pix_fmt", "yuv420p", "-r", self.fps_s, "-an", "-video_track_timescale", "90000", path]
+        # the track timescale must hold one frame exactly (1001 ticks at 59.94), or the join drifts off the frame grid
+        ts = self.fps.numerator if self.fps.denominator != 1 else 90000
+        return v + ["-pix_fmt", "yuv420p", "-r", self.fps_s, "-an", "-video_track_timescale", str(ts), path]
+
+    def part(self, path, args, what):
+        """Encode one part, or take it from the cache when the same command was run on the same files before.
+        The key covers every ffmpeg argument (so the grade, the look, the format and the draft flag), the size and
+        modification time of every input and the content of the temp files it reads (LUT copies, fonts)."""
+        full = args + self.part_args(path)
+        hit = None
+        if self.cache:
+            h = hashlib.sha256(FFVER.encode())
+            for k, a in enumerate(full[:-1]):
+                a = str(a)
+                h.update(a.replace(self.tmp, "$TMP").encode() + b"\0")
+                for f in sorted(set(re.findall(re.escape(self.tmp) + r"/[\w.\-]+", a))):
+                    if os.path.isfile(f):
+                        h.update(hashlib.sha256(open(f, "rb").read()).digest())
+                if k and full[k - 1] == "-i" and os.path.isfile(a) and not a.startswith(self.tmp):
+                    st = os.stat(a)
+                    h.update(f"{os.path.abspath(a)}|{st.st_size}|{st.st_mtime_ns}".encode())
+            hit = os.path.join(self.cache, h.hexdigest()[:40] + ".mov")
+            if os.path.exists(hit):
+                try:
+                    try:
+                        os.link(hit, path)
+                    except OSError:
+                        shutil.copyfile(hit, path)
+                    os.utime(hit)
+                    self.cache_hits += 1
+                    return
+                except OSError:
+                    pass
+        ff(full, what)
+        if hit:
+            try:
+                tmpc = f"{hit}.{os.getpid()}.{threading.get_ident()}"
+                try:
+                    os.link(path, tmpc)
+                except OSError:
+                    shutil.copyfile(path, tmpc)
+                os.replace(tmpc, hit)
+            except OSError:
+                pass
+
+    def prune_cache(self):
+        try:
+            lim = float(os.environ.get("JOE_CACHE_GB", 4)) * 1e9
+            fs = sorted(((os.stat(os.path.join(self.cache, f)).st_mtime, os.path.join(self.cache, f))
+                         for f in os.listdir(self.cache)), reverse=True)
+            tot = 0
+            for _, f in fs:
+                tot += os.path.getsize(f)
+                if tot > lim:
+                    os.remove(f)
+        except OSError:
+            pass
 
     def render_group(self, gi, group):
-        path = os.path.join(self.tmp, f"part{gi:04d}.mkv")
+        path = os.path.join(self.tmp, f"part{gi:04d}.mov")
         W, H, F, fps = self.w, self.h, self.fps_s, self.fpsf
         it = group[0]
         nf = sum(x["nf"] for x in group)
@@ -929,7 +1359,8 @@ class Render:
             vf = "format=yuv420p"
             if it["c"].get("signoff"):
                 vf += ",fade=t=in:st=0:d=0.12:color=white"
-            ff(["-f", "lavfi", "-i", src, "-vf", vf, "-frames:v", str(nf)] + self.part_args(path), f"clips[{it['idx']}]")
+            self.part(path, ["-f", "lavfi", "-i", src, "-vf", vf, "-frames:v", str(nf)],
+                      f"clips[{it['idx']}]")
         elif it["kind"] in ("split", "grid"):
             c = it["c"]
             subs = c[it["kind"]]
@@ -958,13 +1389,13 @@ class Render:
                 en = f":enable='gte(t,{k * st:.4f})'" if st > 0 and k else ""
                 fc.append(f"[b{k}][c{k}]overlay={cells[k][0]}:{cells[k][1]}:eof_action=pass{en}[b{k + 1}]")
             fc.append(f"[b{len(subs)}]format=yuv420p[v]")
-            ff(ins + ["-filter_complex", ";".join(fc), "-map", "[v]", "-frames:v", str(nf)] + self.part_args(path),
-               f"clips[{it['idx']}]")
+            self.part(path, ins + ["-filter_complex", ";".join(fc), "-map", "[v]", "-frames:v", str(nf)],
+                      f"clips[{it['idx']}]")
         elif len(group) == 1:
             ins, ch, note = self.clip_chain(it["c"], it["nf"], W, H, t_on=it["f0"] / fps)
             it["note"] = note
-            ff(ins + ["-filter_complex", f"[0:v]{ch}[v]", "-map", "[v]", "-frames:v", str(nf)] + self.part_args(path),
-               f"clips[{it['idx']}]")
+            self.part(path, ins + ["-filter_complex", f"[0:v]{ch}[v]", "-map", "[v]", "-frames:v", str(nf)],
+                      f"clips[{it['idx']}]")
         else:                                              # clips joined by transitions
             ins, fc, L = [], [], 0
             ks = []
@@ -993,10 +1424,11 @@ class Render:
                             f",gblur=sigma=0.1:sigmaV={max(H // 42, 8)}:enable='between(t,{off:.4f},{off + d:.4f})'"
                             if kind.startswith("slide") else "")
                     fc.append(f"[{cur}][g{j}]xfade=transition={kind}:duration={d:.5f}:offset={off:.5f}{blur},{tb}[x{j}]")
-                    cur, L = f"x{j}", L + x["nf"] + tail
+                    # xfade gives len(a) + len(b) - duration frames: the incoming clip's lead frames are used up
+                    cur, L = f"x{j}", L + x["nf"] + tail - k
             fc.append(f"[{cur}]format=yuv420p[v]")
-            ff(ins + ["-filter_complex", ";".join(fc), "-map", "[v]", "-frames:v", str(nf)] + self.part_args(path),
-               f"clips[{group[0]['idx']}..{group[-1]['idx']}]")
+            self.part(path, ins + ["-filter_complex", ";".join(fc), "-map", "[v]", "-frames:v", str(nf)],
+                      f"clips[{group[0]['idx']}..{group[-1]['idx']}]")
         got = self.count_frames(path)
         if got != nf:
             raise EDLError(f"clips[{it['idx']}]: rendered {got} frames, planned {nf}")
@@ -1015,6 +1447,39 @@ class Render:
             a += ["-af", af]
         raw = ff_raw(a + ["-ar", str(SR), "-ac", "2", "-f", "f32le", "-"], "decoding audio of " + os.path.basename(src))
         return np.frombuffer(raw, np.float32).reshape(-1, 2).copy()
+
+    _rb = None
+
+    def stretch(self, sp):
+        """(audio filter, lag in seconds) for playing sound at speed sp with picture and sound onsets together.
+        rubberband keeps the pitch and its lag is constant per speed (measured here on a click, then removed);
+        without it the sample rate is changed instead (the pitch follows the speed, onsets exact)."""
+        key = round(sp, 6)
+        if key in self._stretch:
+            return self._stretch[key]
+        if Render._rb is None:
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True)
+            Render._rb = " rubberband " in r.stdout
+        res = (f"aresample={SR},asetrate={SR * sp:.3f},aresample={SR}", 0.0)
+        if Render._rb:
+            af = f"aresample={SR},rubberband=tempo={sp:.6f}:transients=crisp:detector=percussive:window=short"
+            lags = []
+            for t0 in (0.60, 0.83):                        # a 2 ms click at t0*sp must come out at t0
+                raw = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                                      f"aevalsrc='0.8*sin(2*PI*1000*t)*between(t,{t0 * sp:.5f},{t0 * sp + 0.002:.5f})':"
+                                      f"d={1.6 * sp:.4f}:s={SR}", "-af", af, "-ar", str(SR), "-ac", "1", "-f", "f32le", "-"],
+                                     capture_output=True).stdout
+                a = np.abs(np.frombuffer(raw, np.float32))
+                if len(a) and a.max() > 0.01:
+                    lags.append(float(np.argmax(a > a.max() * 0.5)) / SR - t0)
+            if lags:
+                res = (af, float(np.mean(lags)))
+            else:
+                warn("rubberband could not be measured; slowed/sped natural sound is repitched instead")
+        elif abs(sp - 1) > 0.02:
+            warn(f"nat: no rubberband filter in this ffmpeg; sound at {sp}x follows the speed in pitch")
+        self._stretch[key] = res
+        return res
 
     def filt(self, x, af, extra_in=None):
         """Run a float stereo array through an ffmpeg audio filter; the length is kept."""
@@ -1082,18 +1547,21 @@ class Render:
                 continue
             lead, tail = float(c.get("a_lead", 0)), float(c.get("a_tail", 0))
             lead = min(lead, c["in"] / sp)
-            tempo, s = [], sp
-            while s > 2:
-                tempo.append("atempo=2.0"); s /= 2
-            while s < 0.5:
-                tempo.append("atempo=0.5"); s *= 2
-            if abs(s - 1) > 1e-6:
-                tempo.append(f"atempo={s:.6f}")
             fr = c.get("freeze", 0)
             fr = fr.get("dur", 0) if isinstance(fr, dict) else fr
             moving = it["nf"] / fps - float(fr)
-            x = self.decode(c["src"], c["in"] - lead * sp, (moving + lead + tail) * sp + 0.05, ",".join(tempo) or None)
             n = int(round((moving + lead + tail) * SR))
+            if abs(sp - 1) < 1e-6:
+                x = self.decode(c["src"], c["in"] - lead, moving + lead + tail + 0.05)
+            else:
+                # a time-stretcher moves onsets (atempo: 10-170 ms early, and not by a constant). Decode with a
+                # pre-roll, measure this stretcher's own lag on a click at this speed, and cut the head to match
+                af, lag = self.stretch(sp)
+                src0 = c["in"] - lead * sp
+                pre = min(0.25, src0 / sp)
+                x = self.decode(c["src"], src0 - pre * sp, (moving + lead + tail + pre + 0.3) * sp, af)
+                k0 = int(round((pre + lag) * SR))
+                x = x[k0:] if k0 >= 0 else np.concatenate([np.zeros((-k0, 2), np.float32), x])
             x = x[:n]
             if len(x) < 64:
                 continue
@@ -1136,17 +1604,32 @@ class Render:
                 mixv = np.clip((tt - float(m["filter_until"])) / 0.15 + 1, 0, 1)[:, None]
                 x = lp * (1 - mixv) + x * mixv
             x *= float(m.get("gain", 1))
-            fi = int(float(m.get("fade_in", 0)) * SR)
+            fi = int(float(m.get("fade_in", 0.02)) * SR)
             if fi:
                 x[:fi] *= np.linspace(0, 1, min(fi, len(x)), dtype=np.float32)[:fi, None]
             a0 = int(round(at * SR))
             self.place(music, x, a0)
-            end = min(a0 + len(x), N)
-            if end < N - int(0.1 * SR):
-                warn(f"music ends at {end / SR:.2f}s; the film runs to {self.total:.2f}s")
-            fo = min(int(float(m.get("fade_out", 0.6)) * SR), end)
+            end = max(min(a0 + len(x), N), 0)                  # fade out where the music stops: film end or track end
+            fo = min(int(float(m.get("fade_out", 0.6)) * SR), max(end - max(a0, 0), 0))
             if fo > 0:
                 music[end - fo:end] *= np.linspace(1, 0, fo, dtype=np.float32)[:, None]
+            ts = m.get("tape_stop")
+            if ts and 0 <= ts["at"] < self.total:
+                i0, n = int(ts["at"] * SR), max(int(float(ts.get("dur", 0.6)) * SR), 64)
+                u = np.arange(n, dtype=np.float64) / n
+                pos = i0 + n * (u - u * u / 2)                     # playback speed falls 1 -> 0 in a straight line
+                k = np.minimum(pos.astype(np.int64), N - 2)
+                fr = (pos - k).astype(np.float32)[:, None]
+                seg = music[k] * (1 - fr) + music[k + 1] * fr
+                seg *= np.clip((1 - u) / 0.25, 0, 1).astype(np.float32)[:, None]      # the last quarter dies away
+                i1 = min(i0 + n, N)
+                music[i0:i1] = seg[:i1 - i0]
+                i2 = min(int(ts["resume"] * SR), N) if "resume" in ts else N
+                music[i1:i2] = 0
+                r = min(int(0.005 * SR), N - i2)
+                if r > 0:
+                    music[i2:i2 + r] *= np.linspace(0, 1, r, dtype=np.float32)[:, None]
+                notes.append(f"tape stop at {ts['at']}s")
             for a, b2 in m.get("mute", []):
                 i0, i1, r = int(a * SR), int(b2 * SR), int(0.005 * SR)
                 g = np.ones(N, np.float32)
@@ -1156,14 +1639,41 @@ class Render:
             if duck_db.any():
                 music *= (10 ** (duck_db / 20))[:, None]
                 notes.append(f"music ducked {-duck_db.min():.0f} dB under speech")
+        sd = STYLE["sound"]
+        hit_db = np.zeros(N, np.float32)
         for x in e.get("sfx", []):
             if x["at"] >= self.total:
                 warn(f"sfx at {x['at']}s is after the end of the film ({self.total:.2f}s)")
                 continue
-            self.place(sfxb, self.decode(x["src"]) * float(x.get("gain", 1)), int(round(x["at"] * SR)))
-        if m and m.get("sfx_duck", STYLE["sound"]["sfx_duck"]) and np.abs(sfxb).max() > 1e-4:
-            music = self.filt(music, "[0:a][1:a]" + STYLE["sound"]["sfx_sidechain"] + "[o]", sfxb)
+            y = self.decode(x["src"]) * float(x.get("gain", 1))
+            a0 = int(round(x["at"] * SR))
+            self.place(sfxb, y, a0)
+            # The music makes room for the ATTACK of a hit only: a short, shallow dip. An effect's tail does not hold
+            # the music down (a side-chain keyed on the whole effect took 3-8 dB out of the drop for up to 0.75 s),
+            # and slow-attack sounds (riser, swell, whoosh) do not dip it at all.
+            env = np.abs(y).max(1) if len(y) else np.zeros(1, np.float32)
+            pk = float(env.max())
+            on = int(np.argmax(env > 0.5 * pk)) if pk > 0 else 0
+            if pk > 0.05 and on < int(0.15 * SR):
+                depth = float(sd.get("sfx_duck_db", 2.5)) * min(1.0, pk / 0.3)
+                i0 = a0 + on
+                at_n, hold, rel = int(0.005 * SR), int(float(sd.get("sfx_duck_hold_ms", 60)) / 1000 * SR), \
+                    max(int(float(sd.get("sfx_duck_release_ms", 50)) / 1000 * SR), 1)
+                shape = np.concatenate([np.linspace(0, 1, at_n, dtype=np.float32), np.ones(hold, np.float32),
+                                        np.linspace(1, 0, rel, dtype=np.float32)]) * -depth
+                j0 = i0 - at_n
+                k0, k1 = max(j0, 0), min(j0 + len(shape), N)
+                if k1 > k0:
+                    hit_db[k0:k1] = np.minimum(hit_db[k0:k1], shape[k0 - j0:k1 - j0])
+        if m and m.get("sfx_duck", sd.get("sfx_duck", True)) and hit_db.any():
+            music *= (10 ** (hit_db / 20))[:, None]
+            notes.append(f"music dips {-hit_db.min():.1f} dB under the attack of {int((np.diff((hit_db < 0).astype(np.int8)) > 0).sum() + (hit_db[0] < 0))} hit(s)")
         mix = music + speech + amb + sfxb
+        # AAC overshoots by up to 4 dB when a film starts at full level from its first sample: 30 ms in, 10 ms out
+        for n_f, ramp in ((min(int(0.03 * SR), N // 2), (0, 1)), (min(int(0.01 * SR), N // 2), (1, 0))):
+            if n_f:
+                sl = slice(0, n_f) if ramp == (0, 1) else slice(N - n_f, N)
+                mix[sl] *= np.linspace(ramp[0], ramp[1], n_f, dtype=np.float32)[:, None]
         peak = float(np.abs(mix).max()) if N else 0.0
         target = float(e.get("lufs", STYLE["delivery"]["lufs"]))
         wav = os.path.join(self.tmp, "mix.f32")
@@ -1193,7 +1703,17 @@ class Render:
                 info = "too quiet or short to measure; level untouched"
         mix.tofile(wav)
         self.audio_info = "; ".join([info] + notes)
+        self.mix_tp = self.loudness(["-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", wav])[1] if peak > 1e-4 else -99.0
         return wav
+
+    def tame_peaks(self, wav, over):
+        """The encoded file peaked `over` dB above the ceiling: limit the mix that much lower and say so."""
+        mix = np.fromfile(wav, np.float32).reshape(-1, 2)
+        lim = self.mix_tp - over - 0.3
+        mix = self.filt(mix, f"aresample=192000,alimiter=limit={lim:.1f}dB:level=disabled:attack=3:release=60:latency=1,"
+                             f"aresample={SR}")
+        mix.tofile(wav)
+        self.audio_info += f"; limiter added at {lim:.1f} dB after the AAC encode peaked {over:.1f} dB over the ceiling"
 
     # ------------------------------------------------------------ titles and captions
     def text_ratio(self, line):
@@ -1216,11 +1736,28 @@ class Render:
         out = "".join(ch for ch in s if ch in "\n" or ord(ch) in self.glyphs or ch == " ")
         if out != s:
             gone = sorted({ch for ch in s if ch not in out})
-            warn(f"title text: dropped {' '.join(repr(g) for g in gone)} (the font has no such character)")
+            warn(f"text: dropped {' '.join(repr(g) for g in gone)} (the font has no such character)")
         return re.sub(r" {2,}", " ", out).strip()
 
-    def build_titles(self):
-        """drawtext filters and overlay inputs for all titles (+ the sign-off cards)."""
+    def luma_under(self, cut, times, x, y, bw, bh):
+        """(highest mean luma 0-255 under a box of the cut over the given times, that time), or None."""
+        x, y = max(int(x), 0), max(int(y), 0)
+        bw, bh = max(min(int(bw), self.w - x), 2), max(min(int(bh), self.h - y), 2)
+        best = None
+        for t in times:
+            t = min(max(t, 0), self.total - 1 / self.fpsf)
+            r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{t:.3f}", "-i", cut, "-frames:v", "1", "-vf",
+                                f"crop={bw}:{bh}:{x}:{y},scale=32:8:flags=area:in_range=tv:out_range=pc,format=gray",
+                                "-f", "rawvideo", "-"], capture_output=True)
+            if len(r.stdout) == 256:
+                v = float(np.frombuffer(r.stdout, np.uint8).mean())
+                if best is None or v > best[0]:
+                    best = (v, t)
+        return best
+
+    def build_titles(self, cut=None):
+        """drawtext filters and overlay inputs for all titles (+ the sign-off cards). cut = the joined picture,
+        read to see how bright it is under each title."""
         e, w, h, fps = self.edl, self.w, self.h, self.fpsf
         titles = [dict(t) for t in e.get("titles", [])]
         for it in self.items:
@@ -1229,7 +1766,7 @@ class Render:
                 titles.append({"text": so if isinstance(so, str) else "JOE SAW THIS", "pos": "center", "anim": "pop",
                                "start": it["f0"] / fps, "end": (it["f0"] + it["nf"]) / fps})
         col = STYLE["titles"]["main"]["color"]
-        pos = {"left": ("w*0.025", "(h-th)/2", h / 14), "right": ("w*0.975-tw", "(h-th)/2", h / 14),
+        pos = {"left": ("w*0.025", "(h-th)/2", h / 9.5), "right": ("w*0.975-tw", "(h-th)/2", h / 9.5),
                "center": ("(w-tw)/2", "(h-th)/2", h / 9), "sub": ("(w-tw)/2", "h*0.80", max(w, h) / 36)}
         if h > w:   # 9:16: stack name/date in the safe middle band
             s9 = w / 5
@@ -1258,7 +1795,7 @@ class Render:
             anim = t.get("anim", "fade")
             if anim in ("stagger", "wipe", "lowerthird"):
                 if kin_ok:
-                    size = min(size, maxw / max(self.text_ratio(text), 0.01))
+                    size = min(size, maxw / max(max(self.text_ratio(l) for l in text.split("\n")), 0.01))
                     overlays.append(self.kinetic(ti, t, text, p, size, colr, s, en))
                     continue
                 anim = "rise"
@@ -1287,13 +1824,31 @@ class Render:
             alpha = {"pop": "1", "fade": f"max(0,min(1,min((t-{s})/{f},({en}-t)/{f})))",
                      "rise": f"max(0,min(1,min((t-{s})/0.25,({en}-t)/{f})))"}[anim]
             dy = f"+{size * 0.45:.1f}*pow(1-min(1,(t-{s})/0.3),3)" if anim == "rise" else ""
+            # a dark edge and a drop shadow keep the title readable over a light wall; over a bright picture the
+            # edge is made heavier and the editor is told
+            bw, bo, sh_o = max(2, size // 22), 0.55, 0.45
+            if p != "sub" and cut:
+                tw_, th_ = widest * size, size * (0.8 + 1.18 * (len(lines) - 1))
+                env = {"w": w, "h": h, "tw": tw_, "th": th_}
+                try:
+                    bx, by = float(eval(x, {"__builtins__": {}}, env)), float(eval(y, {"__builtins__": {}}, env))
+                    lum = self.luma_under(cut, [s + 0.1, (s + en) / 2, en - 0.1], bx, by, tw_, th_)
+                except Exception:
+                    lum = None
+                if lum is not None and lum[0] > 140:
+                    bw, bo, sh_o = max(3, size // 16), 0.9, 0.7
+                    warn(f"title \"{text[:24]}\": the picture under it is bright (luma {lum[0]:.0f} of 255 at {lum[1]:.1f}s); "
+                         "it gets a heavier dark edge, but coloured text over a light wall is still weak on a phone. "
+                         "Start the title on a darker shot, move it (\"pos\"), or give it a dark \"color\"")
+            sx = max(1, size // 24)
             for n, line in enumerate(lines):
                 tf = os.path.join(self.tmp, f"t{ti}_{n}.txt")
                 open(tf, "w", encoding="utf-8").write(line)
+                edge = (f"borderw={max(2, size // 28)}:bordercolor=black@0.8" if p == "sub" else
+                        f"borderw={bw}:bordercolor=black@{bo}:shadowx={sx}:shadowy={sx}:shadowcolor=black@{sh_o}")
                 draws.append(f"drawtext=fontfile='{self.font}':textfile='{tf}':expansion=none:"
-                             f"x={x.replace('tw', 'text_w')}:y={y.replace('th', 'text_h')}+{int(n * size * 1.18)}{dy}:"
-                             f"fontsize={size}:fontcolor=0x{rgb601(colr)}:borderw={max(2, size // 28) if p == 'sub' else 2}:"
-                             f"bordercolor=black@{0.8 if p == 'sub' else 0.35}:alpha='{alpha}':enable='between(t,{s},{en})'")
+                             f"x='{x.replace('tw', 'text_w')}':y='{y.replace('th', 'text_h')}+{int(n * size * 1.18)}{dy}':"
+                             f"fontsize={size}:fontcolor=0x{rgb601(colr)}:{edge}:alpha='{alpha}':enable='between(t,{s},{en})'")
         return draws, overlays
 
     def kinetic_available(self):
@@ -1322,7 +1877,17 @@ class Render:
             return None
         sys.path.insert(0, HERE)
         import captions as cp
-        words = {os.path.abspath(self.path(k)): json.load(open(self.path(v))) for k, v in cap["words"].items()}
+        words = {}
+        for k, v in cap["words"].items():
+            src = os.path.abspath(self.path(k))
+            try:
+                ws = cp.load_words(json.load(open(self.path(v))), probe(src)["dur"] if os.path.exists(src) else None)
+            except (KeyError, TypeError, ValueError, AttributeError) as ex:
+                raise EDLError(f"captions: {v} is not a word-timing file ({type(ex).__name__}: {ex}); it needs "
+                               "{\"words\": [{\"text\", \"start\", \"end\"}]}")
+            for w_ in ws:                                  # characters the font lacks (emoji) would draw as boxes
+                w_["text"] = self.clean_text(w_["text"])
+            words[src] = [w_ for w_ in ws if w_["text"]]
         segs = []
         for it in self.items:
             c = it["c"]
@@ -1349,7 +1914,7 @@ class Render:
         fmt = STYLE["delivery"][self.edl.get("format", "native")]
         fps = self.fpsf
         ins = ["-i", cut, "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", wav]
-        fc, cur = [], "0:v"
+        fc, cur = [f"[0:v]settb={self.fps.denominator}/{self.fps.numerator},setpts=N[v0]"], "v0"   # frame n sits at n/fps, whatever the container said
         if draws:
             fc.append(f"[{cur}]{','.join(draws)}[vt]"); cur = "vt"
         for k, o in enumerate(overlays):
@@ -1364,9 +1929,13 @@ class Render:
         if ass:
             tail.append(f"subtitles='{ass}':fontsdir='{os.path.dirname(self.font)}'")
         ow, oh = self.w, self.h
-        if ps.get("max_width") and self.w > ps["max_width"] and not self.draft:
-            ow = ps["max_width"]
-            oh = int(round(self.h * ow / self.w / 2)) * 2
+        k = 1.0
+        if ps.get("max_short") and min(self.w, self.h) > ps["max_short"]:
+            k = ps["max_short"] / min(self.w, self.h)
+        if ps.get("max_width") and self.w * k > ps["max_width"]:
+            k = ps["max_width"] / self.w
+        if k < 1 and not self.draft:
+            ow, oh = int(round(self.w * k / 2)) * 2, int(round(self.h * k / 2)) * 2
             tail.append(f"scale={ow}:{oh}:flags=lanczos+accurate_rnd")
         tail.append("format=yuv420p")
         fc.append(f"[{cur}]{','.join(tail)}[v]")
@@ -1397,13 +1966,109 @@ class Render:
             raise EDLError(f"{out}: sound is {ad:.3f}s, planned {self.total:.3f}s")
         I, TP = self.loudness(["-i", out])
         return (f"{out}  {ow}x{oh} {self.fps_s} fps  {self.total:.2f}s  "
-                + (f"{I:.1f} LUFS, true peak {TP:.1f} dBTP" if I > -69 else "silent"))
+                + (f"{I:.1f} LUFS, true peak {TP:.1f} dBTP" if I > -69 else "silent")), TP
+
+    # ------------------------------------------------------------ levels of the finished file
+    def out_box(self, c, box):
+        """A box given as 0..1 of the source frame -> 0..1 of the film frame (None when the fit bends the picture)."""
+        p = probe(c["src"])
+        fit = c.get("fit", "cover")
+        if fit == "fisheye":
+            return None
+        k = (min if fit == "pillar" else max)(self.w / p["w"], self.h / p["h"])
+        sw, sh = p["w"] * k, p["h"] * k
+        ox = (sw - self.w) * (float(c.get("focus", 0.5)) if fit == "cover" else 0.5)
+        oy = (sh - self.h) * (float(c.get("focus_y", 0.5)) if fit == "cover" else 0.5)
+        x0, y0, x1, y1 = box
+        o = [(x0 * sw - ox) / self.w, (y0 * sh - oy) / self.h, (x1 * sw - ox) / self.w, (y1 * sh - oy) / self.h]
+        o = [min(max(v, 0.0), 1.0) for v in o]
+        return o if o[2] - o[0] > 0.01 and o[3] - o[1] > 0.01 else None
+
+    def levels(self, film, quiet=False):
+        """Read the encoded film back: darkest 1% and brightest 1% of full-range luma (0-255) for every clip of
+        0.3 s or more, and the median luma inside its "face" box. Warns where rules.md rule 4 is missed: blacks
+        above 20 (milky), highlights above 250, a face under 40 or within 8 levels of the frame's black."""
+        rows, want = [], []
+        for it in self.items:
+            if it["kind"] != "clip" or it.get("burst") or it["nf"] / self.fpsf < 0.3:
+                continue
+            c = it["c"]
+            # past a flash / transition at the head, before a freeze-flash at the tail
+            n = it["f0"] + min(max(int(it["nf"] * 0.5), int(0.2 * self.fpsf)), it["nf"] - 1)
+            want.append((n, it))
+        if not want:
+            return []
+        sw = 480
+        sh = int(round(sw * self.h / self.w / 2)) * 2
+        sel = "+".join(f"eq(n,{n})" for n, _ in want)
+        raw = ff_raw(["-i", film, "-an", "-vf", f"select='{sel}',scale={sw}:{sh}:flags=area:in_range=tv:out_range=pc,"
+                      "format=gray", "-vsync", "0", "-f", "rawvideo", "-"], "reading levels of " + os.path.basename(film))
+        k = len(raw) // (sw * sh)
+        fr = np.frombuffer(raw[:k * sw * sh], np.uint8).reshape(k, sh, sw).astype(np.float32)
+        for (n, it), y in zip(want, fr):
+            c = it["c"]
+            look = c.get("look") or self.edl.get("look", "club")
+            p1, p99 = float(np.percentile(y, 1)), float(np.percentile(y, 99))
+            face = None
+            box = self.out_box(c, c["face"]) if c.get("face") else None
+            if box:
+                r0, r1 = int(box[1] * sh), max(int(box[3] * sh), int(box[1] * sh) + 2)
+                c0, c1 = int(box[0] * sw), max(int(box[2] * sw), int(box[0] * sw) + 2)
+                face = float(np.median(y[r0:r1, c0:c1]))
+            rows.append({"clip": it["idx"], "t": round(n / self.fpsf, 2), "look": look, "p1": round(p1), "p99": round(p99),
+                         "face": None if face is None else round(face)})
+            if quiet or not self.looks.get(look) or "bw" in c.get("fx", []) or "cctv" in c.get("fx", []):
+                continue
+            w_ = f"clips[{it['idx']}] at {n / self.fpsf:.1f}s"
+            if p1 > 20:
+                warn(f"levels: {w_}: darkest 1% is {p1:.0f} of 255 (target 16 or lower): milky blacks, "
+                     "unless this frame has no black in it (haze, a lit wall): look at the still")
+            if p99 > 250:
+                warn(f"levels: {w_}: brightest 1% is {p99:.0f} of 255 (ceiling 250): clipped highlights")
+            if face is not None and face < p1 + 8:
+                warn(f"levels: {w_}: face is {face:.0f}, within 8 levels of the frame's black ({p1:.0f}): a silhouette, "
+                     "use another take")
+            elif face is not None and round(face) < 40:
+                warn(f"levels: {w_}: face under 40 ({face:.0f} of 255): too dark to read on a phone")
+        return rows
+
+    @staticmethod
+    def levels_text(rows):
+        return "  levels (clip: darkest 1% / brightest 1% / face): " + "; ".join(
+            f"[{r['clip']}] {r['p1']}/{r['p99']}" + (f"/{r['face']}" if r["face"] is not None else "") for r in rows)
 
     # ------------------------------------------------------------ run
-    def run(self, mode="render"):
+    def make_tmp(self):
+        """A temp folder whose path is safe inside quoted ffmpeg filter arguments (LUT, font and text files are
+        named there): an apostrophe or backslash in $TMPDIR would end the quoting."""
+        bad = re.compile(r"['\\\\:%;,\[\]]")
+        for root in (tempfile.gettempdir(), self.cache, "/tmp", "/var/tmp", os.getcwd()):
+            if not root or bad.search(os.path.abspath(root)):
+                continue
+            try:
+                os.makedirs(root, exist_ok=True)
+                d = tempfile.mkdtemp(prefix="joe-edit-", dir=os.path.abspath(root))
+            except OSError:
+                continue
+            if os.path.abspath(root) != os.path.abspath(tempfile.gettempdir()):
+                warn(f"temp folder: {tempfile.gettempdir()} has a character ffmpeg filters cannot quote; using {root}")
+            return d
+        raise EDLError(f"no usable temp folder: {tempfile.gettempdir()} has a quote, colon or similar in its path. "
+                       "Set TMPDIR to a plain path")
+
+    def run(self, mode="render", film=None):
         self.validate()
         self.choose_format()
         self.build_timeline()
+        if mode == "levels":
+            rows = self.levels(film)
+            for r in rows:
+                print(f"  clips[{r['clip']:>2}] {r['t']:7.2f}s  look {r['look']:6s}  darkest 1% {r['p1']:3d}  brightest 1% {r['p99']:3d}"
+                      + (f"  face {r['face']}" if r["face"] is not None else ""))
+            for wmsg in WARN:
+                if wmsg.startswith("levels:"):
+                    print("warning: " + wmsg)
+            return
         if mode == "plan":
             print(json.dumps(self.plan(), indent=1))
             return
@@ -1415,8 +2080,29 @@ class Render:
                 print(f"  {s['start']:8.3f}  {s['dur']:6.3f}s  {s['frames']:4d}f  clips[{s['clip']}] {extra}")
             for wmsg in WARN:
                 print("warning: " + wmsg)
+            look0 = self.edl.get("look", "club")
+            nobox = [w_ for c, d, w_ in self.src_clips_where()
+                     if "burst" not in w_ and not c.get("face") and d >= 0.3 and self.looks.get(c.get("look") or look0)]
+            if nobox:
+                print(f"note: {len(nobox)} graded clip(s) have no \"face\" box ({', '.join(nobox[:8])}"
+                      + (" ..." if len(nobox) > 8 else "") + "). A face shot without one is not exposed for the face: "
+                      "run scripts/faces.py <edl> to get the boxes")
             return
-        self.tmp = tempfile.mkdtemp(prefix="joe-edit-")
+        if self.missing_luts and not self.draft:
+            raise EDLError(next(w_ for w_ in WARN if w_.startswith("LUT not found")))
+        self.tmp = self.make_tmp()
+        t_stage, stages = time.time(), []
+
+        def stage(name):
+            nonlocal t_stage
+            now = time.time()
+            stages.append(f"{name} {now - t_stage:.0f}s")
+            t_stage = now
+        if self.cache:
+            try:
+                os.makedirs(self.cache, exist_ok=True)
+            except OSError:
+                self.cache = None
         try:
             self.font = os.path.join(self.tmp, "font" + os.path.splitext(self.font_src)[1].lower())
             shutil.copyfile(self.font_src, self.font)
@@ -1434,36 +2120,76 @@ class Render:
             look0 = self.edl.get("look", "club")
             with cf.ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as ex:
                 list(ex.map(self.sample, [c for c in todo if self.looks.get(c.get("look") or look0)]))
-            for g in self.looks.values():
-                if g.get("lut"):
+            used = {c.get("look") or it["c"].get("look") or look0 for it in self.items
+                    for c in ([it["c"]] if it["kind"] == "clip" else it["c"].get("split", it["c"].get("grid", [])))}
+            for name in sorted(used):                      # resolve up front: lut_path is not thread-safe
+                g = self.looks.get(name) or {}
+                if g.get("lut") and float(g.get("strength", 0)) > 0:
                     self.lut_path(g["lut"])
+            stage("measure")
             with cf.ThreadPoolExecutor(max_workers=min(3, os.cpu_count() or 2)) as ex:
                 parts = list(ex.map(lambda a: self.render_group(*a), enumerate(self.groups)))
+            stage(f"clips ({len(self.groups) - self.cache_hits} encoded, {self.cache_hits} from cache)")
             lst = os.path.join(self.tmp, "list.txt")
             open(lst, "w").write("".join(f"file '{p}'\n" for p in parts))
-            cut = os.path.join(self.tmp, "cut.mkv")
-            log = ff(["-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", cut], "joining parts", level="warning")
+            cut = os.path.join(self.tmp, "cut.mov")
+            ts = self.fps.numerator if self.fps.denominator != 1 else 90000
+            log = ff(["-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", "-video_track_timescale", str(ts), cut],
+                     "joining parts", level="warning")
             if "Non-monotonic DTS" in log or "non monotonically" in log:
                 raise EDLError("joining parts produced timestamp errors:\n" + log[-800:])
             if self.count_frames(cut) != self.nframes:
                 raise EDLError(f"joined cut has {self.count_frames(cut)} frames, planned {self.nframes}")
+            for src, rows in self._flat.items():
+                rows = list(rows.values())
+                n_src = len({k for k in self._meas if k[0] == src})
+                warn(f"flat picture: {len(rows)} of {n_src} clips from {os.path.basename(src)} have black near "
+                     f"{np.median([r[1] for r in rows]):.0f} and white near {np.median([r[2] for r in rows]):.0f} of 255 "
+                     f"(first at {min(r[0] for r in rows):.1f}s). Camera log footage needs \"log\": \"slog3\" or an "
+                     "\"input_lut\"; an already-graded export looks like this too")
+            stage("join")
             wav = self.build_audio()
-            draws, overlays = self.build_titles()
+            stage("sound")
+            draws, overlays = self.build_titles(cut)
             ass = self.build_captions()
+            stage("titles")
             out = self.edl["out"]
-            lines = []
-            for ps in self.edl.get("deliver", ["master"]):
+            lines, tamed = [], False
+            deliver = self.edl.get("deliver", ["master"])
+            if self.draft and len(deliver) > 1:            # a draft is for looking at the cut: one file
+                print(f"  draft: only the first deliverable is written ({deliver[0]}); {', '.join(deliver[1:])} "
+                      "come with the full render")
+                deliver = deliver[:1]
+            first = None
+            for ps in deliver:
                 o = out if ps == "master" else f"{os.path.splitext(out)[0]}.{ps}{os.path.splitext(out)[1] or '.mp4'}"
-                lines.append(self.encode(cut, wav, ps, o, draws, overlays, ass))
+                first = first or o
+                line, tp = self.encode(cut, wav, ps, o, draws, overlays, ass)
+                ceil = float(STYLE["sound"]["true_peak_db"])
+                if tp > ceil + 0.1 and not tamed:           # checked on the encoded file, where it counts
+                    tamed = True
+                    self.tame_peaks(wav, tp - ceil)
+                    line, tp = self.encode(cut, wav, ps, o, draws, overlays, ass)
+                    if tp > ceil + 0.3:
+                        warn(f"true peak is {tp:.1f} dBTP after limiting (ceiling {ceil}); lower \"lufs\" or the sfx gains")
+                lines.append(line)
+                stage(f"encode {ps}")
+            lev = self.levels(cut)                           # read on the graded cut: titles do not count as highlights
+            stage("levels")
             print(f"{out}  {self.total:.2f}s  {len(self.items)} clips" + ("  DRAFT" if self.draft else ""))
             for l in lines:
                 print("  " + l)
             print(f"  sound: {self.audio_info}")
+            if self.cache_hits:
+                print(f"  parts: {self.cache_hits} of {len(self.groups)} unchanged since the last render, reused")
             if getattr(self, "cap_n", 0):
                 print(f"  captions: {self.cap_n} phrases")
-            notes = [f"clips[{it['idx']}] {it['note']}" for it in self.items if it.get("note") and "gamma 1.00" not in it["note"]]
+            notes = [f"clips[{it['idx']}] {it['note']}" for it in self.items if it.get("note") and "lift 1.00" not in it["note"]]
             if notes:
                 print("  exposure: " + "; ".join(notes[:12]) + (f" and {len(notes) - 12} more" if len(notes) > 12 else ""))
+            if lev:
+                print(self.levels_text(lev))
+            print("  time: " + ", ".join(stages))
             for wmsg in WARN:
                 print("warning: " + wmsg)
         finally:
@@ -1471,22 +2197,37 @@ class Render:
                 print("temp kept: " + self.tmp, file=sys.stderr)
             else:
                 shutil.rmtree(self.tmp, ignore_errors=True)
+            if self.cache:
+                self.prune_cache()
 
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = {a for a in sys.argv[1:] if a.startswith("--")}
-    if len(args) != 1 or flags - {"--check", "--plan", "--draft", "--keep"}:
+    known = {"--check", "--plan", "--draft", "--keep", "--no-cache", "--no-luts", "--levels"}
+    if "-h" in args or "--help" in flags:
+        print(__doc__)
+        return
+    if len(args) != (2 if "--levels" in flags else 1) or flags - known:
         sys.exit(__doc__.split("\n\n")[0])
     try:
         edl = json.load(open(args[0]))
     except (OSError, ValueError) as ex:
-        sys.exit(f"cannot read EDL: {ex}")
-    r = Render(edl, args[0], draft="--draft" in flags, keep="--keep" in flags)
+        sys.exit(f"render.py: cannot read EDL: {ex}")
+    if not isinstance(edl, dict):
+        sys.exit("render.py: the EDL must be a JSON object")
+    r = Render(edl, args[0], draft="--draft" in flags, keep="--keep" in flags, cache="--no-cache" not in flags,
+               no_luts="--no-luts" in flags)
+    mode = "levels" if "--levels" in flags else "plan" if "--plan" in flags else "check" if "--check" in flags else "render"
     try:
-        r.run("plan" if "--plan" in flags else "check" if "--check" in flags else "render")
+        r.run(mode, film=args[1] if mode == "levels" else None)
     except EDLError as ex:
         sys.exit(f"render.py: {ex}")
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, ZeroDivisionError) as ex:
+        if os.environ.get("JOE_DEBUG"):
+            raise
+        sys.exit(f"render.py: the edit list could not be read ({type(ex).__name__}: {ex}). Check it against the "
+                 "reference at the top of render.py (render.py --help); set JOE_DEBUG=1 for the traceback")
 
 
 if __name__ == "__main__":
