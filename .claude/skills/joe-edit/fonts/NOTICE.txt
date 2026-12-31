@@ -1,0 +1,5 @@
+BebasNeue-Regular.ttf
+Copyright 2019 The Bebas Neue Project Authors (https://github.com/dharmatype/Bebas-Neue)
+Designed by Ryoichi Tsunekawa, Dharma Type. "Bebas Neue" is a trademark of Dharma Type.
+Licensed under the SIL Open Font License, Version 1.1: https://scripts.sil.org/OFL
+The font is shipped unmodified. The full licence text is OFL.txt in the upstream repository above.

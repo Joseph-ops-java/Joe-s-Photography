@@ -1,0 +1,70 @@
+#!/usr/bin/env node
+// titles.js <spec.json> | --check : animated title as transparent PNG frames (the intro only; render.py holds the
+// last frame and fades it out). Needs Node + Playwright with Chromium; render.py falls back to drawtext without it.
+// spec: {template: "stagger"|"wipe"|"lowerthird", text, sub, pos: left|right|center|sub, size (px), color, accent,
+//        font (ttf path), w, h, fps, out (folder)}
+// Templates are deliberately restrained (rules.md rule 5): one move, under half a second, no bounce.
+const fs = require('fs');
+function pw() {
+  for (const m of ['playwright', process.env.JOE_PLAYWRIGHT || '', '/opt/node22/lib/node_modules/playwright']) {
+    if (!m) continue;
+    try { return require(m); } catch (e) { /* next */ }
+  }
+  return null;
+}
+const lib = pw();
+if (process.argv[2] === '--check') process.exit(lib ? 0 : 1);
+if (!lib) { console.error('playwright not found'); process.exit(1); }
+const s = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const W = s.w, H = s.h, port = H > W, size = Math.round(s.size);
+const ease = 'cubic-bezier(.2,.8,.2,1)';
+let box;                                   // where the block sits; mirrors render.py's drawtext positions
+if (s.template === 'lowerthird') box = `left:${W * 0.05}px;bottom:${H * (port ? 0.30 : 0.14)}px;text-align:left`;
+else if (port && s.pos !== 'sub') box = `left:0;width:${W}px;top:${s.pos === 'right' ? H * 0.38 + size * 0.95 : s.pos === 'left' ? H * 0.38 : H * 0.5 - size / 2}px;text-align:center`;
+else if (s.pos === 'left') box = `left:${W * 0.025}px;top:50%;transform:translateY(-50%);text-align:left`;
+else if (s.pos === 'right') box = `right:${W * 0.025}px;top:50%;transform:translateY(-50%);text-align:right`;
+else if (s.pos === 'sub') box = `left:0;width:${W}px;top:${H * (port ? 0.70 : 0.80)}px;text-align:center`;
+else box = `left:0;width:${W}px;top:50%;transform:translateY(-50%);text-align:center`;
+let body, dur;
+if (s.template === 'stagger') {
+  const chars = [...s.text];
+  body = `<div class="t" style="${box}"><span class="m">${chars.map((c, i) =>
+    `<span class="c" style="animation-delay:${(i * 0.035).toFixed(3)}s">${c === ' ' ? '&nbsp;' : esc(c)}</span>`).join('')}</span></div>`;
+  dur = 0.36 + chars.length * 0.035;
+} else if (s.template === 'wipe') {
+  body = `<div class="t" style="${box}"><span class="w">${esc(s.text)}</span></div>`;
+  dur = 0.4;
+} else {
+  body = `<div class="t lt" style="${box}"><div class="bar"></div><div class="n"><span class="w">${esc(s.text)}</span></div>` +
+    (s.sub ? `<div class="r"><span class="w2">${esc(s.sub)}</span></div>` : '') + `</div>`;
+  dur = 0.6;
+}
+const html = `<html><style>@font-face{font-family:T;src:url(file://${s.font})}
+html,body{margin:0;width:${W}px;height:${H}px;background:transparent;overflow:hidden}
+.t{position:absolute;font-family:T;font-size:${size}px;line-height:1;color:${s.color};white-space:nowrap;text-shadow:0 0 ${Math.max(2, size / 40)}px rgba(0,0,0,.35)}
+.m{display:inline-block;overflow:hidden;padding:${size * 0.06}px 0}
+.c{display:inline-block;animation:up .36s ${ease} both}
+.w{display:inline-block;clip-path:inset(0 100% 0 0);animation:wipe .4s ${ease} forwards}
+.w2{display:inline-block;clip-path:inset(0 100% 0 0);animation:wipe .35s .22s ${ease} forwards}
+.lt .bar{height:${Math.max(3, size * 0.07)}px;width:0;background:${s.accent};margin-bottom:${size * 0.12}px;animation:bar .3s ${ease} forwards}
+.lt .n .w{animation-delay:.12s}
+.lt .r{font-size:${size * 0.5}px;color:#fff;margin-top:${size * 0.08}px}
+@keyframes up{from{transform:translateY(105%)}to{transform:none}}
+@keyframes wipe{to{clip-path:inset(0 0 0 0)}}
+@keyframes bar{to{width:${size * 1.6}px}}
+</style><body>${body}</body></html>`;
+(async () => {
+  const b = await lib.chromium.launch();
+  const pg = await b.newPage({ viewport: { width: W, height: H } });
+  fs.writeFileSync(s.out + '/title.html', html);
+  await pg.goto('file://' + s.out + '/title.html');
+  await pg.evaluate(() => document.fonts.ready);
+  const n = Math.ceil(dur * s.fps) + 1;
+  for (let i = 0; i < n; i++) {
+    await pg.evaluate(t => document.getAnimations().forEach(a => { a.pause(); a.currentTime = t; }), i * 1000 / s.fps);
+    await pg.screenshot({ path: `${s.out}/${String(i).padStart(4, '0')}.png`, omitBackground: true });
+  }
+  await b.close();
+  console.log(n);
+})().catch(e => { console.error(String(e)); process.exit(1); });

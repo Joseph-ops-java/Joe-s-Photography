@@ -1,25 +1,25 @@
 {
-  "_note": "Measured from film/*.mp4 with scripts/probe.sh. Defaults for render.py; override per edit.",
+  "_note": "Measured from film/*.mp4 with scripts/probe.sh. Defaults for render.py; override per edit (EDL \"looks\", \"lufs\", \"deliver\").",
   "delivery": {
     "reel": {
       "size": [
         1080,
         1920
       ],
-      "fps": 30,
+      "fps": "source",
       "crf": 17,
       "maxrate": "12M",
-      "note": "9:16, only when Joe asks for a vertical version"
+      "note": "9:16, only when Joe asks for a vertical version. Frame rate follows the footage (25/50 fps footage is not forced to 30: that conversion judders)"
     },
     "wide": {
       "size": [
         1920,
         1080
       ],
-      "fps": 50,
+      "fps": "source",
       "crf": 17,
       "maxrate": "16M",
-      "note": "fixed 1920x1080 at 50 fps"
+      "note": "fixed 1920x1080, frame rate of the footage"
     },
     "lufs": -14,
     "length_s": [
@@ -32,7 +32,39 @@
       "maxrate": "24M",
       "min_height": 1080,
       "max_height": 1440,
-      "note": "DEFAULT. Original aspect ratio and frame rate of the footage, 1080p minimum, 2K (1440p) maximum"
+      "note": "DEFAULT. Aspect ratio and frame rate of the footage holding the most seconds in the edit (100/120 fps halved), 1080p minimum, 2K (1440p) maximum"
+    },
+    "presets": {
+      "master": {
+        "preset": "slow",
+        "gop_s": 5,
+        "bframes": 3,
+        "audio": "256k",
+        "note": "DEFAULT. Highest quality file, for the site and for archive. crf and maxrate come from the format"
+      },
+      "instagram": {
+        "preset": "slow",
+        "crf": 18,
+        "maxrate": "10M",
+        "max_width": 1080,
+        "gop_s": 2,
+        "bframes": 2,
+        "level": "4.2",
+        "audio": "256k",
+        "note": "Width capped at 1080, keyframe every 2 s, level 4.2. Frame rate is left at the footage rate. UNTESTED on a real upload: post one 25 fps and one 30 fps test privately and record here which survives better"
+      },
+      "youtube": {
+        "preset": "slow",
+        "crf": 16,
+        "maxrate": {
+          "std": "16M",
+          "hfr": "24M"
+        },
+        "gop_s": 0.5,
+        "bframes": 2,
+        "audio": "384k",
+        "note": "Closed GOP of half the frame rate, 2 B-frames, AAC 384k, per YouTube's upload guidance"
+      }
     }
   },
   "pacing": {
@@ -66,39 +98,69 @@
     "white flash transition",
     "timecode/CAM overlay"
   ],
-  "sound": "music-led and loud (-9 to -13 LUFS, narrow range); natural sound kept only under dialogue moments. Deliver at -14 LUFS: platforms turn louder masters down and the limiter pumping stays.",
+  "sound": {
+    "note": "His films are music-led and loud (-9 to -13 LUFS, narrow range). Deliver at -14 LUFS with ONE static gain: platforms turn louder masters down, and an automatic leveller flattens the drop. A limiter is used only when peaks would pass the ceiling.",
+    "true_peak_db": -1.0,
+    "duck_db": 10,
+    "duck_note": "Music drops this many dB (0.25 s ramps) under clips with nat >= 0.5, which are treated as speech. Quieter nat is ambience: no duck, no processing.",
+    "speech_chain": "highpass=f=110,lowpass=f=11000,equalizer=f=3000:t=q:w=1:g=3,acompressor=threshold=0.06:ratio=3:attack=8:release=120:makeup=2",
+    "speech_chain_note": "Applied to speech clips before the mix. Tested on synthetic speech only; set to \"\" to switch off.",
+    "sfx_duck": true,
+    "sfx_sidechain": "sidechaincompress=threshold=0.05:ratio=5:attack=3:release=280:knee=3:link=maximum",
+    "sfx_gain": [
+      0.6,
+      0.8
+    ],
+    "sfx_note": "scripts/sfx.sh files are all peak-normalised to -3 dBFS stereo, so one gain range fits every sound. riser.wav is 3.0 s (audible rise in the last ~1 s) and swell.wav 1.5 s: place them at hit time minus their length."
+  },
   "grade_measured_before": {
     "saturation": 0.8,
     "curves": "0/0.06 0.5/0.48 1/0.94",
-    "note": "matte lifted blacks, muted colour; club scenes left to go red/magenta/purple from practical light; occasional B&W and CCTV-style inserts — reads muddy on a phone: faces sit too dark and Instagram compression turns lifted, noisy shadows to blocks"
+    "note": "matte lifted blacks, muted colour; club scenes left to go red/magenta/purple from practical light; occasional B&W and CCTV-style inserts \u2014 reads muddy on a phone: faces sit too dark and Instagram compression turns lifted, noisy shadows to blocks"
   },
   "luts": {
     "dir_env": "JOE_LUTS",
-    "note": "Four Editors 'Cinematic And Allround LUTs' folder. Licensed pack: keep it out of this public repo."
+    "note": "Four Editors pack. Point JOE_LUTS at the pack root ('All LUT Packs in one Download') or at any folder inside it; look paths are resolved against both. Licensed: keep it out of this public repo (render.py copies the LUT it needs into a temp folder only)."
   },
   "looks": {
     "club": {
-      "lut": "Neon/Neon 002 - Vibrant Crisp.cube",
+      "lut": "Luxury Lifestyle LUTs/Luxury Life/Luxury Life 25 - Rich Luxury.cube",
       "strength": 0.5,
-      "curves": "0/0.01 0.25/0.33 0.6/0.66 1/1",
-      "saturation": 1.05,
+      "curves": "",
+      "saturation": 1.08,
+      "denoise": "4:4:6:6",
+      "sharpen": 0,
+      "deband": true,
+      "face_target": 112,
       "for": "dark venue, coloured practical light"
     },
     "room": {
-      "lut": "Neon/Neon 002 - Vibrant Crisp.cube",
-      "strength": 0.6,
-      "curves": "0/0.01 0.25/0.27 0.6/0.62 1/1",
-      "saturation": 1.0,
+      "lut": "Retro Tone LUTs/Vintage 60s/Vintage 60s 04 - Creamy Vintage.cube",
+      "strength": 0.5,
+      "curves": "",
+      "saturation": 1.05,
+      "denoise": "2:2:4:4",
+      "sharpen": 0.35,
+      "deband": false,
+      "face_target": 120,
       "for": "lit interiors, pre-drinks, games night"
     },
     "street": {
-      "lut": "Night/Night 009 - Golden Punch.cube",
+      "lut": "Luxury Lifestyle LUTs/City/City 18 - Crisp City.cube",
       "strength": 0.5,
-      "curves": "0/0.01 0.25/0.36 0.6/0.68 1/1",
-      "saturation": 1.05,
+      "curves": "",
+      "saturation": 1.0,
+      "denoise": "2:2:4:4",
+      "sharpen": 0.35,
+      "deband": false,
+      "face_target": 115,
       "for": "night exteriors under sodium/LED"
     },
     "none": {}
   },
-  "looks_note": "Order: denoise -> lift mids (faces) -> LUT blended at partial strength -> saturation -> light sharpen. Full-strength LUTs crush this footage; never exceed 0.7."
+  "looks_note": "Order: denoise -> lift mids (faces) -> LUT blended at partial strength -> saturation -> light sharpen. Full-strength LUTs crush this footage; never exceed 0.7.",
+  "grade": {
+    "noisy_above": 1.0,
+    "note": "Per clip: sources are converted to BT.709 first. Black point is pulled so the darkest 0.5% lands near 10/255 (never lifted). With a \"face\" box the clip gets a gamma so the face reaches the look's face_target (brightest channel, 0-255), applied at 75%, range 0.62-1 (it only brightens). Clips sharing a \"scene\" share one exposure. Clips measured noisy (flat-area residual above noisy_above) or lifted below gamma 0.75 get the strong denoise, no sharpen and deband."
+  }
 }
