@@ -264,8 +264,8 @@ def main():
     also = lambda x: " (also here: %s)" % ", ".join(x["more"]) if x["more"] else ""
     v2 = "".join('<div class="clip tx%s" tabindex="0" data-k="t" data-i="%d" %s title="%s"><span class="lb">%s</span></div>'
                  % (cls(x), i, pos2(x), ESC("Title · " + x["txt"] + also(x)), ESC(x["txt"])) for i, x in enumerate(titles))
-    a2 = "".join('<div class="clip fx%s" tabindex="0" data-k="s" data-i="%d" %s title="%s"><span class="lb">%s</span></div>'
-                 % (cls(x), i, pos2(x), ESC("Sound effect · " + x["txt"] + also(x)), ESC(x["txt"])) for i, x in enumerate(sfx))
+    a2 = "".join('<div class="clip fx%s" tabindex="0" data-k="s" data-i="%d" %s title="%s"><span class="lb"%s>%s</span></div>'
+                 % (cls(x), i, pos2(x), ESC("Sound effect · " + x["txt"] + also(x)), ' data-more="+%d"' % len(x["more"]) if x["more"] else "", ESC(x["txt"])) for i, x in enumerate(sfx))
     a1name = music["src"] if music else "Film audio"
     a1 = ('<div class="clip mu" tabindex="0" data-k="m" data-i="0" style="left:0;width:100%%" title="%s"><svg viewBox="0 0 %d 100" preserveAspectRatio="none" aria-hidden="true">'
           '<path d="%s"/></svg><span class="lb">%s</span></div>') % (ESC(a1name), wn, wpath, ESC(a1name))
@@ -369,7 +369,7 @@ button.tc:hover{background:var(--panel2)}input.tc{width:128px;background:#000;bo
 .tv1 .lb{left:2px;padding:0;margin:2px;line-height:15px;font-size:10px}.tv1 .lb b{background:rgba(0,0,0,.66);padding:0 4px;border-radius:3px}.tv1 .lb s{text-decoration:none;font-weight:400;margin-left:3px;background:rgba(0,0,0,.66);padding:0 4px;border-radius:3px}
 @container (max-width:15px){.lb{display:none}}@container (max-width:68px){.lb s{display:none}}
 .tv2 .clip,.ta2 .clip{top:calc(3px + var(--l)*var(--lane));bottom:auto;height:calc(var(--lane) - 2px)}
-.tx{background:var(--title);color:#fff;container-type:inline-size}.clip.ov{display:none}.clip[data-more] .lb:after{content:" " attr(data-more);opacity:.75}
+.tx{background:var(--title);color:#fff;container-type:inline-size}.clip.ov{display:none}.fx .lb[data-more]:after{content:" " attr(data-more);opacity:.8}.tx[data-more]:after{content:attr(data-more);position:absolute;right:0;top:0;bottom:0;padding:0 5px;background:#55449a;font-weight:600;font-size:11px;line-height:calc(var(--lane) - 2px)}
 .fx.rt .lb{position:absolute;left:auto;right:100%;top:0;border-radius:3px 0 0 3px}.fx.sel .lb{background:var(--accent);color:#111}.fx{background:var(--sfx);color:#fff;overflow:visible;border-left:2px solid #b6f0bf;border-radius:0 3px 3px 0}
 .fx .lb{padding:0 5px 0 4px;background:var(--sfx);border-radius:0 3px 3px 0;left:0}.fx.miss{background:repeating-linear-gradient(45deg,#6b3b3b,#6b3b3b 4px,#4b2a2a 4px,#4b2a2a 8px)}.fx.miss .lb{background:#6b3b3b}
 .mu{background:var(--mu);color:#bfe9e3}.mu svg{position:absolute;inset:0;width:100%;height:100%}.mu path{fill:var(--wave)}.mu .lb{position:sticky;background:rgba(18,40,38,.8);border-radius:3px;margin:2px 0;line-height:14px;font-size:10px}
@@ -496,10 +496,10 @@ function ruler(){const w=inner.offsetWidth,ppf=w/NF;const cand=[1,2,3,4,5,6,10,1
 let laneW=-1;
 function relane(){const W=sc.clientWidth;if(W===laneW||!W)return;laneW=W;
  for(const [id,arr,cv,fx] of [['#t1',D.titles,'--tl',0],['#a2',D.sfx,'--sl',1]]){const els=[...document.querySelectorAll(id+' .clip')];if(!els.length)continue;
-  els.forEach(e=>{e.classList.remove('ov','rt');e.removeAttribute('data-more')});
+  els.forEach(e=>{e.classList.remove('ov','rt');e.removeAttribute('data-more');e.firstElementChild.removeAttribute('data-more')});
   const it=els.map(e=>{const o=arr[+e.dataset.i],x=o.f/NF*W,w=Math.max(3,o.nf/NF*W),lw=fx?e.firstElementChild.offsetWidth:0,rt=fx&&x+lw>W&&x-lw>=0;o.more=[];return{e,o,a:rt?x-lw:x,b:rt?x+w:x+Math.max(w,lw)+(fx?3:0)}}).sort((p,q)=>p.a-q.a);
   const ends=[],last=[];for(const t of it){let i=ends.findIndex(x=>x<=t.a);
-   if(i<0){if(ends.length===3){const hst=last[2];hst.o.more.push(t.o.txt);hst.e.dataset.more='+'+hst.o.more.length;t.e.classList.add('ov');if(hst.o.more.length===1)ends[2]+=22;continue}i=ends.length}
+   if(i<0){if(ends.length===3){const hst=last[2];hst.o.more.push(t.o.txt);hst.e.dataset.more=hst.e.firstElementChild.dataset.more='+'+hst.o.more.length;t.e.classList.add('ov');if(hst.o.more.length===1)ends[2]+=22;continue}i=ends.length}
    ends[i]=t.b;last[i]=t;t.e.style.setProperty('--l',i)}
   R.style.setProperty(cv,Math.max(1,ends.length))}}
 function flips(){const W=inner.offsetWidth;document.querySelectorAll('#a2 .clip:not(.ov)').forEach(e=>{const x=D.sfx[+e.dataset.i].f/NF*W,lw=e.firstElementChild.offsetWidth;e.classList.toggle('rt',x+lw>W&&x-lw>=0)})}
@@ -512,8 +512,8 @@ sc.addEventListener('wheel',e=>{if(e.ctrlKey||e.altKey||e.metaKey){e.preventDefa
 /* timeline pointer: the ruler and empty track space scrub, a click on a clip selects it, a drag from a clip scrubs */
 function scrubTo(x,shift){const r=inner.getBoundingClientRect();let f=clamp(Math.round((x-r.left)/r.width*NF),0,NF-1),s=false;
  if(snapOn&&!shift){const ppf=r.width/NF;let a=0,b=SN.length;while(a<b){const m=(a+b)>>1;if(SN[m]<=f)a=m+1;else b=m}
-  /* pull radius: 6 px, but never more than a quarter of the gap between the two snap points around the pointer, and none where they are packed */
-  const L=a?SN[a-1]:-1e9,U=a<SN.length?SN[a]:1e9,rad=Math.min(6,(U-L)*ppf*.25),p=f-L<=U-f?L:U;if(rad>=2&&Math.abs(p-f)*ppf<=rad){f=p;s=true}}ph.classList.toggle('snap',s);go(f)}
+  /* pull radius: 6 px, but never more than a sixth of the gap between the two snap points around the pointer (so at least two thirds of any stretch scrubs freely), and none where they are packed */
+  const L=a?SN[a-1]:-1e9,U=a<SN.length?SN[a]:1e9,rad=Math.min(6,(U-L)*ppf/6),p=f-L<=U-f?L:U;if(rad>=1.5&&Math.abs(p-f)*ppf<=rad){f=p;s=true}}ph.classList.toggle('snap',s);go(f)}
 function edge(){const r=sc.getBoundingClientRect();if(drag.x>r.right-24){setSL(sc.scrollLeft+14);scrubTo(drag.x,drag.shift)}else if(drag.x<r.left+24&&sc.scrollLeft>0){setSL(sc.scrollLeft-14);scrubTo(drag.x,drag.shift)}}
 let lastPick=null,lastT=0;
 function pick(el){const t=performance.now();if(el===lastPick&&t-lastT<420)jump(el);else setSel(el);lastPick=el;lastT=t}
