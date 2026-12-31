@@ -60,6 +60,13 @@ root and work in the scratchpad. Only films he approves go in `film/`.
 - Blacks near true black, not matte grey: lifted noisy shadows turn to blocks after Instagram re-compresses.
 - Grade camera originals. Re-grading a finished export stacks two grades.
 
+## Showing the work in Resolve
+
+Joe uses the free version of DaVinci Resolve, which cannot be driven from outside the app. With each edit also send
+`scripts/to_resolve_lua.py <edl.json> <out.lua>`: a script he runs from Workspace > Scripts that rebuilds the cut on a
+timeline in front of him, with LUTs applied and markers where titles and sound effects go. `scripts/to_resolve.py`
+writes a plain EDL as a fallback. Neither has been confirmed in his Resolve yet: ask how the first one went.
+
 ## Limits to state plainly
 
 - The Four Editors transitions, titles, lower thirds and callouts are DaVinci Resolve templates (`.drfx`);
