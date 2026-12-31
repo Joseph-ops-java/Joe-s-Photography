@@ -11,6 +11,8 @@ step: make the calls, show the result, then take notes.
 `style.json` holds his measured style and the grade recipes. Scripts are in `scripts/`; run them from the repo
 root and work in the scratchpad. Only films he approves go in `film/`.
 
+> **Read `rules.md` before writing any edit list.** Its rules override the edit, grade and title rules below where they differ.
+
 ## What Joe provides
 
 - A Drive folder for the shoot, shared as **Anyone with the link** (private files cannot be downloaded here).
