@@ -60,7 +60,15 @@ root and work in the scratchpad. Only films he approves go in `film/`.
 - Blacks near true black, not matte grey: lifted noisy shadows turn to blocks after Instagram re-compresses.
 - Grade camera originals. Re-grading a finished export stacks two grades.
 
-## Showing the work in Resolve
+## Showing the work inside Claude Code (Joe's preference)
+
+Joe works in Claude Code and wants to watch the edit take shape there. Give every clip in the EDL a `"why"` (one
+line on the choice), then `scripts/review.py <edl.json> <film.mp4> <out.html> --stage "<name>"` and send the page
+with SendUserFile (`display: render`). It holds the film, a clickable timeline coloured by look, title and SFX
+markers, and the cut list with reasons. Send one at each stage, not only at the end: **Selects** (what was kept
+from the footage), **Rough cut**, **Graded cut**, **Final**. Say in a line what changed since the last one.
+
+## Showing the work in Resolve (only if he asks)
 
 Joe uses the free version of DaVinci Resolve, which cannot be driven from outside the app. With each edit also send
 `scripts/to_resolve_lua.py <edl.json> <out.lua>`: a script he runs from Workspace > Scripts that rebuilds the cut on a
