@@ -9,7 +9,7 @@
       "fps": 30,
       "crf": 17,
       "maxrate": "12M",
-      "note": "9:16 for Reels/TikTok/Shorts; keep titles inside the middle 70% height"
+      "note": "9:16, only when Joe asks for a vertical version"
     },
     "wide": {
       "size": [
@@ -19,13 +19,21 @@
       "fps": 50,
       "crf": 17,
       "maxrate": "16M",
-      "note": "site / YouTube"
+      "note": "fixed 1920x1080 at 50 fps"
     },
     "lufs": -14,
     "length_s": [
       30,
       75
-    ]
+    ],
+    "native": {
+      "fps": "source",
+      "crf": 16,
+      "maxrate": "24M",
+      "min_height": 1080,
+      "max_height": 1440,
+      "note": "DEFAULT. Original aspect ratio and frame rate of the footage, 1080p minimum, 2K (1440p) maximum"
+    }
   },
   "pacing": {
     "avg_shot_s": [

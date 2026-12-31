@@ -2,7 +2,7 @@
 """render.py <edl.json> — build a film from an edit decision list with ffmpeg.
 
 EDL:
-{ "out": "film/name.mp4", "format": "reel"|"wide", "look": "club"|"room"|"street"|"none", "lufs": -14,
+{ "out": "film/name.mp4", "format": "native"(default)|"wide"|"reel", "look": "club"|"room"|"street"|"none", "lufs": -14,
   "music": {"src": "track.mp3", "start": 0, "gain": 1.0},
   "clips": [ {"src": "a.mov", "in": 3.2, "out": 5.0,          # seconds in the source
               "speed": 1.0, "nat": 0.0,                        # nat = natural-sound level 0..1
@@ -35,9 +35,24 @@ def esc(t):
 def main():
     edl = json.load(open(sys.argv[1]))
     tmp = tempfile.mkdtemp(prefix="joe-edit-")
-    fmt = STYLE["delivery"][edl.get("format", "reel")]
-    w, h = edl.get("size", fmt["size"])
-    fps = edl.get("fps", fmt["fps"])
+    fmt = STYLE["delivery"][edl.get("format", "native")]
+    if "size" in fmt:
+        w, h = edl.get("size", fmt["size"]); fps = edl.get("fps", fmt["fps"])
+    else:   # native: follow the first real clip, clamped to 1080p-1440p
+        first = next(c["src"] for c in edl["clips"] if "src" in c)
+        pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                             "stream=width,height,r_frame_rate:stream_side_data=rotation", "-of", "json", first],
+                            capture_output=True, text=True)
+        st = json.loads(pr.stdout)["streams"][0]
+        sw, sh = st["width"], st["height"]
+        if abs(int((st.get("side_data_list") or [{}])[0].get("rotation", 0))) in (90, 270):
+            sw, sh = sh, sw
+        short = min(max(min(sw, sh), fmt["min_height"]), fmt["max_height"])
+        k = short / min(sw, sh)
+        w, h = edl.get("size", [int(round(sw * k / 2)) * 2, int(round(sh * k / 2)) * 2])
+        n, dd = st["r_frame_rate"].split("/")
+        fps = edl.get("fps", round(float(n) / float(dd), 3))
+        fps = int(fps) if float(fps).is_integer() else fps
     lutdir = os.environ.get(STYLE["luts"]["dir_env"], "")
 
     def grade(name):
@@ -120,8 +135,9 @@ def main():
         k = ins.count("-i")
         ins += ["-i", x["src"]]
         chains.append(f"[{k}:a]volume={x.get('gain', 1)},adelay={int(x['at'] * 1000)}:all=1[s{k}]"); labels.append(f"[s{k}]")
-    chains.append(f"{''.join(labels)}amix=inputs={len(labels)}:duration=first:normalize=0,"
-                  f"loudnorm=I={lufs}:TP=-1:LRA=7[a]")
+    silent = len(labels) == 1 and not any(float(c.get("nat", 0)) > 0 for c in edl["clips"])
+    norm = "anull" if silent else f"loudnorm=I={lufs}:TP=-1:LRA=7"   # loudnorm fails on pure silence
+    chains.append(f"{''.join(labels)}amix=inputs={len(labels)}:duration=first:normalize=0,{norm}[a]")
     run(ins + ["-filter_complex", f"[0:v]{vf}[v];" + ";".join(chains), "-map", "[v]", "-map", "[a]",
                "-t", str(total), "-movflags", "+faststart"] + enc + [out])
     print(f"{out}  {total:.2f}s  {len(parts)} clips")

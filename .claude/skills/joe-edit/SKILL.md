@@ -1,6 +1,6 @@
 ---
 name: joe-edit
-description: Turn Joe's raw shoot into a finished film without step-by-step direction — pull footage from Drive, research references, cut to music, grade, sound design, titles, and export an Instagram Reel plus a wide version. Use when Joe says a shoot is uploaded, gives a concept, or asks to edit, recut, grade or export footage.
+description: Turn Joe's raw shoot into a finished film without step-by-step direction — pull footage from Drive, research references, cut to music, grade, sound design, titles, and export in the original aspect ratio at 1080p-2K. Use when Joe says a shoot is uploaded, gives a concept, or asks to edit, recut, grade or export footage.
 ---
 
 # Joe edit
@@ -36,7 +36,8 @@ root and work in the scratchpad. Only films he approves go in `film/`.
 7. **Sound design.** `scripts/sfx.sh <dir>` makes a basic kit (whoosh, impact, riser, tick); use a real pack if
    supplied. Place hits with `"sfx"`: riser into a burst, impact on the drop, whoosh on a fast move. Keep them
    under the music (gain 0.4-0.6). Three or four per 30s is plenty.
-8. **Render** both formats: `"format": "reel"` (1080x1920) and `"wide"` (1920x1080).
+8. **Render** in the footage's own aspect ratio and frame rate (`"format": "native"`, the default: 1080p minimum,
+   2K maximum, never upscaled past the source's real detail without saying so). Make a 9:16 `"reel"` only when Joe asks.
 9. **Check before showing.** Probe the output, read its contact sheet: faces readable, titles inside the safe
    area, no clipped captions, loudness near -14 LUFS. Fix what fails, then send the film and say what you chose and why.
 
@@ -47,8 +48,8 @@ root and work in the scratchpad. Only films he approves go in `film/`.
 - Shape: arrival / pre-drinks → the room fills → peak → one quiet beat → black, then the "JOE SAW THIS" sign-off.
 - Subtitle only spoken lines that carry a joke or the story, with natural sound (`"nat": 1`) under them.
 - One or two of his devices per film: split-screen phone clips, colour bars as a scene break (`{"bars": 0.3}`), B&W insert (`"fx": "bw"`), CCTV/timecode opener.
-- Reels: 20-35s. Keep the longer cut for the site.
-- 9:16 from 16:9 crops hard: set `"focus"` (0-1) per clip so the face stays in frame. Check every shot on a crop-guide sheet.
+- Social cuts: 20-35s. Keep the longer cut for the site.
+- Joe prefers the original aspect ratio. If he asks for 9:16, set `"focus"` (0-1) per clip and check every shot on a crop-guide sheet.
 - When output fps differs from the source, put clip boundaries on output-frame multiples so picture and music stay in sync.
 
 ## Grade rules
