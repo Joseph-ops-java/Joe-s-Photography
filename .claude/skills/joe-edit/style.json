@@ -1,0 +1,96 @@
+{
+  "_note": "Measured from film/*.mp4 with scripts/probe.sh. Defaults for render.py; override per edit.",
+  "delivery": {
+    "reel": {
+      "size": [
+        1080,
+        1920
+      ],
+      "fps": 30,
+      "crf": 17,
+      "maxrate": "12M",
+      "note": "9:16 for Reels/TikTok/Shorts; keep titles inside the middle 70% height"
+    },
+    "wide": {
+      "size": [
+        1920,
+        1080
+      ],
+      "fps": 50,
+      "crf": 17,
+      "maxrate": "16M",
+      "note": "site / YouTube"
+    },
+    "lufs": -14,
+    "length_s": [
+      30,
+      75
+    ]
+  },
+  "pacing": {
+    "avg_shot_s": [
+      1.2,
+      3.3
+    ],
+    "pattern": "long holds (4-20s) on a moment, broken by flash bursts of 3-5 cuts inside ~0.3s on a music hit",
+    "open": "cold open on a person or a gag (CCTV lift, bus-stop exchange), title inside the first 3s",
+    "close": "cut to black, 'JOE SAW THIS' sign-off"
+  },
+  "titles": {
+    "main": {
+      "case": "upper",
+      "color": "#F2A03D",
+      "weight": "bold condensed",
+      "layout": "event name left, date right, vertical centre"
+    },
+    "subs": {
+      "color": "white",
+      "size": "small",
+      "pos": "lower third centre",
+      "use": "only for spoken lines that carry a joke or the story"
+    }
+  },
+  "devices": [
+    "split-screen of vertical phone clips on black",
+    "2x2 grid",
+    "fisheye/wide pillarboxed insert",
+    "SMPTE colour bars as a scene break",
+    "white flash transition",
+    "timecode/CAM overlay"
+  ],
+  "sound": "music-led and loud (-9 to -13 LUFS, narrow range); natural sound kept only under dialogue moments. Deliver at -14 LUFS: platforms turn louder masters down and the limiter pumping stays.",
+  "grade_measured_before": {
+    "saturation": 0.8,
+    "curves": "0/0.06 0.5/0.48 1/0.94",
+    "note": "matte lifted blacks, muted colour; club scenes left to go red/magenta/purple from practical light; occasional B&W and CCTV-style inserts — reads muddy on a phone: faces sit too dark and Instagram compression turns lifted, noisy shadows to blocks"
+  },
+  "luts": {
+    "dir_env": "JOE_LUTS",
+    "note": "Four Editors 'Cinematic And Allround LUTs' folder. Licensed pack: keep it out of this public repo."
+  },
+  "looks": {
+    "club": {
+      "lut": "Neon/Neon 002 - Vibrant Crisp.cube",
+      "strength": 0.5,
+      "curves": "0/0.01 0.25/0.33 0.6/0.66 1/1",
+      "saturation": 1.05,
+      "for": "dark venue, coloured practical light"
+    },
+    "room": {
+      "lut": "Neon/Neon 002 - Vibrant Crisp.cube",
+      "strength": 0.6,
+      "curves": "0/0.01 0.25/0.27 0.6/0.62 1/1",
+      "saturation": 1.0,
+      "for": "lit interiors, pre-drinks, games night"
+    },
+    "street": {
+      "lut": "Night/Night 009 - Golden Punch.cube",
+      "strength": 0.5,
+      "curves": "0/0.01 0.25/0.36 0.6/0.68 1/1",
+      "saturation": 1.05,
+      "for": "night exteriors under sodium/LED"
+    },
+    "none": {}
+  },
+  "looks_note": "Order: denoise -> lift mids (faces) -> LUT blended at partial strength -> saturation -> light sharpen. Full-strength LUTs crush this footage; never exceed 0.7."
+}
