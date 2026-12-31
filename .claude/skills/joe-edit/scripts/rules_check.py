@@ -1,0 +1,1398 @@
+#!/usr/bin/env python3
+"""rules_check.py <edl.json> [--sections sections.json] [--json]
+
+Test an edit list against the editing rules in ../rules.md and say, rule by rule, PASS, WARN or FAIL with the
+numbers, the offending clip indexes and their timeline times.
+
+  --sections FILE  output of scripts/sections.py for the music track. Turns on the checks that need the song:
+                   shot length per section, a cut on every section start and on every drop, where the effects
+                   and the burst sit. Track times are moved to the timeline by music.at - music.start.
+                   Without it the drop is taken from music.filter_until if set, else those checks say WARN.
+  --json           print one JSON object instead of text
+
+Exit code: 0 = no FAIL (WARNs allowed), 1 = at least one FAIL, 2 = the input could not be read.
+
+The edit-list keys are those of the render.py docstring. Unknown keys are ignored. The timeline is rebuilt the
+way render.py builds it (speed, ramps, freeze, bursts and their "at", whole frames). Only ffprobe is run, to read
+source frame rates; nothing is rendered. Standard library only.
+
+What it cannot see is listed at the end of every report (NOT CHECKED): pixels, sound, and what is in a shot.
+"""
+import json
+import math
+import os
+import subprocess
+import sys
+from fractions import Fraction
+
+# ---------------------------------------------------------------------------------------------------------------
+# LIMITS. rules.md (next to SKILL.md) is the source of truth: this table mirrors it. If the two differ, rules.md
+# wins and this table is the bug. Lines marked "ours" are choices this checker needed that rules.md does not state.
+# ---------------------------------------------------------------------------------------------------------------
+LIMITS = {
+    # rule 1: cut to the song's sections (seconds per shot)
+    "bands": {"intro": (1.5, 3.0), "build": (1.0, 2.0), "groove": (0.5, 1.5), "breakdown": (2.0, 6.0),
+              "outro": (1.5, 4.0)},
+    "groove_median": (0.8, 1.2),
+    "band_tolerance": 0.15,           # ours: a shot may miss its band by 15% (plus half a frame) before it counts
+    "band_warn_share": 0.25,          # ours: up to a quarter of a section's shots out of band = WARN, more = FAIL
+    "drop_image": (0.5, 1.5),
+    "burst_shot": (0.08, 0.35),
+    "burst_run_max": 1.5,
+    "drop_window": 2.5,               # length of the drop window when sections.json gives none
+    "slow_passage_shot": (2.0, 6.0),
+    "slow_passage_min_shots": 2,      # ours: "a run" = at least two such shots in a row
+    "holds_max": 2,
+    "hold": (4.0, 20.0),
+    "holds_share_max": 1 / 3,
+    "section_cut_frames": 3,
+    "drop_cut_frames": 1,             # rule 2: a clip starts within 1 frame of the drop
+    "drop_cut_warn_frames": 2,        # ours: 2 frames off is a WARN, further is a FAIL
+    # rule 2: set up the drop
+    "setup": (3.0, 8.0),
+    "setup_max_with_hold": 12.0,
+    # rule 3: fewer effects, placed harder
+    "flash_max": 1,
+    "flash_clip": (0.04, 0.12),
+    "strobe_runs_max": 1,
+    "strobe_inserts_max": 6,
+    "strobe_black": (0.04, 0.12),
+    "strobe_picture": (0.12, 0.2),
+    "strobe_black_guess": 0.2,        # ours: an untagged black gap this short is taken as a strobe insert
+    "strobe_gap_max": 0.5,            # ours: inserts further apart than this are separate runs
+    "whip_max": 1,
+    "ramp_max": 2,
+    "fx_after_drop": 4.0,             # flash, strobe and whip: from the drop to 4 s after
+    "ramp_before_drop": 2.0,          # a ramp may start 2 s before
+    "sfx_max": 4,
+    "sfx_gain": (0.4, 0.6),
+    "sfx_window": (2.5, 0.5),         # seconds before / after the moment it sits under
+    "say_so_fx": ("shake", "punch", "reverse", "freeze", "dissolve"),
+    "hard_cut_share": 0.9,            # describes the references; reported, never a FAIL
+    "burst_flash_default": True,      # render.py: a burst puts a white pop on the next clip unless "flash": false
+    # rule 4: club grade (only what an edit list shows)
+    "lut_strength_max": 0.7,
+    "saturation_max": 1.1,
+    # rule 5: titles nearly gone
+    "titles_max": 1,
+    "title_start_max": 3.0,
+    "title_len_max": 4.0,
+    "signoff_text": "JOE SAW THIS",
+    "signoff_black": (1.0, 4.0),
+    "title_card_black": (1.0, 2.0),
+    "end_blacks_max": 4.0,
+    "end_blacks_share": 0.10,
+    "sub_overlap_min": 0.5,           # ours: at least half of a subtitle must sit over a clip with nat above 0
+    # rule 6: one texture device
+    "texture_kinds_max": 1,
+    "bw_run": (3.0, 12.0),
+    "lofi_max": 4,
+    "lofi_len_max": 1.5,
+    # rule 7: slow motion sparingly
+    "slow_max": 2,
+    "slow_speed": (0.5, 0.8),
+    "slow_len": (1.5, 4.0),
+    "slow_min_fps_hfr_timeline": 24,  # on a 50/60 fps timeline 24 source frames a second pass if Joe accepts it
+}
+WHY_TAGS = ("flash", "strobe", "burst", "whip", "ramp", "slow", "hold", "texture-bw", "texture-lofi", "endcard")
+NOT_CHECKED = [
+    "grade on the pixels: black point, highlight ceiling, face brightness (rule 4: measure stills)",
+    "whether a flash clip is really overexposed source, and whether whip directions match (rule 3)",
+    "what the sound is: venue sound, speech or music, and whether the track is cleared (rule 2, order of work)",
+    "what is in a shot: face or crowd in a slowed clip, a readable face, a spoken line without nat (rules 4, 5, 7)",
+    "Joe's say-so for shake, punch, reverse, freeze, dissolve or a whole film in black and white",
+]
+ORDER = {"PASS": 0, "WARN": 1, "FAIL": 2}
+
+
+class Bad(Exception):
+    pass
+
+
+# ------------------------------------------------------------------------------------------------ small helpers
+def num(v, where):
+    try:
+        if isinstance(v, bool):
+            raise ValueError
+        f = float(v)
+        if math.isnan(f) or math.isinf(f):
+            raise ValueError
+        return f
+    except (TypeError, ValueError):
+        raise Bad(f"{where}: expected a number, got {v!r}")
+
+
+def median(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    return None if not n else (xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2)
+
+
+def as_list(v):
+    return [] if v is None or v is False else ([v] if isinstance(v, str) else list(v))
+
+
+def why_tag(c):
+    w = c.get("why")
+    if isinstance(w, str) and ":" in w:
+        t = w.split(":", 1)[0].strip().lower()
+        if t in WHY_TAGS:
+            return t
+    return None
+
+
+_probe = {}
+
+
+def probe_fps(path):
+    """Frame rate of the first video stream, or None when the file is missing or ffprobe cannot read it."""
+    if path in _probe:
+        return _probe[path]
+    fps = None
+    if os.path.isfile(path):
+        try:
+            out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                  "stream=avg_frame_rate,r_frame_rate", "-of", "json", path],
+                                 capture_output=True, text=True, timeout=30).stdout
+            st = (json.loads(out).get("streams") or [{}])[0]
+            for k in ("avg_frame_rate", "r_frame_rate"):
+                a, _, b = str(st.get(k, "0/0")).partition("/")
+                if float(a or 0) > 0 and float(b or 1) > 0:
+                    fps = float(a) / float(b or 1)
+                    break
+        except (OSError, ValueError, subprocess.SubprocessError):
+            fps = None
+    _probe[path] = fps
+    return fps
+
+
+def ramp_points(c, where):
+    if not c.get("ramp"):
+        return [(0.0, num(c.get("speed", 1), where + ".speed"))]
+    try:
+        r = [(num(t, where + ".ramp"), num(s, where + ".ramp")) for t, s in c["ramp"]]
+    except (TypeError, ValueError):
+        raise Bad(f"{where}: ramp must be [[seconds_after_in, speed], ...]")
+    if r[0][0] > 0:
+        r.insert(0, (0.0, r[0][1]))
+    return r
+
+
+def ramp_out(c, T, where):
+    """Output seconds for T source seconds after "in" (same arithmetic as render.py)."""
+    r = ramp_points(c, where)
+    if any(v <= 0 for _, v in r):
+        raise Bad(f"{where}: speed must be above 0")
+    o = 0.0
+    for i, (t0, v0) in enumerate(r):
+        t1, v1 = r[i + 1] if i + 1 < len(r) else (float("inf"), v0)
+        if not c.get("ease"):
+            v1 = v0
+        a = min(T, t1) - t0
+        if a <= 0:
+            break
+        if v1 == v0 or t1 == float("inf"):
+            o += a / v0
+        else:
+            o += (t1 - t0) / (v1 - v0) * math.log((v0 + (v1 - v0) * a / (t1 - t0)) / v0)
+    return o
+
+
+def clip_dur(c, where):
+    for k in ("in", "out"):
+        if k not in c:
+            raise Bad(f"{where}: needs \"{k}\"")
+    a, b = num(c["in"], where + ".in"), num(c["out"], where + ".out")
+    if b <= a:
+        raise Bad(f"{where}: \"out\" ({b}) must be after \"in\" ({a})")
+    fr = c.get("freeze", 0) or 0
+    fr = fr.get("dur", 0) if isinstance(fr, dict) else fr
+    return ramp_out(c, b - a, where) + num(fr, where + ".freeze")
+
+
+# ------------------------------------------------------------------------------------------------ the checker
+class Checker:
+    def __init__(self, edl, edl_path, sections=None, sections_path=None):
+        self.edl, self.base = edl, os.path.dirname(os.path.abspath(edl_path))
+        self.sec_raw, self.sections_path = sections, sections_path
+        self.checks, self.notes = [], []
+        self.hard_image = None
+
+    # -- plumbing
+    def path(self, p):
+        if os.path.isabs(p) or os.path.exists(p):
+            return p
+        q = os.path.join(self.base, p)
+        return q if os.path.exists(q) else p
+
+    def add(self, cid, title, status, detail, numbers=None, offenders=None):
+        self.checks.append({"id": cid, "rule": int(cid.split(".")[0]), "title": title, "status": status,
+                            "detail": detail, "numbers": numbers or {}, "offenders": offenders or []})
+
+    def off(self, s, note=""):
+        return {"clip": s["idx"], "t": round(s["start"], 3), "dur": round(s["dur"], 3), "note": note}
+
+    def lo(self, v, tol=0.0):
+        return v * (1 - tol) - self.hf - 1e-9
+
+    def hi(self, v, tol=0.0):
+        return v * (1 + tol) + self.hf + 1e-9
+
+    def inside(self, d, band, tol=0.0):
+        return self.lo(band[0], tol) <= d <= self.hi(band[1], tol)
+
+    # -- timeline
+    def choose_fps(self):
+        e = self.edl
+        if "fps" in e:
+            try:
+                f = float(Fraction(str(e["fps"])))
+                if f <= 0:
+                    raise ValueError
+                return f
+            except (ValueError, ZeroDivisionError):
+                raise Bad(f"\"fps\" must be a number or a fraction like 30000/1001, got {e['fps']!r}")
+        secs = {}
+        for c in e["clips"]:
+            if not isinstance(c, dict):
+                continue
+            subs = [(c, None)] if "src" in c else []
+            for k in ("burst", "split", "grid"):
+                subs += [(s, 0.1) for s in as_list(c.get(k)) if isinstance(s, dict)]
+            for s, d in subs:
+                f = probe_fps(self.path(str(s.get("src", ""))))
+                if f:
+                    while f > 60:
+                        f /= 2
+                    try:
+                        d = d if d is not None else float(s["out"]) - float(s["in"])
+                    except (KeyError, TypeError, ValueError):
+                        d = 0.1
+                    secs[round(f, 3)] = secs.get(round(f, 3), 0) + d
+        if secs:
+            return max(secs, key=lambda k: (secs[k], k))
+        self.notes.append("frame rate: no \"fps\" in the edit list and no readable source; 25 fps assumed")
+        return 25.0
+
+    def build(self):
+        e = self.edl
+        if not isinstance(e, dict):
+            raise Bad("the edit list must be a JSON object with a \"clips\" list")
+        clips = e.get("clips")
+        if not isinstance(clips, list) or not clips:
+            raise Bad("the edit list has no clips")
+        self.fps = fps = self.choose_fps()
+        self.hf = 0.5 / fps
+        items = []
+        for i, c in enumerate(clips):
+            w = f"clips[{i}]"
+            if not isinstance(c, dict):
+                raise Bad(f"{w}: expected an object, got {type(c).__name__}")
+            if "burst" in c:
+                n = int(num(c.get("frames", 3), w + ".frames"))
+                subs = as_list(c["burst"])
+                if n < 1 or not subs:
+                    raise Bad(f"{w}: a burst needs at least one clip and \"frames\" of 1 or more")
+                for j, s in enumerate(subs):
+                    if not isinstance(s, dict):
+                        raise Bad(f"{w}.burst[{j}]: expected an object")
+                    it = {"kind": "clip", "c": s, "d": n / fps, "nf": n, "idx": i, "burst": True, "sub": j}
+                    if j == 0 and "at" in c:
+                        it["burst_at"] = num(c["at"], w + ".at")
+                    items.append(it)
+                items[-1]["flash_next"] = bool(c.get("flash", LIMITS["burst_flash_default"]))
+            elif "black" in c or "bars" in c:
+                k = "black" if "black" in c else "bars"
+                d = num(c[k], f"{w}.{k}")
+                if d <= 0:
+                    raise Bad(f"{w}: duration must be above 0")
+                items.append({"kind": k, "c": c, "d": d, "idx": i})
+            elif "split" in c or "grid" in c:
+                k = "split" if "split" in c else "grid"
+                d = num(c.get("dur"), w + ".dur")
+                if d <= 0:
+                    raise Bad(f"{w}: duration must be above 0")
+                items.append({"kind": k, "c": c, "d": d, "idx": i})
+            elif "src" in c:
+                items.append({"kind": "clip", "c": c, "d": clip_dur(c, w), "idx": i})
+            elif "dur" in c:
+                self.notes.append(f"{w}: unknown kind of entry (keys {', '.join(sorted(c))}); kept as a "
+                                  f"{c['dur']} s segment and left out of the shot checks")
+                items.append({"kind": "unknown", "c": c, "d": num(c["dur"], w + ".dur"), "idx": i})
+            else:
+                self.notes.append(f"{w}: unknown kind of entry (keys {', '.join(sorted(c))}); skipped")
+        if not items:
+            raise Bad("the edit list has no clips this checker can time")
+        # a burst with "at" ends on its hit: the segment before it gives or takes the difference
+        t = 0.0
+        for k, it in enumerate(items):
+            if "burst_at" in it:
+                nb = 1
+                while k + nb < len(items) and items[k + nb].get("burst") and items[k + nb]["idx"] == it["idx"]:
+                    nb += 1
+                delta = it["burst_at"] - sum(x["d"] for x in items[k:k + nb]) - t
+                prev = items[k - 1] if k else None
+                if abs(delta) > 0.5 / fps and prev and not prev.get("burst") and not prev["c"].get("ramp") \
+                        and prev["d"] + delta > 1 / fps:
+                    prev["d"] += delta
+                    t += delta
+                elif abs(delta) > 0.5 / fps:
+                    self.notes.append(f"clips[{it['idx']}]: the burst does not end on its \"at\" "
+                                      f"({it['burst_at']} s); it is off by {-delta:+.3f} s")
+            t += it["d"]
+        cur, t = 0, 0.0
+        for n, it in enumerate(items):
+            t += it["d"]
+            end = cur + it["nf"] if it.get("burst") else max(cur + 1, int(round(t * fps)))
+            it.update(n=n, start=cur / fps, dur=(end - cur) / fps, frames=end - cur)
+            it["end"] = end / fps
+            cur = end
+        self.items, self.total = items, cur / fps
+        self.cuts = [it["start"] for it in items[1:]]
+
+    # -- roles
+    def tag(self):
+        L = LIMITS
+        items = self.items
+        for it in items:
+            c = it["c"]
+            it["tag"] = why_tag(c)
+            it["fx"] = [str(x) for x in as_list(c.get("fx"))] if it["kind"] == "clip" else []
+            it["roles"] = set()
+            try:
+                it["nat"] = float(c.get("nat", 0) or 0) if it["kind"] == "clip" else 0.0
+            except (TypeError, ValueError):
+                it["nat"] = 0.0
+        # end card: the sign-off black, a black tagged endcard:, and a black straight before the sign-off
+        for k, it in enumerate(items):
+            if it["kind"] == "black" and (it["c"].get("signoff") or it["tag"] == "endcard"):
+                it["roles"].add("endcard")
+        for k, it in enumerate(items[:-1]):
+            if it["kind"] == "black" and "endcard" in items[k + 1]["roles"] and it["tag"] != "strobe":
+                it["roles"].add("endcard")
+        k = len(items)
+        while k and "endcard" in items[k - 1]["roles"]:
+            k -= 1
+        self.body_end = items[k]["start"] if k < len(items) else self.total
+        for it in items[:k]:
+            it["roles"].discard("endcard")      # an "endcard" black in the middle of the film is just a black gap
+        # strobe inserts and runs
+        for it in items:
+            if it["kind"] == "black" and "endcard" not in it["roles"]:
+                if it["tag"] == "strobe" or it["dur"] <= L["strobe_black_guess"] + self.hf:
+                    it["roles"].add("strobe")
+                else:
+                    it["roles"].add("gap")
+        runs, cur = [], []
+        for it in items:
+            if "strobe" in it["roles"]:
+                if cur and it["start"] - cur[-1]["end"] > L["strobe_gap_max"] + self.hf:
+                    runs.append(cur)
+                    cur = []
+                cur.append(it)
+        if cur:
+            runs.append(cur)
+        self.strobe_runs = [{"inserts": r, "start": r[0]["start"], "end": r[-1]["end"], "fx": False} for r in runs]
+        for r in self.strobe_runs:
+            for it in items[r["inserts"][0]["n"]:r["inserts"][-1]["n"]]:
+                if it["kind"] == "clip":
+                    it["roles"].add("strobe-picture")
+        for it in items:
+            if "strobe" in it["fx"]:
+                it["roles"].add("fx-strobe")
+                self.strobe_runs.append({"inserts": [], "start": it["start"], "end": it["end"], "fx": True, "seg": it})
+        # clips
+        for k, it in enumerate(items):
+            if it["kind"] != "clip":
+                continue
+            c, r = it["c"], it["roles"]
+            look = c.get("look")
+            if it.get("burst"):
+                r.add("burst")
+            if "flash" in it["fx"] or "invert" in it["fx"] or it["tag"] == "flash":
+                r.add("flash")
+            elif not it.get("burst") and look == "none" and it["dur"] <= L["flash_clip"][1] + self.hf:
+                r.add("flash")
+            if k and items[k - 1].get("flash_next") and not it.get("burst"):
+                r.add("flash")
+                it["flash_from_burst"] = items[k - 1]["idx"]
+            if it["tag"] == "hold":
+                r.add("hold")
+            if c.get("ramp"):
+                r.add("ramp")
+            else:
+                try:
+                    if float(c.get("speed", 1)) < 1:
+                        r.add("slow")
+                except (TypeError, ValueError):
+                    pass
+            if str(c.get("trans", "")).startswith("whip") or it["tag"] == "whip":
+                r.add("whip")
+            if "bw" in it["fx"] or it["tag"] == "texture-bw":
+                r.add("bw")
+            if c.get("fit") == "pillar" or "cctv" in it["fx"] or it["tag"] == "texture-lofi":
+                r.add("lofi")
+            if c.get("fit") == "fisheye":
+                r.add("fisheye")
+            if it["nat"] > 0:
+                r.add("spoken")
+            if not r & {"burst", "flash", "strobe-picture", "hold", "ramp", "slow", "lofi", "fisheye"} \
+                    and (it["tag"] == "burst" or it["dur"] <= L["burst_shot"][1] + self.hf):
+                r.add("burst")
+            if not r & {"burst", "flash", "strobe-picture", "hold", "ramp", "slow", "lofi", "fisheye"}:
+                r.add("shot")           # an ordinary shot: the ones the section bands and the pace are judged on
+        self.shots = [it for it in items if "shot" in it["roles"]]
+        # burst runs
+        self.burst_runs, cur = [], []
+        for it in items:
+            if "burst" in it["roles"]:
+                cur.append(it)
+            elif cur:
+                self.burst_runs.append(cur)
+                cur = []
+        if cur:
+            self.burst_runs.append(cur)
+
+    # -- the song on the timeline
+    def map_sections(self):
+        m = self.edl.get("music") if isinstance(self.edl.get("music"), dict) else {}
+        self.sections, self.drops, self.drop_src = [], [], None
+        if self.sec_raw is not None:
+            s = self.sec_raw
+            if not isinstance(s, dict) or not isinstance(s.get("sections"), list):
+                raise Bad(f"{self.sections_path}: not a sections.py result (no \"sections\" list)")
+            if not m:
+                self.notes.append("sections: the edit list has no \"music\"; track time is taken as timeline time")
+            self.offset = num(m.get("at", 0) or 0, "music.at") - num(m.get("start", 0) or 0, "music.start")
+            for x in s["sections"]:
+                try:
+                    a, b, lab = float(x["start"]) + self.offset, float(x["end"]) + self.offset, str(x["label"])
+                except (KeyError, TypeError, ValueError):
+                    raise Bad(f"{self.sections_path}: a section needs start, end and label")
+                a, b = max(a, 0.0), min(b, self.total)
+                if b - a > self.hf:
+                    self.sections.append({"start": a, "end": b, "label": lab, "edge": a > self.hf})
+            try:
+                self.drops = [float(d) + self.offset for d in (s.get("drops") or [])]
+            except (TypeError, ValueError):
+                raise Bad(f"{self.sections_path}: \"drops\" must be a list of numbers")
+            self.drops = [d for d in self.drops if self.hf < d < self.body_end - self.hf]
+            self.drop_src = "sections"
+            for w in s.get("warnings") or []:
+                self.notes.append(f"sections.py warning: {w}")
+        elif m.get("filter_until") is not None:
+            d = num(m["filter_until"], "music.filter_until")
+            if 0 < d < self.total:
+                self.drops, self.drop_src = [d], "music.filter_until"
+        self.zones = []
+        for d in self.drops:
+            z = next((x for x in self.sections if x["label"] == "drop" and abs(x["start"] - d) < 0.2), None)
+            self.zones.append((d, z["end"] if z else d + LIMITS["drop_window"]))
+
+    def seg_at(self, t):
+        for it in self.items:
+            if it["start"] - 1e-9 <= t < it["end"] - 1e-9:
+                return it
+        return self.items[-1]
+
+    def near_drop(self, t, before, after):
+        return any(d - before - self.hf <= t <= d + after + self.hf for d in self.drops)
+
+    def need_song(self, cid, title, what):
+        self.add(cid, title, "WARN", f"not checked: {what} needs the song's sections. Run scripts/sections.py on "
+                 "the track and pass --sections")
+
+    # -- rule 1
+    def r1(self):
+        L, tol = LIMITS, LIMITS["band_tolerance"]
+        shots = self.shots
+        ds = [s["dur"] for s in shots]
+        union = (min(b[0] for b in L["bands"].values()), max(b[1] for b in L["bands"].values()))
+        bad = [s for s in shots if not self.inside(s["dur"], union, tol)]
+        hard = [s for s in bad if "spoken" not in s["roles"]]
+        nums = {"shots": len(ds), "min": round(min(ds), 3) if ds else None,
+                "median": round(median(ds), 3) if ds else None, "max": round(max(ds), 3) if ds else None,
+                "under_0.5": sum(d < 0.5 for d in ds), "0.5_to_1.5": sum(0.5 <= d <= 1.5 for d in ds),
+                "1.5_to_3": sum(1.5 < d <= 3 for d in ds), "3_to_6": sum(3 < d <= 6 for d in ds),
+                "over_6": sum(d > 6 for d in ds)}
+        if not ds:
+            self.add("1.shots", "Shot lengths, whole film", "WARN", "no ordinary shots to measure", nums)
+        else:
+            head = (f"{len(ds)} ordinary shots: min {nums['min']} s, median {nums['median']} s, max {nums['max']} s; "
+                    f"under 0.5 s: {nums['under_0.5']}, 0.5-1.5: {nums['0.5_to_1.5']}, 1.5-3: {nums['1.5_to_3']}, "
+                    f"3-6: {nums['3_to_6']}, over 6: {nums['over_6']}")
+            if bad:
+                head += f". {len(bad)} outside every band ({union[0]}-{union[1]} s)"
+            self.add("1.shots", "Shot lengths, whole film", "FAIL" if hard else "WARN" if bad else "PASS", head, nums,
+                     [self.off(s, "longer than any band; tag the why \"hold:\" if it is a hold" if s["dur"] > union[1]
+                               else "shorter than any band" + ("; has nat (speech), so WARN only"
+                                                               if "spoken" in s["roles"] else "")) for s in bad])
+        self.r1_sections()
+        self.r1_bursts()
+        self.r1_slow_passage()
+        # rising pace
+        third = self.body_end / 3
+        a = [s["dur"] for s in shots if s["start"] + s["dur"] / 2 < third]
+        b = [s["dur"] for s in shots if 2 * third <= s["start"] + s["dur"] / 2 < self.body_end]
+        nums = {"first_third_median": median(a), "last_third_median": median(b), "first_n": len(a), "last_n": len(b)}
+        if not a or not b:
+            self.add("1.pace", "Pace rises toward the end", "WARN", f"not enough ordinary shots to compare "
+                     f"(first third {len(a)}, last third {len(b)})", nums)
+        else:
+            ma, mb = median(a), median(b)
+            st = "PASS" if mb < ma - 1e-9 else "FAIL"
+            self.add("1.pace", "Pace rises toward the end", st,
+                     f"median shot {ma:.2f} s in the first third (0-{third:.1f} s, {len(a)} shots), {mb:.2f} s in the "
+                     f"last third ({2 * third:.1f}-{self.body_end:.1f} s, {len(b)} shots)"
+                     + ("" if st == "PASS" else ": the end is not faster than the start"), nums)
+        # holds
+        holds = [s for s in self.items if "hold" in s["roles"]]
+        tot = sum(s["dur"] for s in holds)
+        offs = [self.off(s, f"a hold is {L['hold'][0]:g}-{L['hold'][1]:g} s") for s in holds
+                if not self.inside(s["dur"], L["hold"])]
+        st = "FAIL" if (len(holds) > L["holds_max"] or offs or tot > self.total * L["holds_share_max"]) else "PASS"
+        self.add("1.holds", "Holds", st, f"{len(holds)} hold(s) (cap {L['holds_max']}), {tot:.2f} s together = "
+                 f"{100 * tot / self.total:.0f}% of the film (must stay under a third)",
+                 {"holds": len(holds), "seconds": round(tot, 3)},
+                 offs or ([self.off(s) for s in holds] if st == "FAIL" else []))
+        # cuts on section starts
+        if self.sec_raw is None:
+            self.need_song("1.section-cuts", "A cut on every section start", "this")
+        else:
+            offs, ok, exempt, skipped, prev = [], 0, 0, 0, None
+            for x in self.sections:
+                if x["edge"] and x["start"] < self.body_end - self.hf:
+                    if prev and prev["label"] == "drop":
+                        skipped += 1        # the end of the drop window is a time limit, not a change in the song
+                    elif any(abs(x["start"] - d) < 0.2 for d in self.drops):
+                        pass                # a drop: judged, more strictly, by 1.drop-cut
+                    else:
+                        d = min((abs(c - x["start"]) for c in self.cuts), default=9e9)
+                        seg = self.seg_at(x["start"])
+                        if d <= L["section_cut_frames"] / self.fps + 1e-6:
+                            ok += 1
+                        elif seg["roles"] & {"hold", "spoken"}:
+                            exempt += 1
+                        else:
+                            offs.append({"clip": seg["idx"], "t": round(x["start"], 3), "dur": round(seg["dur"], 3),
+                                         "note": f"{x['label']} starts at {x['start']:.2f} s inside this clip; nearest "
+                                                 f"cut is {d * self.fps:.0f} frames away"})
+                prev = x
+            self.add("1.section-cuts", "A cut on every section start", "FAIL" if offs else "PASS",
+                     f"{ok} section start(s) have a cut within {L['section_cut_frames']} frames, {len(offs)} do not, "
+                     f"{exempt} crossed by a hold or a clip with nat" +
+                     (f", {skipped} end of a drop window not counted" if skipped else ""),
+                     {"ok": ok, "missed": len(offs), "exempt": exempt}, offs)
+        # a cut on each drop
+        if not self.drops:
+            if self.sec_raw is None:
+                self.need_song("1.drop-cut", "A cut lands on each drop", "this")
+            else:
+                self.add("1.drop-cut", "A cut lands on each drop", "WARN", "sections.json has no drop inside the film: "
+                         "use the strongest section change for rules 2 and 3 and check those by hand")
+        else:
+            offs, worst = [], "PASS"
+            for d in self.drops:
+                near = min(self.items, key=lambda s: abs(s["start"] - d))
+                fr = abs(near["start"] - d) * self.fps
+                st = "PASS" if fr <= L["drop_cut_frames"] + 0.01 else \
+                    "WARN" if fr <= L["drop_cut_warn_frames"] + 0.01 else "FAIL"
+                worst = max(worst, st, key=ORDER.get)
+                if st != "PASS":
+                    offs.append({"clip": near["idx"], "t": round(near["start"], 3), "dur": round(near["dur"], 3),
+                                 "note": f"drop at {d:.3f} s; nearest cut is {fr:.1f} frames away "
+                                         f"({near['start'] - d:+.3f} s)"})
+            self.add("1.drop-cut", "A cut lands on each drop", worst,
+                     f"drop(s) at {', '.join(f'{d:.3f}' for d in self.drops)} s (from {self.drop_src}); limit "
+                     f"{L['drop_cut_frames']} frame, WARN up to {L['drop_cut_warn_frames']}",
+                     {"drops": [round(d, 3) for d in self.drops]}, offs)
+
+    def r1_sections(self):
+        L, tol = LIMITS, LIMITS["band_tolerance"]
+        if self.sec_raw is None:
+            self.need_song("1.bands", "Shot length per section", "this")
+            return
+        worst, offs, parts = "PASS", [], []
+        # the drop image of each drop
+        images = {}
+        for d in self.drops:
+            near = min(self.items, key=lambda s: abs(s["start"] - d))
+            if abs(near["start"] - d) <= 3 / self.fps and "flash" in near["roles"] \
+                    and near["dur"] <= L["flash_clip"][1] + self.hf and near["n"] + 1 < len(self.items):
+                near = self.items[near["n"] + 1]
+            if abs(near["start"] - d) <= 0.2 + self.hf:
+                images[near["n"]] = d
+        if self.drops and images:
+            self.hard_image = self.items[min(images)]
+        for n, d in images.items():
+            s = self.items[n]
+            if "shot" in s["roles"] and not self.inside(s["dur"], L["drop_image"], tol):
+                worst = "FAIL"
+                offs.append(self.off(s, f"drop image holds {L['drop_image'][0]}-{L['drop_image'][1]} s"))
+        for x in self.sections:
+            if x["start"] >= self.body_end - self.hf:
+                continue
+            lab = x["label"]
+            band = L["bands"].get("groove" if lab == "drop" else lab)
+            inside = [s for s in self.shots if x["start"] <= s["start"] + s["dur"] / 2 < x["end"]]
+            if lab == "drop":
+                inside = [s for s in inside if s["n"] not in images]
+            name = f"{lab} {x['start']:.1f}-{x['end']:.1f}"
+            if band is None:
+                parts.append(f"{name}: unknown label, not checked")
+                worst = max(worst, "WARN", key=ORDER.get)
+                continue
+            if not inside:
+                parts.append(f"{name}: no ordinary shots")
+                continue
+            bad = [s for s in inside if not self.inside(s["dur"], band, tol)]
+            hard = [s for s in bad if "spoken" not in s["roles"]]
+            st = "PASS" if not bad else ("FAIL" if len(hard) > L["band_warn_share"] * len(inside) else "WARN")
+            med = median([s["dur"] for s in inside])
+            txt = f"{name}: {len(inside)} shots, median {med:.2f} s, band {band[0]:g}-{band[1]:g}"
+            if bad:
+                txt += f", {len(bad)} out"
+            for s in bad:
+                offs.append(self.off(s, f"{lab} band {band[0]:g}-{band[1]:g} s"
+                                     + ("; has nat (speech), so WARN only" if "spoken" in s["roles"] else "")))
+            if lab == "groove" and len(inside) >= 3 and not self.inside(med, L["groove_median"], tol):
+                st = "FAIL"
+                txt += f", median outside {L['groove_median'][0]}-{L['groove_median'][1]}"
+            if lab == "build":
+                for p, q in zip(inside, inside[1:]):
+                    if q["dur"] > p["dur"] + 1 / self.fps + 1e-9:
+                        st = max(st, "FAIL" if "spoken" not in q["roles"] else "WARN", key=ORDER.get)
+                        offs.append(self.off(q, f"build: longer than the shot before ({p['dur']:.2f} s)"))
+            parts.append(txt + f" [{st}]")
+            worst = max(worst, st, key=ORDER.get)
+        self.add("1.bands", "Shot length per section", worst,
+                 "; ".join(parts) + f". Tolerance {int(tol * 100)}% of the band; up to "
+                 f"{int(L['band_warn_share'] * 100)}% of a section's shots out = WARN", {}, offs)
+
+    def r1_bursts(self):
+        L = LIMITS
+        runs = self.burst_runs
+        offs, st = [], "PASS"
+        for r in runs:
+            tot = r[-1]["end"] - r[0]["start"]
+            if tot > L["burst_run_max"] + self.hf:
+                st = "FAIL"
+                offs.append(self.off(r[0], f"burst run of {len(r)} shots lasts {tot:.2f} s (max "
+                                           f"{L['burst_run_max']} s)"))
+            for s in r:
+                if not self.inside(s["dur"], L["burst_shot"]):
+                    st = "FAIL"
+                    offs.append(self.off(s, f"burst shot must be {L['burst_shot'][0]}-{L['burst_shot'][1]} s"))
+        detail = f"{len(runs)} burst run(s)" + ("" if not runs else " at " + ", ".join(
+            f"{r[0]['start']:.2f} s ({len(r)} shot{'s' if len(r) > 1 else ''}, {r[-1]['end'] - r[0]['start']:.2f} s)"
+            for r in runs))
+        if runs and not self.drops:
+            st = max(st, "WARN", key=ORDER.get)
+            detail += ". No drop time known, so it cannot be checked that each starts in a drop window"
+            if len(runs) > 1:
+                detail += "; more than one run needs more than one drop"
+        elif runs:
+            used = {}
+            for r in runs:
+                z = next((k for k, (a, b) in enumerate(self.zones)
+                          if a - self.hf <= r[0]["start"] <= b + self.hf), None)
+                if z is None:
+                    st = "FAIL"
+                    offs.append(self.off(r[0], "burst outside a drop window (" + ", ".join(
+                        f"{a:.2f}-{b:.2f}" for a, b in self.zones) + " s)"))
+                else:
+                    used[z] = used.get(z, 0) + 1
+                    if used[z] > 1:
+                        st = "FAIL"
+                        offs.append(self.off(r[0], "second burst run on the same drop"))
+            detail += f"; one run allowed per drop, {len(self.drops)} drop(s)"
+        self.add("1.bursts", "Bursts only after a drop", st, detail, {"runs": len(runs)}, offs)
+
+    def slow_runs(self, shots):
+        """Runs of two or more ordinary 2-6 s shots that follow each other on the timeline (devices between them
+        do not break a run, another ordinary shot does)."""
+        band, runs, cur = LIMITS["slow_passage_shot"], [], []
+        for s in shots:
+            if self.inside(s["dur"], band):
+                cur.append(s)
+            else:
+                runs.append(cur)
+                cur = []
+        runs.append(cur)
+        return [r for r in runs if len(r) >= LIMITS["slow_passage_min_shots"]]
+
+    def r1_slow_passage(self):
+        title = "Exactly one slow passage"
+
+        def where(r):
+            return f"{r[0]['start']:.2f}-{r[-1]['end']:.2f} s ({len(r)} shots)"
+        if self.sec_raw is None:
+            runs = self.slow_runs(self.shots)
+            lone = [s for s in self.shots if self.inside(s["dur"], LIMITS["slow_passage_shot"])]
+            if not runs and lone:
+                self.add("1.slow-passage", title, "WARN", f"no run of two or more 2-6 s shots; {len(lone)} single "
+                         "shot(s) that long. One is enough only inside a breakdown: pass --sections to tell",
+                         {"runs": 0}, [self.off(s) for s in lone])
+            elif not runs:
+                self.add("1.slow-passage", title, "FAIL", "no 2-6 s shot anywhere in the film", {"runs": 0})
+            elif len(runs) == 1:
+                self.add("1.slow-passage", title, "PASS", f"one run of 2-6 s shots at {where(runs[0])}. Without "
+                         "--sections it cannot be told from an intro or outro", {"runs": 1})
+            else:
+                self.add("1.slow-passage", title, "WARN", f"{len(runs)} runs of 2-6 s shots at "
+                         + ", ".join(where(r) for r in runs) + ". Intro and outro shots may be this long: pass "
+                         "--sections to tell them apart", {"runs": len(runs)}, [self.off(r[0]) for r in runs])
+            return
+        loud = [x for x in self.sections if x["label"] in ("groove", "drop") and x["start"] < self.body_end]
+        brk = [x for x in self.sections if x["label"] == "breakdown" and x["start"] < self.body_end]
+        first = min((x["start"] for x in loud), default=None)
+
+        def in_secs(s, secs):
+            m = s["start"] + s["dur"] / 2
+            return any(x["start"] <= m < x["end"] for x in secs)
+        gruns = [] if first is None else self.slow_runs([s for s in self.shots if in_secs(s, loud)])
+        if brk:
+            big = max(brk, key=lambda x: x["end"] - x["start"])
+            has = [s for s in self.shots if in_secs(s, [big]) and self.inside(s["dur"], LIMITS["slow_passage_shot"])]
+            hold = [s for s in self.items if "hold" in s["roles"] and in_secs(s, [big])]
+            st, det, offs = "PASS", f"the longest breakdown ({big['start']:.1f}-{big['end']:.1f} s) is the slow passage", []
+            if not has and not hold:
+                st, det = "FAIL", det + " but holds no 2-6 s shot"
+            if gruns:
+                st = "FAIL"
+                det += f"; {len(gruns)} more slow run(s) in the groove at " + ", ".join(where(r) for r in gruns)
+                offs = [self.off(r[0], "second slow passage") for r in gruns]
+            self.add("1.slow-passage", title, st, det, {"breakdowns": len(brk), "groove_runs": len(gruns)}, offs)
+        elif first is None:
+            self.add("1.slow-passage", title, "WARN", "the song has no groove or breakdown section inside the film: "
+                     "cut by energy and judge the slow passage by hand", {})
+        elif len(gruns) == 1:
+            self.add("1.slow-passage", title, "PASS", f"no breakdown in the song; one run of 2-6 s shots in the groove "
+                     f"at {where(gruns[0])}", {"groove_runs": 1})
+        else:
+            self.add("1.slow-passage", title, "FAIL", "no breakdown in the song; " + (
+                "and no run of two or more 2-6 s shots after the first groove" if not gruns else
+                f"{len(gruns)} runs of 2-6 s shots in the groove at " + ", ".join(where(r) for r in gruns)),
+                {"groove_runs": len(gruns)}, [self.off(r[0], "slow run") for r in gruns])
+
+    # -- rule 2
+    def r2(self):
+        L = LIMITS
+        m = self.edl.get("music") if isinstance(self.edl.get("music"), dict) else {}
+        if not self.drops:
+            if self.sec_raw is None:
+                self.need_song("2.setup", "Setup before the drop", "this")
+            else:
+                self.add("2.setup", "Setup before the drop", "WARN", "no drop inside the film: check by hand against "
+                         "the strongest section change")
+            return
+        d = self.drops[0]
+        hold = any("hold" in s["roles"] and s["start"] < d for s in self.items)
+        top = L["setup_max_with_hold"] if hold else L["setup"][1]
+        st, offs, bits = "PASS", [], [f"first drop at {d:.2f} s; setup must be {L['setup'][0]:g}-{top:g} s"
+                                      + (" (it has a hold)" if hold else "")]
+        if not (L["setup"][0] - self.hf <= d <= top + self.hf):
+            st = "FAIL"
+            bits.append("too long" if d > top else "too short")
+        # the first hard image
+        img = self.hard_image
+        if img is None:
+            near = min(self.items, key=lambda s: abs(s["start"] - d))
+            if "flash" in near["roles"] and near["dur"] <= L["flash_clip"][1] + self.hf \
+                    and near["n"] + 1 < len(self.items):
+                near = self.items[near["n"] + 1]
+            img = near
+        if abs(img["start"] - d) <= L["drop_cut_warn_frames"] / self.fps + 0.13:
+            badimg = []
+            if img["kind"] != "clip":
+                badimg.append(f"a {img['kind']}, not a clip")
+            elif img["roles"] & {"burst", "lofi", "fisheye", "strobe-picture", "slow", "ramp"}:
+                badimg.append("a device (" + ", ".join(sorted(img["roles"] & {"burst", "lofi", "fisheye",
+                                                                                 "strobe-picture", "slow", "ramp"})) + ")")
+            if img["nat"] > 0:
+                badimg.append(f"nat {img['nat']:g}, must be 0")
+            if badimg:
+                st = "FAIL"
+                offs.append(self.off(img, "the image on the drop is " + "; ".join(badimg)))
+        # what plays before the drop
+        early = [x for x in self.sfx if x["at"] < d - 0.05]
+        if len(early) > 1:
+            st = "FAIL"
+            bits.append(f"{len(early)} sound effects before the drop (one riser allowed)")
+        ramps = [s for s in self.items if "ramp" in s["roles"] and s["start"] < d - self.hf]
+        for s in ramps:
+            if abs(s["end"] - d) > 2 / self.fps + 1e-6:
+                st = "FAIL"
+                offs.append(self.off(s, f"a ramp before the drop must end on it (ends {s['end']:.2f} s)"))
+        if len(ramps) > 1:
+            st = "FAIL"
+            bits.append(f"{len(ramps)} ramps before the drop (one allowed)")
+        # how the film opens
+        fu = m.get("filter_until")
+        opens = []
+        if self.items[0]["nat"] > 0:
+            opens.append("natural sound on the first clip")
+        if fu is not None:
+            opens.append(f"music filtered until {fu} s")
+            try:
+                if not any(abs(float(fu) - x) <= 0.1 for x in self.drops):
+                    st = max(st, "WARN", key=ORDER.get)
+                    bits.append(f"filter_until {fu} is not on a drop")
+            except (TypeError, ValueError):
+                pass
+        try:
+            if float(m.get("at", 0) or 0) > self.hf:
+                opens.append(f"music held back until {m['at']} s")
+        except (TypeError, ValueError):
+            pass
+        lab0 = self.sections[0]["label"] if self.sections else None
+        if not opens and lab0 in ("groove", "drop"):
+            st = max(st, "WARN", key=ORDER.get)
+            bits.append(f"the film opens on full music (track section at 0 s is \"{lab0}\", no nat on the first clip, "
+                        "no filter): the drop has nothing to land against")
+        elif not opens:
+            bits.append("opens on the track's own quiet start" if lab0 else "no nat, filter or delayed music at the "
+                        "start: check by ear that the opening is quieter than the drop")
+        else:
+            bits.append("opens on " + " and ".join(opens))
+        self.add("2.setup", "Setup before the drop", st, "; ".join(bits), {"drop": round(d, 3)}, offs)
+
+    # -- rule 3
+    def r3(self):
+        L = LIMITS
+        items = self.items
+        flashes = [s for s in items if "flash" in s["roles"]]
+
+        def fnote(s):
+            if "flash_from_burst" in s:
+                return f"white pop added by the burst at clips[{s['flash_from_burst']}] (set \"flash\": false to drop it)"
+            return "fx " + "+".join(x for x in s["fx"] if x in ("flash", "invert")) if set(s["fx"]) & {"flash", "invert"} \
+                else "flash clip"
+        st = "FAIL" if len(flashes) > L["flash_max"] else "PASS"
+        offs = [self.off(s, fnote(s)) for s in flashes] if st == "FAIL" else []
+        for s in flashes:
+            if not set(s["fx"]) & {"flash", "invert"} and "flash_from_burst" not in s:
+                if not self.inside(s["dur"], L["flash_clip"]):
+                    st = "FAIL"
+                    offs.append(self.off(s, f"a flash clip is {L['flash_clip'][0]}-{L['flash_clip'][1]} s"))
+                elif s["c"].get("look") != "none":
+                    st = max(st, "WARN", key=ORDER.get)
+                    offs.append(self.off(s, "a flash clip needs \"look\": \"none\""))
+        self.add("3.flash", "Flashes", st, f"{len(flashes)} flash(es) (cap {L['flash_max']})"
+                 + ("" if not flashes else " at " + ", ".join(f"{s['start']:.2f} s" for s in flashes)),
+                 {"flashes": len(flashes)}, offs)
+        # strobe
+        runs = self.strobe_runs
+        st, offs = ("FAIL" if len(runs) > L["strobe_runs_max"] else "PASS"), []
+        for r in runs:
+            ins = r["inserts"]
+            if len(runs) > L["strobe_runs_max"]:
+                offs.append(self.off(r["seg"] if r["fx"] else ins[0], "fx strobe" if r["fx"]
+                                     else f"strobe run of {len(ins)} black insert(s)"))
+            if len(ins) > L["strobe_inserts_max"]:
+                st = "FAIL"
+                offs.append(self.off(ins[0], f"{len(ins)} black inserts in the run (max {L['strobe_inserts_max']})"))
+            for s in ins:
+                if not self.inside(s["dur"], L["strobe_black"]):
+                    st = "FAIL"
+                    offs.append(self.off(s, f"black insert must be {L['strobe_black'][0]}-{L['strobe_black'][1]} s"))
+            if ins:
+                for s in items[ins[0]["n"]:ins[-1]["n"]]:
+                    if "strobe-picture" in s["roles"] and not self.inside(s["dur"], L["strobe_picture"]):
+                        st = "FAIL"
+                        offs.append(self.off(s, f"picture between black inserts must be {L['strobe_picture'][0]}-"
+                                                f"{L['strobe_picture'][1]} s"))
+        gaps = [s for s in items if "gap" in s["roles"]]
+        for s in gaps:
+            st = max(st, "WARN", key=ORDER.get)
+            offs.append(self.off(s, "black gap that is neither a strobe insert nor the end card"))
+        self.add("3.strobe", "Black-frame strobe runs", st,
+                 f"{len(runs)} strobe run(s) (cap {L['strobe_runs_max']})" + ("" if not runs else ": " + ", ".join(
+                     ("fx strobe" if r["fx"] else f"{len(r['inserts'])} black insert(s)") + f" at {r['start']:.2f} s"
+                     for r in runs)) + (f"; {len(gaps)} other black gap(s)" if gaps else ""),
+                 {"runs": len(runs), "inserts": sum(len(r["inserts"]) for r in runs), "other_black_gaps": len(gaps)},
+                 offs)
+        # whip
+        whips = [s for s in items if "whip" in s["roles"]]
+        self.add("3.whip", "Whip transitions", "FAIL" if len(whips) > L["whip_max"] else "PASS",
+                 f"{len(whips)} whip(s) (cap {L['whip_max']})" + ("" if not whips else " at " + ", ".join(
+                     f"{s['start']:.2f} s" for s in whips)), {"whips": len(whips)},
+                 [self.off(s, "whip") for s in whips] if len(whips) > L["whip_max"] else [])
+        # ramps
+        ramps = [s for s in items if "ramp" in s["roles"]]
+        st, offs = ("FAIL" if len(ramps) > L["ramp_max"] else "PASS"), []
+        for s in ramps:
+            sp = [v for _, v in ramp_points(s["c"], f"clips[{s['idx']}]")]
+            note = f"ramp, speeds {min(sp):g}x to {max(sp):g}x"
+            if not s["c"].get("ease"):
+                st = max(st, "WARN", key=ORDER.get)
+                offs.append(self.off(s, note + "; needs \"ease\": true"))
+            elif len(ramps) > L["ramp_max"]:
+                offs.append(self.off(s, note))
+        self.add("3.ramps", "Speed ramps", st, f"{len(ramps)} ramp(s) (cap {L['ramp_max']})"
+                 + ("" if not ramps else " at " + ", ".join(f"{s['start']:.2f} s" for s in ramps)),
+                 {"ramps": len(ramps)}, offs)
+        # placement
+        placed = [(s, "flash", s["start"]) for s in flashes] + [(s, "whip", s["start"]) for s in whips] + \
+                 [(r["seg"] if r["fx"] else r["inserts"][0], "strobe", r["start"]) for r in runs]
+        if not placed and not ramps:
+            self.add("3.placement", "Effects sit at the drop", "PASS", "no flash, strobe, whip or ramp to place")
+        elif not self.drops:
+            self.add("3.placement", "Effects sit at the drop", "WARN", f"{len(placed) + len(ramps)} effect(s) but no "
+                     "drop time known (pass --sections): cannot check they fall from the drop to "
+                     f"{L['fx_after_drop']:g} s after", {}, [self.off(s, k) for s, k, _ in placed]
+                     + [self.off(s, "ramp") for s in ramps])
+        else:
+            offs = [self.off(s, f"{k} at {t:.2f} s is outside drop to drop+{L['fx_after_drop']:g} s")
+                    for s, k, t in placed if not self.near_drop(t, 0, L["fx_after_drop"])]
+            offs += [self.off(s, f"ramp starts outside drop-{L['ramp_before_drop']:g} s to drop+"
+                                 f"{L['fx_after_drop']:g} s") for s in ramps
+                     if not self.near_drop(s["start"], L["ramp_before_drop"], L["fx_after_drop"])]
+            self.add("3.placement", "Effects sit at the drop", "FAIL" if offs else "PASS",
+                     f"{len(placed) + len(ramps)} effect(s), {len(offs)} away from a drop (drops at "
+                     + ", ".join(f"{d:.2f}" for d in self.drops) + " s)", {"misplaced": len(offs)}, offs)
+        # say-so effects
+        say = []
+        for s in items:
+            c = s["c"]
+            if s["kind"] != "clip":
+                continue
+            got = [f for f in ("shake",) if f in s["fx"]] + [k for k in ("punch", "reverse", "freeze") if c.get(k)] \
+                + (["dissolve"] if c.get("trans") == "dissolve" else [])
+            if got:
+                say.append(self.off(s, ", ".join(got)))
+        self.add("3.say-so", "Effects that need Joe's say-so", "WARN" if say else "PASS",
+                 f"{len(say)} clip(s) use shake, punch, reverse, freeze or dissolve" +
+                 (": allowed only if Joe asked for them" if say else ""), {"clips": len(say)}, say)
+        # sound effects
+        anchors = [(d, "drop") for d in self.drops] + [(t, k) for _, k, t in placed] + \
+                  [(s["start"], "ramp") for s in ramps] + [(s["end"], "ramp end") for s in ramps]
+        signoff = [s["start"] for s in items if s["kind"] == "black" and s["c"].get("signoff")]
+        sfx = [x for x in self.sfx if not any(abs(x["at"] - t) <= 0.2 for t in signoff)]
+        st, offs = ("FAIL" if len(sfx) > L["sfx_max"] else "PASS"), []
+        for x in sfx:
+            seg = self.seg_at(x["at"])
+            base = {"clip": seg["idx"], "t": round(x["at"], 3), "dur": None, "sfx": x["i"]}
+            hit = [k for t, k in anchors if t - L["sfx_window"][0] - 1e-6 <= x["at"] <= t + L["sfx_window"][1] + 1e-6]
+            if not hit:
+                if self.drops:
+                    st = "FAIL"
+                    offs.append(dict(base, note=f"sfx[{x['i']}] {x['name']} at {x['at']:.2f} s is not under a flash, "
+                                                "strobe, whip, ramp or drop"))
+                else:
+                    st = max(st, "WARN", key=ORDER.get)
+                    offs.append(dict(base, note=f"sfx[{x['i']}] {x['name']} at {x['at']:.2f} s is under no effect; it "
+                                                "may sit on the drop, which is unknown without --sections"))
+            if x["gain"] is not None and not (L["sfx_gain"][0] - 1e-9 <= x["gain"] <= L["sfx_gain"][1] + 1e-9):
+                st = "FAIL"
+                offs.append(dict(base, note=f"sfx[{x['i']}] {x['name']} gain {x['gain']:g}, must be "
+                                            f"{L['sfx_gain'][0]}-{L['sfx_gain'][1]}"))
+        self.add("3.sfx", "Sound effects", st, f"{len(sfx)} sound effect(s) (cap {L['sfx_max']}); each must sit "
+                 f"{L['sfx_window'][0]:g} s before to {L['sfx_window'][1]:g} s after a flash, strobe, whip, ramp or drop"
+                 + (f"; {len(self.sfx) - len(sfx)} on the sign-off not counted" if len(sfx) != len(self.sfx) else ""),
+                 {"sfx": len(sfx)}, offs)
+        # hard cuts
+        joins = len(items) - 1
+        soft = 0
+        for a, b in zip(items, items[1:]):
+            if (b["kind"] == "clip" and (b["c"].get("trans") or set(b["fx"]) & {"flash", "invert", "strobe"}
+                                         or "flash_from_burst" in b)) or "strobe" in a["roles"] | b["roles"] \
+                    or "gap" in a["roles"] | b["roles"]:
+                soft += 1
+        share = 1.0 if not joins else (joins - soft) / joins
+        self.add("3.hard-cuts", "Share of hard cuts", "PASS" if share >= L["hard_cut_share"] - 1e-9 else "WARN",
+                 f"{joins - soft} of {joins} joins are plain hard cuts = {100 * share:.0f}% (the references sit near "
+                 f"{int(L['hard_cut_share'] * 100)}%; the caps above are the limit, this is a description)",
+                 {"joins": joins, "hard": joins - soft, "share": round(share, 3)})
+
+    # -- rule 4
+    def r4(self):
+        L = LIMITS
+        looks = self.edl.get("looks") if isinstance(self.edl.get("looks"), dict) else {}
+        bad = []
+        repo_marks = (os.sep + ".claude" + os.sep, os.sep + "skills" + os.sep)
+        for name, v in looks.items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                if v.get("strength") is not None and float(v["strength"]) > L["lut_strength_max"] + 1e-9:
+                    bad.append(f"looks.{name}.strength {v['strength']} is above {L['lut_strength_max']}")
+                if v.get("saturation") is not None and float(v["saturation"]) > L["saturation_max"] + 1e-9:
+                    bad.append(f"looks.{name}.saturation {v['saturation']} is above {L['saturation_max']}")
+            except (TypeError, ValueError):
+                bad.append(f"looks.{name}: strength and saturation must be numbers")
+            lut = v.get("lut")
+            if isinstance(lut, str) and lut:
+                real = os.path.realpath(os.path.join(self.base, lut))
+                if os.path.isabs(lut) or lut.startswith(("~", "..")) or os.path.exists(os.path.join(self.base, lut)) \
+                        or any(m in real for m in repo_marks):
+                    bad.append(f"looks.{name}.lut must be a path relative to JOE_LUTS, not a file path "
+                               "(a LUT is never copied into the repo)")
+        nlook = sum(1 for s in self.items if s["kind"] == "clip" and s["c"].get("look"))
+        self.add("4.grade", "Grade settings in the edit list", "FAIL" if bad else "PASS",
+                 "; ".join(bad) if bad else f"default look \"{self.edl.get('look', 'club')}\", {nlook} clip(s) with "
+                 f"their own look, {len(looks)} look override(s) within limits. Pixels are not checked here",
+                 {"overrides": len(looks)})
+
+    # -- rule 5
+    def r5(self):
+        L = LIMITS
+        items = self.items
+        cards = [s for s in items if "endcard" in s["roles"]]
+        titles = []
+        for i, t in enumerate(as_list(self.edl.get("titles")) if isinstance(self.edl.get("titles"), list) else []):
+            if not isinstance(t, dict):
+                continue
+            try:
+                titles.append({"i": i, "text": str(t.get("text", "")), "start": float(t["start"]),
+                               "end": float(t["end"]), "pos": t.get("pos", "center")})
+            except (KeyError, TypeError, ValueError):
+                self.notes.append(f"titles[{i}]: needs numeric start and end; left out of the title checks")
+        pic, card_titles = [], []
+        for t in titles:
+            if t["pos"] == "sub":
+                continue
+            if any(t["start"] >= s["start"] - self.hf and t["end"] <= s["end"] + self.hf for s in cards):
+                card_titles.append(t)
+            else:
+                pic.append(t)
+        groups = []
+        for t in sorted(pic, key=lambda t: (t["start"], t["pos"] != "left")):
+            g = next((g for g in groups if g[0]["pos"] == "left" and t["pos"] == "right" and len(g) == 1
+                      and abs(g[0]["start"] - t["start"]) < 0.02 and abs(g[0]["end"] - t["end"]) < 0.02), None)
+            if g:
+                g.append(t)
+            else:
+                groups.append([t])
+        st, offs = ("FAIL" if len(groups) > L["titles_max"] else "PASS"), []
+        for g in groups:
+            t = g[0]
+            name = " + ".join(f"\"{x['text']}\" ({x['pos']})" for x in g)
+            seg = self.seg_at(t["start"])
+            base = {"clip": seg["idx"], "t": round(t["start"], 3), "dur": round(t["end"] - t["start"], 3),
+                    "title": t["i"]}
+            if len(groups) > L["titles_max"]:
+                offs.append(dict(base, note=f"title {name}"))
+            if t["start"] > L["title_start_max"] + 1e-6:
+                st = "FAIL"
+                offs.append(dict(base, note=f"title {name} starts at {t['start']:g} s (must start in the first "
+                                            f"{L['title_start_max']:g} s)"))
+            if t["end"] - t["start"] > L["title_len_max"] + 1e-6:
+                st = "FAIL"
+                offs.append(dict(base, note=f"title {name} is up for {t['end'] - t['start']:.2f} s (max "
+                                            f"{L['title_len_max']:g} s)"))
+            if t["pos"] not in ("left", "right"):
+                st = max(st, "WARN", key=ORDER.get)
+                offs.append(dict(base, note=f"title {name} over picture: the rule's title is a \"left\" entry"))
+        self.add("5.titles", "Titles over picture", st, f"{len(groups)} title(s) over picture (cap {L['titles_max']}; a "
+                 "left entry with a right entry on the same times counts as one)", {"titles": len(groups)}, offs)
+        # end card
+        last = items[-1]
+        st, bits, offs = "PASS", [], []
+        if not (last["kind"] == "black" and last["c"].get("signoff")):
+            st = "FAIL"
+            bits.append(f"the last clip is not {{\"black\": d, \"signoff\": \"{L['signoff_text']}\"}}")
+            offs.append(self.off(last, "last clip"))
+        else:
+            txt = str(last["c"]["signoff"])
+            if txt.strip().upper() != L["signoff_text"]:
+                st = "FAIL"
+                bits.append(f"sign-off reads \"{txt}\", must be \"{L['signoff_text']}\"")
+            if not self.inside(last["dur"], L["signoff_black"]):
+                st = "FAIL"
+                bits.append(f"sign-off black is {last['dur']:.2f} s (must be {L['signoff_black'][0]:g}-"
+                            f"{L['signoff_black'][1]:g})")
+            extra = [s for s in cards if s is not last]
+            for s in extra:
+                if not self.inside(s["dur"], L["title_card_black"]):
+                    st = "FAIL"
+                    offs.append(self.off(s, f"title black before the sign-off must be {L['title_card_black'][0]:g}-"
+                                            f"{L['title_card_black'][1]:g} s"))
+            tot = sum(s["dur"] for s in cards)
+            cap = min(L["end_blacks_max"], L["end_blacks_share"] * self.total)
+            if len(cards) > 1 and tot > cap + self.hf:
+                st = "FAIL"
+                bits.append(f"end blacks total {tot:.2f} s, above {cap:.2f} s (4 s or 10% of the film)")
+            if len(extra) > 1:
+                st = "FAIL"
+                bits.append(f"{len(extra)} blacks before the sign-off (one title card allowed)")
+            if extra and not card_titles:
+                st = max(st, "WARN", key=ORDER.get)
+                bits.append("a black sits before the sign-off but holds no center title")
+            ptxt = {x["text"].strip().upper() for g in groups for x in g}
+            for t in card_titles:
+                if groups and t["text"].strip().upper() not in ptxt:
+                    st = max(st, "WARN", key=ORDER.get)
+                    bits.append(f"end-card title \"{t['text']}\" does not repeat the film's title")
+            if not bits:
+                bits.append(f"sign-off \"{txt}\" on {last['dur']:.2f} s of black"
+                            + (f", after a {extra[0]['dur']:.2f} s title card" if extra else ""))
+        self.add("5.endcard", "End card", st, "; ".join(bits), {"end_blacks": len(cards)}, offs)
+        # subtitles
+        subs = [t for t in titles if t["pos"] == "sub"]
+        spoken = [s for s in items if "spoken" in s["roles"]]
+        cap = self.edl.get("captions") if isinstance(self.edl.get("captions"), dict) else {}
+        words = cap.get("words") if isinstance(cap.get("words"), dict) else {}
+        wsrc = {os.path.basename(str(k)) for k in words}
+        st, offs = "PASS", []
+        for t in subs:
+            ov = sum(max(0.0, min(t["end"], s["end"]) - max(t["start"], s["start"])) for s in spoken)
+            if ov < L["sub_overlap_min"] * (t["end"] - t["start"]) - 1e-6:
+                st = "FAIL"
+                seg = self.seg_at(t["start"])
+                offs.append({"clip": seg["idx"], "t": round(t["start"], 3), "dur": round(t["end"] - t["start"], 3),
+                             "title": t["i"], "note": f"subtitle \"{t['text']}\" is not over a clip with nat above 0 "
+                                                      "(nobody is speaking there)"})
+        for s in spoken:
+            if s["nat"] >= 0.5 and os.path.basename(str(s["c"].get("src", ""))) not in wsrc \
+                    and not any(t["start"] < s["end"] and t["end"] > s["start"] for t in subs):
+                st = max(st, "WARN", key=ORDER.get)
+                offs.append(self.off(s, f"nat {s['nat']:g} and no subtitle or captions: add them if someone speaks"))
+        unused = [k for k in words if not any(os.path.basename(str(s["c"].get("src", ""))) == os.path.basename(str(k))
+                                              for s in spoken)]
+        if unused:
+            st = max(st, "WARN", key=ORDER.get)
+        self.add("5.subtitles", "Subtitles only where someone speaks", st,
+                 f"{len(subs)} \"sub\" title(s), captions for {len(words)} source(s), {len(spoken)} clip(s) with nat "
+                 "above 0" + (f"; captions given for {', '.join(map(str, unused))} but no clip of it has nat above 0"
+                              if unused else ""), {"subs": len(subs), "caption_sources": len(words),
+                                                   "nat_clips": len(spoken)}, offs)
+
+    # -- rule 6
+    def r6(self):
+        L = LIMITS
+        items = self.items
+        kinds = {}
+        for s in items:
+            for k in ("bw", "lofi", "fisheye"):
+                if k in s["roles"]:
+                    kinds.setdefault(k, []).append(s)
+            if s["kind"] in ("bars", "split", "grid"):
+                kinds.setdefault(s["kind"], []).append(s)
+        st, offs, bits = "PASS", [], []
+        if len(kinds) > L["texture_kinds_max"]:
+            st = "FAIL"
+            for k, v in kinds.items():
+                offs.append(self.off(v[0], f"{k}: {len(v)} clip(s), first here"))
+        if "bw" in kinds:
+            v = kinds["bw"]
+            runs = 1 + sum(1 for a, b in zip(v, v[1:]) if b["n"] != a["n"] + 1)
+            tot = sum(s["dur"] for s in v)
+            bits.append(f"black and white: {runs} run(s), {tot:.2f} s")
+            clips = [s for s in items if s["kind"] == "clip"]
+            if len(v) == len(clips):
+                st = max(st, "WARN", key=ORDER.get)
+                bits.append("the whole film is black and white: needs Joe's say-so")
+            else:
+                if runs > 1:
+                    st = "FAIL"
+                    offs.append(self.off(v[0], f"black and white in {runs} separate runs (one run allowed)"))
+                if not self.inside(tot, L["bw_run"]):
+                    st = "FAIL"
+                    offs.append(self.off(v[0], f"black-and-white block is {tot:.2f} s (must be {L['bw_run'][0]:g}-"
+                                               f"{L['bw_run'][1]:g})"))
+        if "lofi" in kinds:
+            v = kinds["lofi"]
+            bits.append(f"lo-fi: {len(v)} insert(s)")
+            if len(v) > L["lofi_max"]:
+                st = "FAIL"
+                offs.append(self.off(v[L["lofi_max"]], f"{len(v)} lo-fi inserts (max {L['lofi_max']})"))
+            for s in v:
+                if s["dur"] > L["lofi_len_max"] + self.hf:
+                    st = "FAIL"
+                    offs.append(self.off(s, f"lo-fi insert longer than {L['lofi_len_max']} s"))
+        for k in ("bars", "split", "grid", "fisheye"):
+            if k in kinds:
+                bits.append(f"{k}: {len(kinds[k])}")
+        self.add("6.texture", "One texture device", st,
+                 f"{len(kinds)} kind(s) of texture device (cap {L['texture_kinds_max']})"
+                 + (": " + "; ".join(bits) if bits else ""), {"kinds": sorted(kinds)}, offs)
+
+    # -- rule 7
+    def r7(self):
+        L = LIMITS
+        slow = [s for s in self.items if "slow" in s["roles"]]
+        st, offs = ("FAIL" if len(slow) > L["slow_max"] else "PASS"), []
+        for s in slow:
+            sp = float(s["c"]["speed"])
+            notes = []
+            if len(slow) > L["slow_max"]:
+                notes.append(f"slowed clip, {sp:g}x")
+            if not (L["slow_speed"][0] - 1e-9 <= sp <= L["slow_speed"][1] + 1e-9):
+                notes.append(f"speed {sp:g}x is outside {L['slow_speed'][0]}-{L['slow_speed'][1]}")
+            if not self.inside(s["dur"], L["slow_len"]):
+                notes.append(f"on screen {s['dur']:.2f} s, must be {L['slow_len'][0]:g}-{L['slow_len'][1]:g} s")
+            if s["nat"] > 0:
+                notes.append(f"nat {s['nat']:g}, must be 0")
+            if notes:
+                st = "FAIL"
+                offs.append(self.off(s, "; ".join(notes)))
+        self.add("7.slow-count", "Slowed clips", st, f"{len(slow)} clip(s) with speed below 1 (cap {L['slow_max']})"
+                 + ("" if not slow else ": " + ", ".join(f"clips[{s['idx']}] {float(s['c']['speed']):g}x for "
+                                                         f"{s['dur']:.2f} s" for s in slow)), {"slowed": len(slow)}, offs)
+        # rate test, ramp steps and burst/panel clips too
+        st, offs, tested = "PASS", [], 0
+        todo = []
+        for s in self.items:
+            if s["kind"] == "clip":
+                todo.append((s, s["c"], ""))
+            elif s["kind"] in ("split", "grid"):
+                todo += [(s, x, f" {s['kind']}[{j}]") for j, x in enumerate(as_list(s["c"].get(s["kind"])))
+                         if isinstance(x, dict)]
+        for s, c, sub in todo:
+            try:
+                lo = min(v for _, v in ramp_points(c, f"clips[{s['idx']}]"))
+            except Bad:
+                continue
+            if c.get("fps_mode") == "blend" and lo < 1:
+                st = "FAIL"
+                offs.append(self.off(s, f"slowed{sub} with \"fps_mode\": \"blend\": never frame-blend to slow"))
+            if lo >= 1:
+                continue
+            tested += 1
+            src = self.path(str(c.get("src", "")))
+            f = probe_fps(src)
+            what = ("ramp step" if c.get("ramp") else "speed") + f" {lo:g}x{sub}"
+            if f is None:
+                st = max(st, "WARN", key=ORDER.get)
+                offs.append(self.off(s, f"{what}: could not read the frame rate of {c.get('src')} (file missing or "
+                                        "unreadable), so the 50/60 fps test was not run"))
+            elif f * lo >= self.fps - 0.01:
+                continue
+            elif self.fps >= 49 and f * lo >= L["slow_min_fps_hfr_timeline"] - 0.01:
+                st = max(st, "WARN", key=ORDER.get)
+                offs.append(self.off(s, f"{what} on {f:g} fps source = {f * lo:.1f} frames a second in a {self.fps:g} "
+                                        "fps film: allowed only if Joe accepts it (say so in the why) or set "
+                                        "\"fps\": 25"))
+            else:
+                st = "FAIL"
+                offs.append(self.off(s, f"{what} on {f:g} fps source = {f * lo:.1f} frames a second in a {self.fps:g} "
+                                        "fps film: frames would repeat. Slow only 50/60 fps footage"))
+        self.add("7.slow-rate", "Slow motion only from 50/60 fps footage", st,
+                 f"{tested} slowed clip(s) or ramp(s) tested: source fps times speed must reach the film's "
+                 f"{self.fps:g} fps", {"tested": tested}, offs)
+
+    # -- run
+    def run(self):
+        self.build()
+        self.tag()
+        self.map_sections()
+        self.sfx = []
+        for i, x in enumerate(as_list(self.edl.get("sfx")) if isinstance(self.edl.get("sfx"), list) else []):
+            if not isinstance(x, dict) or "at" not in x:
+                self.notes.append(f"sfx[{i}]: no \"at\"; left out")
+                continue
+            g = x.get("gain", 1)
+            self.sfx.append({"i": i, "at": num(x["at"], f"sfx[{i}].at"), "gain": num(g, f"sfx[{i}].gain"),
+                             "name": os.path.basename(str(x.get("src", "?")))})
+        self.r1()
+        self.r2()
+        self.r3()
+        self.r4()
+        self.r5()
+        self.r6()
+        self.r7()
+        self.checks.sort(key=lambda c: c["rule"])
+        n = {k: sum(c["status"] == k for c in self.checks) for k in ORDER}
+        return {
+            "edl": self.edl_name, "sections": self.sections_path, "fps": round(self.fps, 3),
+            "total": round(self.total, 3), "body_end": round(self.body_end, 3), "segments": len(self.items),
+            "drops": [round(d, 3) for d in self.drops], "drop_source": self.drop_src,
+            "music_offset": round(getattr(self, "offset", 0.0), 3),
+            "result": "FAIL" if n["FAIL"] else "WARN" if n["WARN"] else "PASS", "counts": n,
+            "checks": self.checks, "notes": self.notes, "not_checked": NOT_CHECKED,
+            "timeline": [{"clip": s["idx"], "kind": s["kind"], "start": round(s["start"], 3),
+                          "dur": round(s["dur"], 3), "roles": sorted(s["roles"])} for s in self.items],
+            "sections_on_timeline": [{"start": round(x["start"], 3), "end": round(x["end"], 3), "label": x["label"]}
+                                     for x in self.sections],
+        }
+
+
+def text_report(r):
+    out = [f"rules_check: {r['edl']}",
+           f"  {r['fps']:g} fps, {r['total']:.2f} s, {r['segments']} segments, end card from {r['body_end']:.2f} s"]
+    if r["sections"]:
+        out.append(f"  song: {r['sections']} (track time {r['music_offset']:+.2f} s on the timeline): " + ", ".join(
+            f"{x['label']} {x['start']:.1f}-{x['end']:.1f}" for x in r["sections_on_timeline"]))
+    out.append("  drops: " + (", ".join(f"{d:.3f} s" for d in r["drops"]) + f" (from {r['drop_source']})"
+                              if r["drops"] else "none known" + ("" if r["sections"] else " (no --sections)")))
+    out.append("")
+    rule = None
+    names = {1: "Cut to the song's sections", 2: "Set up the drop", 3: "Fewer effects, placed harder",
+             4: "Club grade", 5: "Titles nearly gone", 6: "One texture device", 7: "Slow motion sparingly"}
+    for c in r["checks"]:
+        if c["rule"] != rule:
+            rule = c["rule"]
+            out.append(f"Rule {rule}. {names[rule]}")
+        out.append(f"  [{c['status']}] {c['id']:<15} {c['title']}: {c['detail']}")
+        for o in c["offenders"]:
+            dur = "" if o.get("dur") is None else f" {o['dur']:.2f}s"
+            out.append(f"           clips[{o['clip']}] @{o['t']:.2f}s{dur}  {o.get('note', '')}".rstrip())
+    out.append("")
+    for n in r["notes"]:
+        out.append(f"note: {n}")
+    out.append("NOT CHECKED (do these by hand):")
+    out += [f"  - {x}" for x in r["not_checked"]]
+    out.append("")
+    n = r["counts"]
+    out.append(f"RESULT: {r['result']}  ({n['FAIL']} FAIL, {n['WARN']} WARN, {n['PASS']} PASS)")
+    fails = [c["id"] for c in r["checks"] if c["status"] == "FAIL"]
+    if fails:
+        out.append("  failed: " + ", ".join(fails))
+    return "\n".join(out)
+
+
+def load(path, what):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except OSError as e:
+        raise Bad(f"cannot read {what} {path}: {e.strerror or e}")
+    except (ValueError, UnicodeDecodeError) as e:
+        raise Bad(f"{what} {path} is not valid JSON: {e}")
+
+
+def main(argv):
+    args, sec, as_json, k = [], None, False, 0
+    while k < len(argv):
+        a = argv[k]
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        if a == "--json":
+            as_json = True
+        elif a == "--sections":
+            k += 1
+            if k >= len(argv):
+                raise Bad("--sections needs a file")
+            sec = argv[k]
+        elif a.startswith("--sections="):
+            sec = a.split("=", 1)[1]
+        elif a.startswith("-") and a != "-":
+            raise Bad(f"unknown option {a}. Usage: rules_check.py <edl.json> [--sections sections.json] [--json]")
+        else:
+            args.append(a)
+        k += 1
+    if len(args) != 1:
+        raise Bad("usage: rules_check.py <edl.json> [--sections sections.json] [--json]")
+    ch = Checker(load(args[0], "edit list"), args[0], load(sec, "sections file") if sec else None, sec)
+    ch.edl_name = args[0]
+    r = ch.run()
+    print(json.dumps(r, indent=1) if as_json else text_report(r))
+    return 1 if r["counts"]["FAIL"] else 0
+
+
+if __name__ == "__main__":
+    try:
+        code = main(sys.argv[1:])
+        sys.stdout.flush()
+        sys.exit(code)
+    except Bad as e:
+        print(f"rules_check: {e}", file=sys.stderr)
+        sys.exit(2)
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except OSError:
+            pass
+        sys.exit(1)
