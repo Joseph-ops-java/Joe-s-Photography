@@ -9,6 +9,7 @@ EDL:
               "fit": "cover"|"pillar", "look": "<override>", "fx": "bw"|"flash"|null,
               "focus": 0.5},                                   # 0..1 horizontal crop centre for 9:16
              {"black": 1.5}, {"bars": 0.4} ],                  # black gap / colour-bars break
+  "sfx": [ {"src": "sfx/whoosh.wav", "at": 14.5, "gain": 0.8} ],   # "at" = seconds on the final timeline
   "titles": [ {"text": "AFTRS", "start": 0, "end": 12, "pos": "left"|"right"|"center"|"sub"} ],
   "font": "/path/to/Bold.ttf" }
 """
@@ -94,8 +95,8 @@ def main():
            "center": ("(w-text_w)/2", "(h-text_h)/2", h // 9, col),
            "sub": ("(w-text_w)/2", "h*0.80", max(w, h) // 36, "white")}
     if h > w:   # 9:16: stack name/date in the safe middle band
-        s9 = w // 9
-        pos.update(left=("(w-text_w)/2", f"h*0.44-{s9}", s9, col), right=("(w-text_w)/2", "h*0.46", s9, col),
+        s9 = w // 5
+        pos.update(left=("(w-text_w)/2", "h*0.38", s9, col), right=("(w-text_w)/2", f"h*0.38+{int(s9 * 0.95)}", s9, col),
                    center=("(w-text_w)/2", "(h-text_h)/2", w // 7, col))
     import textwrap
     draws = []
@@ -104,21 +105,25 @@ def main():
         lines = textwrap.wrap(t["text"], int(w / (size * 0.56))) if t.get("pos") == "sub" else [t["text"]]
         for n, line in enumerate(lines):
             draws.append("drawtext=fontfile='{}':text='{}':x={}:y={}+{}:fontsize={}:fontcolor={}:borderw=2:"
-                         "bordercolor=black@0.35:enable='between(t,{},{})'".format(
-                             font, esc(line), x, y, int(n * size * 1.25), size, colr, t["start"], t["end"]))
+                         "bordercolor=black@0.35:alpha='max(0,min(1,min((t-{s})/0.18,({e}-t)/0.18)))':enable='between(t,{s},{e})'".format(
+                             font, esc(line), x, y, int(n * size * 1.25), size, colr, s=t["start"], e=t["end"]))
     vf = ",".join(draws) or "null"
     lufs = edl.get("lufs", STYLE["delivery"]["lufs"])
     out = edl["out"]; os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     m = edl.get("music")
+    ins, chains, labels = ["-i", cut], [], ["[0:a]"]
     if m:
         fade = max(total - 0.6, 0)
-        af = (f"[1:a]volume={m.get('gain', 1)},afade=t=out:st={fade}:d=0.6[m];"
-              f"[0:a][m]amix=inputs=2:duration=first:normalize=0,loudnorm=I={lufs}:TP=-1:LRA=7[a]")
-        run(["-i", cut, "-ss", str(m.get("start", 0)), "-i", m["src"], "-filter_complex",
-             f"[0:v]{vf}[v];{af}", "-map", "[v]", "-map", "[a]", "-t", str(total),
-             "-movflags", "+faststart"] + enc + [out])
-    else:
-        run(["-i", cut, "-vf", vf, "-af", f"loudnorm=I={lufs}:TP=-1:LRA=7", "-movflags", "+faststart"] + enc + [out])
+        ins += ["-ss", str(m.get("start", 0)), "-i", m["src"]]
+        chains.append(f"[1:a]volume={m.get('gain', 1)},afade=t=out:st={fade}:d=0.6[m]"); labels.append("[m]")
+    for x in edl.get("sfx", []):
+        k = ins.count("-i")
+        ins += ["-i", x["src"]]
+        chains.append(f"[{k}:a]volume={x.get('gain', 1)},adelay={int(x['at'] * 1000)}:all=1[s{k}]"); labels.append(f"[s{k}]")
+    chains.append(f"{''.join(labels)}amix=inputs={len(labels)}:duration=first:normalize=0,"
+                  f"loudnorm=I={lufs}:TP=-1:LRA=7[a]")
+    run(ins + ["-filter_complex", f"[0:v]{vf}[v];" + ";".join(chains), "-map", "[v]", "-map", "[a]",
+               "-t", str(total), "-movflags", "+faststart"] + enc + [out])
     print(f"{out}  {total:.2f}s  {len(parts)} clips")
 
 if __name__ == "__main__":

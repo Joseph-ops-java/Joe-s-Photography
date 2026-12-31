@@ -1,48 +1,67 @@
 ---
 name: joe-edit
-description: Cut, grade and export a film in Joe's style (nightlife / event recaps) with ffmpeg — beat-synced edit, speech-to-text subtitles, Drive B-roll lookup, Instagram Reel and wide exports. Use when asked to edit footage, make a recap or reel, grade clips, or re-export a film for social.
+description: Turn Joe's raw shoot into a finished film without step-by-step direction — pull footage from Drive, research references, cut to music, grade, sound design, titles, and export an Instagram Reel plus a wide version. Use when Joe says a shoot is uploaded, gives a concept, or asks to edit, recut, grade or export footage.
 ---
 
 # Joe edit
 
-Everything is driven by `style.json` (the measured style and the grade recipes) and three scripts in `scripts/`.
-Run them from the repo root. Work in a scratch folder; only finished films go in `film/`.
+Joe shoots, uploads to Drive, gives a concept. You deliver the finished film. Don't ask him to direct each
+step: make the calls, show the result, then take notes.
+
+`style.json` holds his measured style and the grade recipes. Scripts are in `scripts/`; run them from the repo
+root and work in the scratchpad. Only films he approves go in `film/`.
+
+## What Joe provides
+
+- A Drive folder for the shoot, shared as **Anyone with the link** (private files cannot be downloaded here).
+- A concept: one or two lines on the night, the feeling, who matters. If it is missing, ask once, then proceed.
+- Optional: a music track, reference links, the LUT pack (`JOE_LUTS`), an SFX pack.
 
 ## Steps
 
-1. **Footage in.** Use files attached to the session or already in the repo. Find extra footage with the
-   Google Drive connector (`search_files`, `mimeType contains 'video/'`). The connector returns file bytes
-   inline, so it only suits small files; for camera originals ask Joe to attach them to the session.
-2. **Look at it.** `scripts/probe.sh <clip> <outdir>` gives cuts, levels, loudness and a contact sheet. Read the sheet.
-3. **Speech.** `scripts/stt_audio.sh <clip> out.mp3`, then AssemblyAI: `create_upload_url` → run its curl →
-   `submit_transcript` (`speaker_labels: true`) → `get_transcript` with `include_words` for timings.
-   Song lyrics come back as speech; keep only lines people actually say on camera.
-4. **Music.** `scripts/beats.py <track>` gives bpm, the beat grid and the 12 strongest hits. Cuts land on beats; flash bursts land on hits.
-5. **Write the EDL** (format is in the `render.py` docstring), following the rules below.
-6. **Render.** `JOE_LUTS=<Cinematic And Allround LUTs folder> python3 scripts/render.py edl.json`.
-   Render `"format": "reel"` (1080x1920, 30 fps) for Instagram/TikTok/Shorts and `"wide"` for the site. Without `JOE_LUTS` it falls back to curves only and says so.
-7. **Check.** Probe the output, read its contact sheet, confirm faces are readable and titles sit in the safe area, then show Joe.
+1. **Find and fetch.** Google Drive connector `search_files` for the folder and its videos, then
+   `scripts/drive_fetch.sh <fileId> <out>` for each. Never pull video through the connector's download tool:
+   it returns the bytes inline.
+2. **Log every clip.** `scripts/probe.sh` for a contact sheet; read each sheet and note the usable moments
+   (faces, reactions, movement, a clear start and end). Transcribe anything with speech (step 3). Write the log down.
+3. **Speech.** `scripts/stt_audio.sh`, then AssemblyAI: `create_upload_url` → its curl → `submit_transcript`
+   (`speaker_labels: true`) → `get_transcript` with `include_words`. Song lyrics come back as speech; keep only lines said on camera.
+4. **References.** Before cutting, look at 3-5 current high-performing videos of the same kind (web search,
+   vidIQ outlier and trending tools). Take structure from them: hook, length, where the peak sits, caption style.
+   Take nothing else: no copied footage, music or graphics.
+5. **Music.** Use Joe's track if he gave one. Otherwise pick or generate one that is cleared for use and say
+   which. Never rip a commercial song. If he plans to use trending audio, deliver a version cut to tempo with
+   the music as a guide and tell him the bpm so the in-app sound lines up. `scripts/beats.py` gives bpm, beats and hits.
+6. **Edit list.** Write the EDL (format in the `render.py` docstring) from the log, following the rules below.
+7. **Sound design.** `scripts/sfx.sh <dir>` makes a basic kit (whoosh, impact, riser, tick); use a real pack if
+   supplied. Place hits with `"sfx"`: riser into a burst, impact on the drop, whoosh on a fast move. Keep them
+   under the music (gain 0.4-0.6). Three or four per 30s is plenty.
+8. **Render** both formats: `"format": "reel"` (1080x1920) and `"wide"` (1920x1080).
+9. **Check before showing.** Probe the output, read its contact sheet: faces readable, titles inside the safe
+   area, no clipped captions, loudness near -14 LUFS. Fix what fails, then send the film and say what you chose and why.
 
 ## Edit rules (his style, tightened)
 
-- Cold open on a person or a gag within the first second. Title (event left, date right; stacked on 9:16) in by 3s, out by ~12s.
-- Hold a real moment for 4-20s, then break it with a burst of 3-5 cuts inside ~0.3s on a music hit (`"fx": "flash"` on one of them).
+- Cold open on a person or a gag within the first second. Title in by 3s, out by ~9s.
+- Hold a real moment for 4-20s, then break it with a burst of 3-5 cuts inside ~0.3s on a music hit (`"fx": "flash"` on one).
 - Shape: arrival / pre-drinks → the room fills → peak → one quiet beat → black, then the "JOE SAW THIS" sign-off.
-- Subtitle only spoken lines that carry a joke or the story. Natural sound (`"nat": 1`) under those lines, music ducked by lowering `music.gain` for that stretch if needed.
-- Keep his devices, one or two per film: split-screen phone clips, colour bars as a scene break (`{"bars": 0.3}`), B&W insert (`"fx": "bw"`), CCTV/timecode opener.
-- Reels: 20-35s cuts hold best; keep the full version for the site.
-- 9:16 from 16:9 footage crops hard: set `"focus"` (0-1) per clip so the face stays in frame.
+- Subtitle only spoken lines that carry a joke or the story, with natural sound (`"nat": 1`) under them.
+- One or two of his devices per film: split-screen phone clips, colour bars as a scene break (`{"bars": 0.3}`), B&W insert (`"fx": "bw"`), CCTV/timecode opener.
+- Reels: 20-35s. Keep the longer cut for the site.
+- 9:16 from 16:9 crops hard: set `"focus"` (0-1) per clip so the face stays in frame. Check every shot on a crop-guide sheet.
+- When output fps differs from the source, put clip boundaries on output-frame multiples so picture and music stay in sync.
 
 ## Grade rules
 
-- Looks: `club`, `room`, `street` (per clip via `"look"`). Order is denoise → lift mids → LUT at partial strength → saturation → light sharpen.
-- Faces first: darker skin under red or purple light must stay readable on a phone at half brightness. Lift mids before adding contrast.
-- LUT strength never above 0.7. At full strength these LUTs crush night footage.
+- Looks: `club`, `room`, `street`, per clip via `"look"`. Order: denoise → lift mids → LUT at partial strength → saturation → light sharpen.
+- Faces first: darker skin under red or purple light must stay readable on a phone at half brightness.
+- LUT strength never above 0.7; at full strength these LUTs crush night footage.
 - Blacks near true black, not matte grey: lifted noisy shadows turn to blocks after Instagram re-compresses.
-- Grade camera originals where possible. Re-grading an already graded export stacks two grades; drop strength to ~0.3.
+- Grade camera originals. Re-grading a finished export stacks two grades.
 
-## Not available in ffmpeg
+## Limits to state plainly
 
-The Four Editors transitions, titles, lower thirds and callouts are DaVinci Resolve Fusion templates (`.drfx`).
-They only run inside Resolve, so this pipeline cannot apply them. The LUT pack (`.cube`) works here.
-The LUTs are a licensed pack and this repo is a public site: never commit them.
+- The Four Editors transitions, titles, lower thirds and callouts are DaVinci Resolve templates (`.drfx`);
+  they cannot run here. Titles and transitions in this pipeline are built in ffmpeg.
+- The LUT and motion packs are licensed and this repo is a public site: never commit them.
+- Nothing here posts to Instagram. Joe uploads the file himself.
