@@ -142,8 +142,13 @@ def main():
         return c["src"] if os.path.exists(c["src"]) else os.path.join(base, c["src"])
     _dur = {}
 
+    def photo(c):                                 # a photo has no source time: only its length on screen changes
+        return str(c.get("src", "")).lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"))
+
     def sdur(c):
         p = spath(c)
+        if photo(c):
+            return None
         if p not in _dur:
             o = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", p],
                                capture_output=True, text=True).stdout.strip()
@@ -180,6 +185,8 @@ def main():
         """Largest frame-to-frame change (0-255 mean absolute difference, 64x36 grey) across the source frames
         from a_ to b_ plus the kept frame next to them; None when the frames cannot be read."""
         import numpy as np
+        if photo(c):
+            return None
         f0 = max(a_ - (1.5 / fps if edge == "tail" else 0), 0)
         f1 = b_ + (1.5 / fps if edge == "head" else 0)
         r_ = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{f0:.4f}", "-t", f"{f1 - f0:.4f}", "-i", spath(c),
@@ -243,6 +250,10 @@ def main():
                 pc, sp_p, sp_c = clips[j], float(clips[j].get("speed", 1)), float(c.get("speed", 1))
                 d = round(d * fps) / fps                              # a whole number of frames
                 n_out, n_in = pc["out"] + d * sp_p, c["in"] + d * sp_c
+                if photo(c):                                          # a photo gives or takes the time at its end
+                    n_in = c["in"]
+                    if c["out"] - d - c["in"] < 1.5 / fps:
+                        n_in = c["out"]                               # caught below as "no room"
                 lo_c, _, why_lo, _ = limits(c)
                 _, hi_p, _, why_hi = limits(pc)
                 if n_in < lo_c - 1e-6:
@@ -266,6 +277,8 @@ def main():
                     else:
                         old = (pc["in"], pc["out"], c["in"], c["out"])
                         pc["out"], c["in"] = round(n_out, 6), round(n_in, 6)
+                        if photo(c):
+                            c["out"] = round(c["out"] - d, 6)
                         c["_snapped"] = f"{d * 1000:+.0f} ms to {grid} grid"
                         new_off = tq - g
                         act = f"moved {d * 1000:+.0f} ms"

@@ -7,6 +7,14 @@ DIR/selects-01.jpg ... (12 moments a page, three frames each: start, best second
 numpy + ffmpeg; faces need onnxruntime and the YuNet model (models/yunet.onnx in the skill, or $JOE_FACE_MODEL).
 Without either it still runs and says so: every "faces" field is then null and the ranking ignores faces.
 
+PHOTOS (.jpg .png .webp .tif .bmp) among the inputs are ranked on their own, into DIR/photos.json and sheets
+DIR/photos-01.jpg ... (20 a page, main face boxed): sharpness (edge strength over contrast, read at up to 3000 px;
+on the main face when it is 8% of the frame height or more), faces (count, size, brightness) and exposure. Each
+entry: {rank, src, size, orientation, score, sharp (1.0 = the set's median), luma, blown, faces, face, face_h,
+face_luma, focus, flags, series, clip}. flags: soft (under 0.6 of the median), black, blown, face-dark,
+face-silhouette, portrait, near-duplicate (a neighbour in the shooting order shows the same frame and scores higher;
+"series" lists the run, which is a ready-made burst). "clip" is an edit-list clip to paste. Same caveat: unvalidated.
+
   --top N      how many moments to keep (default 40). Every clip is owed a share of them: half of its share of
                the scored footage, and at least its best moment (so the list can run past N on a big shoot)
   --fps F      frames analysed per second (default 4; faces are looked for on about 2 of them)
@@ -311,6 +319,203 @@ def sheets(moments, clipinfo, outdir):
     return paths
 
 
+# ------------------------------------------------------------------ photos
+PHOTO_EXT = (".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp")
+
+
+def is_photo(src):
+    return str(src).lower().endswith(PHOTO_EXT)
+
+
+def photo_rgb(src, long_side):
+    """A photo as (h, w, 3) uint8 in display orientation, its long side scaled down to long_side (never up)."""
+    p = probe_photo(src)
+    k = min(1.0, long_side / max(p["w"], p["h"]))
+    w, h = max(int(round(p["w"] * k / 2)) * 2, 2), max(int(round(p["h"] * k / 2)) * 2, 2)
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", src, "-frames:v", "1", "-vf",
+                          f"scale={w}:{h}:flags=area,format=rgb24", "-f", "rawvideo", "-"], capture_output=True).stdout
+    if len(raw) < w * h * 3:
+        return None
+    return np.frombuffer(raw[:w * h * 3], np.uint8).reshape(h, w, 3)
+
+
+def probe_photo(src):
+    """Size of a photo as displayed (a camera's turn-me tag is on the frame, and ffmpeg applies it on decode)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames", "-read_intervals", "%+#1",
+                        "-of", "json", src], capture_output=True, text=True)
+    try:
+        f = json.loads(r.stdout or "{}")["frames"][0]
+    except (ValueError, KeyError, IndexError):
+        raise SystemExit(f"selects.py: cannot read {src}")
+    w, h = f["width"], f["height"]
+    for sd in f.get("side_data_list") or []:
+        if abs(int(float(sd.get("rotation", 0)))) % 180 == 90:
+            w, h = h, w
+    return {"w": w, "h": h}
+
+
+def edge(y):
+    """Edge strength relative to contrast: the strongest 1% of a 4-neighbour Laplacian over the tonal range."""
+    if y.shape[0] < 12 or y.shape[1] < 12:
+        return 0.0
+    lap = np.abs(4 * y[1:-1, 1:-1] - y[:-2, 1:-1] - y[2:, 1:-1] - y[1:-1, :-2] - y[1:-1, 2:])
+    return float(np.percentile(lap, 99) / (np.percentile(y, 95) - np.percentile(y, 5) + 12))
+
+
+def photos(srcs, outdir, faces, top):
+    """Rank still photos: sharpness (on the main face when there is one), faces and exposure. Writes
+    DIR/photos.json and DIR/photos-01.jpg ...; prints the ranking."""
+    lum = np.array([0.2126, 0.7152, 0.0722], np.float32)
+    rows = []
+    for src in srcs:
+        big = photo_rgb(src, 3000)
+        if big is None:
+            print(f"selects.py: cannot decode {src}", file=sys.stderr)
+            continue
+        h, w = big.shape[:2]
+        y = big.astype(np.float32) @ lum
+        fs = []
+        if faces.sess is not None:
+            k = S / max(w, h)
+            cw, ch = max(2, int(round(w * k))), max(2, int(round(h * k)))
+            small = big[np.minimum((np.arange(ch) / k).astype(int), h - 1)][:, np.minimum((np.arange(cw) / k).astype(int), w - 1)]
+            ox, oy = (S - cw) // 2, (S - ch) // 2
+            for gam in (1.0, 0.5):                               # as shot, and brightened: night faces are dark
+                pad = np.zeros((S, S, 3), np.uint8)
+                pad[oy:oy + ch, ox:ox + cw] = small if gam == 1.0 else (255 * (small / 255.0) ** gam).astype(np.uint8)
+                for sc, x0, y0, x1, y1 in faces.find(pad, 0.75):
+                    b = [min(max(v, 0.0), 1.0) for v in ((x0 - ox) / cw, (y0 - oy) / ch, (x1 - ox) / cw, (y1 - oy) / ch)]
+                    cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+                    if b[2] - b[0] > 0.02 and b[3] - b[1] > 0.02 and not any(o[0] <= cx <= o[2] and o[1] <= cy <= o[3] for o in fs):
+                        fs.append([round(float(v), 3) for v in b])
+            fs.sort(key=lambda b: -(b[2] - b[0]) * (b[3] - b[1]))
+        main = fs[0] if fs else None
+        fsharp = fluma = None
+        if main:
+            fy = y[int(main[1] * h):int(main[3] * h) + 1, int(main[0] * w):int(main[2] * w) + 1]
+            fsharp, fluma = edge(fy), float(np.median(fy))
+        tn = y[:h // 24 * 24, :w // 24 * 24].reshape(24, h // 24, 24, w // 24).mean((1, 3))     # 24x24 block means
+        rows.append({"src": src, "size": [w, h], "orientation": "portrait" if h > w * 1.1 else "landscape" if w > h * 1.1 else "square",
+                     "sharp_all": edge(y), "sharp_face": fsharp, "luma": float(y.mean()), "p2": float(np.percentile(y, 2)),
+                     "p99": float(np.percentile(y, 99)), "blown": float((y >= 250).mean()), "faces": len(fs) if faces.sess is not None else None,
+                     "face": main, "face_h": round(main[3] - main[1], 3) if main else (0.0 if faces.sess is not None else None),
+                     "face_luma": fluma, "_tn": (tn - tn.mean()) / (tn.std() + 1e-6), "_all": fs})
+    if not rows:
+        sys.exit("selects.py: no photo could be decoded")
+    # a face shot is judged on its face: a sharp wall behind a soft face is a miss
+    sh = np.array([r["sharp_face"] if r["sharp_face"] is not None and r["face_h"] >= 0.08 else r["sharp_all"] for r in rows])
+    smed = max(float(np.median(sh)), 1e-6)
+    zs = rz(sh) if len(rows) > 2 else np.zeros(len(rows))
+    for i, r in enumerate(rows):
+        fh = r["face_h"] or 0.0
+        face = (0.5 + 0.5 * min(1.0, fh / 0.30)) if r["face"] else 0.0
+        expo = -min(1.0, max(0.0, (28 - r["luma"]) / 28)) - min(1.0, r["blown"] / 0.2)
+        flags = []
+        if r["p99"] < 40 or r["luma"] < 10:
+            flags.append("black")
+        if r["blown"] > 0.2:
+            flags.append("blown")
+        if sh[i] < 0.6 * smed:
+            flags.append("soft")
+        if r["face"] and r["face_luma"] < r["p2"] + 8:
+            flags.append("face-silhouette")
+        elif r["face"] and r["face_luma"] < 40:
+            flags.append("face-dark")
+        if r["orientation"] == "portrait":
+            flags.append("portrait")
+        r.update(sharp=round(float(sh[i] / smed), 2), score=round(float(0.6 * zs[i] + 1.2 * face + expo
+                 - (1.5 if "soft" in flags else 0) - (1.0 if "face-silhouette" in flags else 0)), 2), flags=flags)
+    # near-duplicates: frames of one moment shot in a row. The best of a series is the pick; the series is a
+    # ready-made stutter run (a burst of stills)
+    series, sid = {}, 0
+    for i, r in enumerate(rows):
+        if i and r["size"] == rows[i - 1]["size"] and float((r["_tn"] * rows[i - 1]["_tn"]).mean()) > 0.60:
+            series[i] = series.setdefault(i - 1, sid)
+        else:
+            sid += 1
+            series[i] = sid
+    groups = {}
+    for i, g in series.items():
+        groups.setdefault(g, []).append(i)
+    for g, ix in groups.items():
+        if len(ix) > 1:
+            best = max(ix, key=lambda i: rows[i]["score"])
+            for i in ix:
+                rows[i]["series"] = [os.path.basename(rows[j]["src"]) for j in ix]
+                if i != best:
+                    rows[i]["flags"].append("near-duplicate")
+                    rows[i]["score"] = round(rows[i]["score"] - 0.6, 2)
+    rows.sort(key=lambda r: -r["score"])
+    for k, r in enumerate(rows, 1):
+        r["rank"] = k
+        r["focus"] = round((r["face"][0] + r["face"][2]) / 2, 3) if r["face"] else None
+        r["face_luma"] = round(r["face_luma"], 1) if r["face_luma"] is not None else None
+        r["luma"], r["blown"] = round(r["luma"], 1), round(r["blown"], 4)
+        clip = {"src": r["src"], "in": 0, "out": 1.0}
+        if r["face"] and "face-silhouette" not in r["flags"] and r["face_h"] >= 0.12:
+            clip["face"] = r["face"]
+        r["clip"] = clip
+        for k_ in ("_tn", "_all", "sharp_all", "sharp_face", "p2", "p99"):
+            r.pop(k_)
+    keep = rows[:max(top, 1)] if len(rows) > top else rows
+    # contact sheets: 20 a page, rank and name on each tile, the main face boxed
+    tw, th, lab, per, cols = 384, 256, 24, 20, 5
+    font = next((f for f in (os.path.join(SKILL, "fonts", "BebasNeue-Regular.ttf"),
+                             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf") if os.path.exists(f)), None)
+    pages = []
+    for pg in range(0, len(keep), per):
+        ms = keep[pg:pg + per]
+        nr = (len(ms) + cols - 1) // cols
+        page = np.full((nr * (th + lab), cols * tw, 3), 16, np.uint8)
+        tmp = tempfile.mkdtemp(prefix="selects-")
+        draws = []
+        for k, r in enumerate(ms):
+            rr, cc = divmod(k, cols)
+            x, yy = cc * tw, rr * (th + lab)
+            im = photo_rgb(r["src"], 768)
+            ih, iw = im.shape[:2]
+            s_ = min(tw / iw, th / ih)
+            nw, nh = max(int(iw * s_), 2), max(int(ih * s_), 2)
+            sm = im[np.minimum((np.arange(nh) / s_).astype(int), ih - 1)][:, np.minimum((np.arange(nw) / s_).astype(int), iw - 1)].copy()
+            if r["face"]:
+                b = r["face"]
+                x0, x1, y0, y1 = int(b[0] * nw), min(int(b[2] * nw), nw - 1), int(b[1] * nh), min(int(b[3] * nh), nh - 1)
+                sm[y0:y1 + 1, [x0, x1]] = (60, 255, 60)
+                sm[[y0, y1], x0:x1 + 1] = (60, 255, 60)
+            oy_, ox_ = yy + lab + (th - nh) // 2, x + (tw - nw) // 2
+            page[oy_:oy_ + nh, ox_:ox_ + nw] = sm
+            tf = os.path.join(tmp, f"t{k}.txt")
+            open(tf, "w").write(f"#{r['rank']} {os.path.basename(r['src'])} {r['score']:.1f} sharp {r['sharp']:.1f}"
+                                + (f" faces {r['faces']}" if r["faces"] else "") + (" " + " ".join(r["flags"]).upper() if r["flags"] else ""))
+            if font:
+                draws.append(f"drawtext=fontfile='{font}':textfile='{tf}':expansion=none:x={x + 5}:y={yy + 4}:fontsize=16:fontcolor=white")
+        out = os.path.join(outdir, f"photos-{pg // per + 1:02d}.jpg")
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
+                        f"{page.shape[1]}x{page.shape[0]}", "-i", "-", "-vf", ",".join(draws) or "null",
+                        "-frames:v", "1", "-q:v", "3", out], input=page.tobytes(), check=True)
+        for f in os.listdir(tmp):
+            os.remove(os.path.join(tmp, f))
+        os.rmdir(tmp)
+        pages.append(out)
+    notes = ["Weights are unvalidated: the ranking finds candidates (sharp, a readable face, sound exposure); it does "
+             "not know the joke, the look or who matters. Judge the sheets.",
+             "\"clip\" is ready to paste into an edit list (set \"out\" to the seconds on screen, add a \"move\"); a "
+             "\"series\" is a run of near-identical frames: use its best one, or all of them as a burst."]
+    if faces.sess is None:
+        notes.insert(0, f"NO FACES: {faces.why}. Ranking uses sharpness and exposure only; pick faces by eye.")
+    json.dump({"photos": rows, "sheets": pages, "notes": notes, "faces_model": bool(faces.sess is not None)},
+              open(os.path.join(outdir, "photos.json"), "w"), indent=1)
+    print(f"{len(rows)} photo(s) ranked -> {outdir}/photos.json")
+    for r in keep:
+        print(f"  #{r['rank']:<3d} {os.path.basename(r['src'])[:28]:28s} score {r['score']:5.2f}  sharp {r['sharp']:.2f} luma {r['luma']:.0f}"
+              + (f"  faces {r['faces']} h {r['face_h']:.2f} luma {r['face_luma']:.0f}" if r["faces"] else "  no face" if r["faces"] == 0 else "")
+              + ("  [" + ", ".join(r["flags"]) + "]" if r["flags"] else ""))
+    for p_ in pages:
+        print("sheet: " + p_)
+    for n_ in notes:
+        print("note: " + n_)
+
+
 def need_ffmpeg(tool):
     """Stop with one plain line when ffmpeg or ffprobe is not installed."""
     import shutil
@@ -343,6 +548,12 @@ def main():
     os.makedirs(outdir, exist_ok=True)
     faces = Faces()
     notes = []
+    stills = [x for x in srcs if is_photo(x)]
+    if stills:                                           # photos are ranked on their own (photos.json, photos-NN.jpg)
+        photos(stills, outdir, faces, top)
+        srcs = [x for x in srcs if not is_photo(x)]
+        if not srcs:
+            return 0
     if faces.sess is None:
         notes.append(f"NO FACES: {faces.why}. Ranking uses sharpness, motion and sound only; pick faces by eye.")
     clips, W, info = [], [], {}

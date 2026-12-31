@@ -75,6 +75,7 @@ Needs ffmpeg and ffprobe on PATH and python3 with numpy. Optional: Node + Playwr
                                                # export): no captions are drawn on this clip, and rules_check.py
                                                # stops asking for them
      "fit": "cover"|"pillar"|"fisheye",        # crop to fill (default), fit inside black, or square bulge insert
+                                               # (photos: cover, pillar or "blur", see PHOTOS below)
      "focus": 0.5, "focus_y": 0.5,             # 0..1 crop centre when the frame is cropped
      "look": "<override>",
      "face": [x0, y0, x1, y1],                 # face box, 0..1 of the SOURCE frame: exposes the clip for that face
@@ -93,6 +94,46 @@ Needs ffmpeg and ffprobe on PATH and python3 with numpy. Optional: Node + Playwr
      "trans_dur": 0.2,
      "snap": true|"beat"|"half"|"down",        # ignored here: marks the cut INTO this clip for scripts/snap.py
      "in_min": 26.16, "out_max": 29.6},        # ignored here: source seconds snap.py may never roll this clip past
+    # PHOTOS. A still image (.jpg .png .webp .tif .bmp) is a clip like any other: it is on screen for out - in
+    # seconds ("in" is normally 0), at the film's frame rate. A film of photos only runs at 25 fps (Joe's Sony
+    # video is 25/50, so photos and footage cut together unconverted; "fps": 30 if it must sit among 30 fps
+    # material) in the photos' own shape (3:2 photos give 2160x1440). No speed, ramp, reverse, freeze or nat.
+    {"src": "a.jpg", "in": 0, "out": 1.5,
+     "move": "hold"(default)|"push"|"pull"|"pan"|"drift"|"rotate"|"punch",   # or an object:
+     "move": {"type": "push",                  # push = slow move in, pull = the same backwards (ends on the full
+                                               # frame), pan = sideways at a fixed size, drift = pan and push
+                                               # together, rotate = a small roll with a push, punch = stand still,
+                                               # then JUMP in on a beat, path = from one framing to another
+              "amount": 0.08,                  # push/pull/pan/drift: how far in, 0.08 = 8% (default 3% a second +
+                                               # 2%, between 4% and 14%; an unasked amount is lowered where it
+                                               # would cut a head). rotate: degrees in all (1.6). punch: size of
+                                               # each jump (0.15)
+              "dir": "right"|"left"|"up"|"down",   # the way the camera travels (pan, drift); the roll's sense
+              "from": "full"|"face"|"center"|[x0, y0, x1, y1],    # start and end framing: the whole photo as
+              "to": "face",                    # framed, the main face ("tight": 3.0 = frame height in face
+                                               # heights), the photo's middle, or a box in 0..1 of the photo (the
+                                               # film-shaped frame around it). Giving either makes a "path"
+              "rotate": [-1, 1],               # degrees at the start and end, on any move
+              "ease": "auto"|"linear"|"inout"|"in"|"out",   # auto: linear under 2 s (the cut hides the start and
+                                               # stop), eased in and out from 2 s
+              "at": 0.48 | [0.48, 0.96]},      # punch: seconds after the photo comes on (default: half way)
+     "keep": [x0, y0, x1, y1] | false,         # what the framing may never crop. Default: every face the detector
+                                               # finds (models/yunet.onnx, needs onnxruntime) with room for hair
+                                               # and chin, plus the "face" box; false = frame on the middle
+     "fit": "cover"|"pillar"|"blur"},          # cover = fill the frame (cropped around the heads; "focus" /
+                                               # "focus_y" override). A portrait photo in a landscape film (or the
+                                               # other way round) is shown WHOLE on a blurred, dimmed copy of
+                                               # itself ("blur", the default there) or on black ("pillar"); it
+                                               # is never stretched. "cover" crops it to fill instead
+    # "face", "scene", "look", "fx", "trans" and "punch" (the zoom pulse) work on a photo as on video; a burst of
+    # photos is the stutter run, and split and grid cells take photos (cropped around the heads, with "move").
+    # --check prints every photo's move ("push 1.00>1.08x travel +2%,-0% inout") and warns when a framing cuts a
+    # face, when a pan has no room, and "upscaled" when a framing shows fewer photo pixels than the film is wide.
+    # --plan gives "still", "move", "fit", "frame_from"/"frame_to" (0..1 of the photo) and a punch's "jumps".
+    # How it moves: the photo is cropped to what the move ever shows, scaled (lanczos) and graded once, then the
+    # camera is a perspective warp (cubic) whose corners are worked out to 1/256 pixel on every frame, never
+    # zoompan (which steps in whole pixels and jitters); grain and vignette go on after, per frame. The face
+    # window of a local lift travels with the face.
     {"black": 1.5}, {"bars": 0.4},             # black gap / colour-bars break. A strobe run is black gaps of 2-6
                                                # frames between short clips; a flash is a 0.04-0.12 s clip of blown-out
                                                # source frames with "look": "none" (scripts/flashes.py finds them)
@@ -109,6 +150,8 @@ Needs ffmpeg and ffprobe on PATH and python3 with numpy. Optional: Node + Playwr
                                                # "flash": true (default false) puts a white pop on the clip after
                                                # the burst: it is then the film's one flash (rules.md rule 3)
     {"split": [clipA, clipB, clipC], "dur": 1.5, "stagger": 0.0},    # vertical panels side by side on black
+                                               # (borders and gutters); "bleed": true fills the frame edge to
+                                               # edge instead, with hairline gutters only
     {"grid": [a, b, c, d], "dur": 2.0, "stagger": 0.23} ],          # 2x2; cells appear "stagger" seconds apart
                                                # (burst, split and grid entries take src, in, speed, look, focus,
                                                # focus_y, face, scene, fx, fps_mode, fit, denoise, log, input_lut;
@@ -156,9 +199,9 @@ TOP_KEYS = {"out", "format", "fps", "size", "deliver", "look", "looks", "lufs", 
             "clips", "sfx", "titles", "captions"}
 CLIP_KEYS = {"src", "in", "out", "speed", "ramp", "ease", "reverse", "freeze", "nat", "a_lead", "a_tail", "duck", "fit",
              "focus", "focus_y", "look", "face", "scene", "denoise", "log", "input_lut", "fps_mode", "fx", "punch",
-             "trans", "trans_dur", "subs_in_picture"}
+             "trans", "trans_dur", "subs_in_picture", "move", "keep"}
 SUB_KEYS = {"src", "in", "speed", "look", "focus", "focus_y", "face", "scene", "fx", "fps_mode", "fit", "denoise", "log",
-            "input_lut"}                                   # what a burst, split or grid entry uses
+            "input_lut", "move", "keep"}                   # what a burst, split or grid entry uses
 LOOK_KEYS = {"lut", "strength", "saturation", "face_target", "denoise", "sharpen", "deband", "grain", "vignette",
              "halation", "curves", "for"}
 HALATION_KEYS = {"threshold", "opacity", "sigma", "tint"}
@@ -166,6 +209,12 @@ FX = {"bw", "flash", "strobe", "shake", "invert", "cctv"}
 TRANS = {"whip": "slideleft", "whip-right": "slideright", "whip-up": "slideup", "whip-down": "slidedown",
          "dissolve": "fade"}
 ANIMS = {"fade", "pop", "rise", "stagger", "wipe", "lowerthird"}
+STILL_CODECS = {"mjpeg", "png", "webp", "tiff", "bmp", "jpeg2000", "jpegls"}
+MOVES = ("hold", "push", "pull", "pan", "drift", "rotate", "punch", "path")
+MOVE_KEYS = {"type", "amount", "dir", "from", "to", "tight", "rotate", "ease", "at"}
+EASES = ("auto", "linear", "inout", "in", "out")
+PHOTO_FPS = 25            # a film made only of photos: his Sony video is 25/50 fps, so photos and video cut together
+                          # without a rate conversion; a slow move steps far less than a pixel per frame either way
 WARN = []
 try:
     FFVER = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout.split("\n")[0]
@@ -245,6 +294,21 @@ def probe(src):
         p.update(w=w, h=h, fps=snap_fps(f), pix=pix, bits=int(m.group(1)) if m else 8,
                  cs=v.get("color_space", ""), trc=v.get("color_transfer", ""), prim=v.get("color_primaries", ""),
                  rng=v.get("color_range", ""), vdur=vd or p["dur"])
+        fmt_name = j.get("format", {}).get("format_name", "")
+        if v.get("codec_name") in STILL_CODECS and (fmt_name == "image2" or fmt_name.endswith("_pipe")):
+            # a photo: one picture, shown for as long as the clip says, at the film's frame rate. A camera's
+            # "turn me" tag (EXIF orientation) is on the frame, not the stream: ffmpeg turns the picture when it
+            # decodes, so the size read here must be the turned one
+            rr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames", "-read_intervals",
+                                 "%+#1", "-of", "json", src], capture_output=True, text=True)
+            try:
+                for fr_ in json.loads(rr.stdout or "{}").get("frames", [])[:1]:
+                    for sd in fr_.get("side_data_list") or []:
+                        if "rotation" in sd and abs(int(float(sd["rotation"]))) % 180 == 90 and not rot:
+                            p["w"], p["h"] = h, w
+            except ValueError:
+                pass
+            p.update(still=True, vdur=float("inf"), audio=False)
     _PROBE[src] = p
     return p
 
@@ -358,6 +422,7 @@ class Render:
             if isinstance(v, dict):                        # anything else is reported by validate()
                 self.looks.setdefault(k, {}).update(v)
         self._lut, self._meas, self._tw, self._flat, self._stretch, self._cube = {}, {}, {}, {}, {}, {}
+        self._sfaces, self._sgeo, self.photo_note = {}, {}, None
 
     # ------------------------------------------------------------ validation
     def path(self, p):
@@ -413,10 +478,27 @@ class Render:
         if not p["video"]:
             raise EDLError(f"{where}: {c['src']} has no video")
         if not sub and "out" not in c:
-            raise EDLError(f"{where}: needs \"out\"")
+            raise EDLError(f"{where}: needs \"out\"" + (" (a photo is shown for out minus in seconds: \"in\": 0, "
+                                                       "\"out\": 1.5)" if p.get("still") else ""))
+        still = bool(p.get("still"))
+        if still:
+            bad = [k for k in ("speed", "ramp", "reverse", "freeze", "a_lead", "a_tail", "fps_mode", "log") if c.get(k)]
+            if bad:
+                raise EDLError(f"{where}: {os.path.basename(c['src'])} is a photo: {', '.join(bad)} does not apply. It is "
+                               "shown for out minus in seconds; movement comes from \"move\"")
+            if float(c.get("nat", 0) or 0) > 0:
+                raise EDLError(f"{where}: {os.path.basename(c['src'])} is a photo and has no sound: remove \"nat\"")
+        elif c.get("move") is not None or c.get("keep") is not None:
+            raise EDLError(f"{where}: \"move\" and \"keep\" are for photos; {os.path.basename(c['src'])} is video")
+        self.check_move(c, where)
         self.num(c, "in", where, need=True)
         self.num(c, "out", where, need=not sub)
         frame = 1 / float(p["fps"])
+        if still and c.get("fit") == "fisheye":
+            raise EDLError(f"{where}: fit fisheye is for video clips; a photo takes cover, pillar or blur")
+        if not still and c.get("fit") == "blur":
+            raise EDLError(f"{where}: fit blur (the picture whole on a blurred copy of itself) is for photos; a video "
+                           "clip takes cover, pillar or fisheye")
         if c["in"] < 0 or ("out" in c and c["out"] <= c["in"]):
             raise EDLError(f"{where}: in/out must satisfy 0 <= in < out (got {c['in']} .. {c.get('out')})")
         if "out" in c and c["out"] > p["vdur"] + frame:
@@ -435,8 +517,8 @@ class Render:
         look = c.get("look")
         if look is not None and (not isinstance(look, str) or look not in self.looks):
             raise EDLError(f"{where}: unknown look \"{look}\". Allowed: {', '.join(self.looks)}")
-        if c.get("fit", "cover") not in ("cover", "pillar", "fisheye"):
-            raise EDLError(f"{where}: fit must be cover, pillar or fisheye")
+        if c.get("fit", "cover") not in ("cover", "pillar", "fisheye", "blur"):
+            raise EDLError(f"{where}: fit must be cover, pillar, fisheye or (photos) blur")
         if c.get("trans") and c["trans"] not in TRANS:
             raise EDLError(f"{where}: unknown trans \"{c['trans']}\". Allowed: {', '.join(TRANS)}")
         self.num(c, "trans_dur", where, above=0)
@@ -619,7 +701,9 @@ class Render:
                     self.check_clip(s, f"{w}.burst[{j}]", sub=True)
             elif "split" in c or "grid" in c:
                 kind = "split" if "split" in c else "grid"
-                self.check_keys(c, {kind, "dur", "stagger", "look"}, w)
+                self.check_keys(c, {kind, "dur", "stagger", "look"} | ({"bleed"} if kind == "split" else set()), w)
+                if not isinstance(c.get("bleed", False), bool):
+                    raise EDLError(f"{w}: split \"bleed\" must be true or false")
                 if not isinstance(c[kind], list):
                     raise EDLError(f"{w}: {kind} must be a list of clips")
                 self.num(c, "dur", w, above=0, need=True)
@@ -813,14 +897,18 @@ class Render:
     def choose_format(self):
         e = self.edl
         fmt = STYLE["delivery"][e.get("format", "native")]
-        secs_fps, secs_dim = {}, {}
+        secs_fps, secs_dim, vid_dim = {}, {}, {}
         for c, d in self.all_src_clips():
             p = probe(c["src"])
             f = p["fps"]
             while f > 60:
                 f /= 2
-            secs_fps[f] = secs_fps.get(f, 0) + d
+            if not p.get("still"):
+                secs_fps[f] = secs_fps.get(f, 0) + d
             secs_dim[(p["w"], p["h"])] = secs_dim.get((p["w"], p["h"]), 0) + d
+            if not p.get("still"):
+                vid_dim[(p["w"], p["h"])] = vid_dim.get((p["w"], p["h"]), 0) + d
+        secs_dim = vid_dim or secs_dim                  # with any video in the edit, the video sets the film's shape
         if "fps" in e:
             fps = snap_fps(Fraction(str(e["fps"])))
         elif isinstance(fmt.get("fps"), (int, float)):
@@ -828,7 +916,11 @@ class Render:
         elif secs_fps:
             fps = max(secs_fps, key=lambda k: (secs_fps[k], k))
         else:
-            fps = Fraction(25)
+            fps = Fraction(PHOTO_FPS)
+            if any(probe(c["src"]).get("still") for c, _ in self.all_src_clips()):
+                self.photo_note = (f"photo film: no video in the edit, so it runs at {PHOTO_FPS} fps (the rate of Joe's "
+                                   "Sony video, so photos and footage cut together unconverted). Set \"fps\": 30 only "
+                                   "if the film will sit among 30 fps material")
         if "size" in e:
             w, h = e["size"]
         elif "size" in fmt:
@@ -856,6 +948,8 @@ class Render:
         for c, d, where in self.src_clips_where():
             p = probe(c["src"])
             name = os.path.basename(c["src"])
+            if p.get("still"):                             # framing, resolution and frame rate are the move's business
+                continue
             if c.get("fit") != "pillar" and min(p["w"], p["h"]) * 1.02 < min(self.w, self.h) and not self.draft:
                 warn(f"upscaled: {name} is {p['w']}x{p['h']}, smaller than the {self.w}x{self.h} film")
             ratio = p["fps"] / fps
@@ -903,8 +997,10 @@ class Render:
             lo_r, hi_r = rates
             k = float(lo_r / hi_r)
             lo_s = f"{float(lo_r):g}"
-            talk = [w_ for c, d, w_ in self.src_clips_where() if probe(c["src"])["fps"] == hi_r and float(c.get("nat", 0) or 0) > 0]
+            talk = [w_ for c, d, w_ in self.src_clips_where() if probe(c["src"])["fps"] == hi_r and float(c.get("nat", 0) or 0) > 0
+                    and not probe(c["src"]).get("still")]
             todo = [w_ for c, d, w_ in self.src_clips_where() if probe(c["src"])["fps"] == hi_r and "speed" not in c
+                    and not probe(c["src"]).get("still")
                     and not c.get("ramp") and c.get("fps_mode") != "blend" and float(c.get("nat", 0) or 0) <= 0]
             if fps == hi_r:
                 warn(f"mixed frame rates: {secs_fps[hi_r]:.1f} s of {float(hi_r):g} fps and {secs_fps[lo_r]:.1f} s of {lo_s} fps "
@@ -1098,6 +1194,12 @@ class Render:
                 row.update(src=c["src"], **{"in": round(c["in"], 4), "out": round(c["out"], 4)})
                 if it.get("burst"):
                     row["burst"] = True
+                if probe(c["src"]).get("still"):
+                    g_ = self.still_geo(c, self.w, self.h, nf=it["nf"])
+                    row.update(still=True, move=g_["desc"], fit=g_["fit"],
+                               frame_from=self.still_box(g_, 0), frame_to=self.still_box(g_, g_["n"] - 1))
+                    if len(g_["segs"]) > 1:                # a punch: the times the picture jumps, for cuts.py
+                        row["jumps"] = [round((it["f0"] + sg_[0]) / self.fpsf, 4) for sg_ in g_["segs"][1:]]
             out.append(row)
         return {"out": self.edl["out"], "size": [self.w, self.h], "fps": self.fps_s, "total": round(self.total, 4),
                 "frames": self.nframes, "segments": out, "warnings": WARN}
@@ -1146,6 +1248,8 @@ class Render:
     def sample(self, c):
         """Black point, face brightness and a noise estimate from five frames of the clip (BT.709 RGB)."""
         key = (c["src"], round(c["in"], 3), round(c["out"], 3), tuple(c.get("face") or ()), c.get("log"), c.get("input_lut"))
+        if probe(c["src"]).get("still"):                   # the same photo measures the same however long it is shown
+            key = (c["src"], 0, 0) + key[3:]
         if key in self._meas:
             return self._meas[key]
         p = probe(c["src"])
@@ -1155,8 +1259,13 @@ class Render:
         sh = int(round(sw * p["h"] / p["w"] / 2)) * 2
         vf = ",".join(head + [f"fps={5 / span:.5f}:start_time={span / 10:.4f}" if span > 0.25 else "null",
                               f"scale={sw}:{sh}:flags=area:in_color_matrix={mtx}:in_range={rng}", "format=rgb24"])
-        raw = ff_raw(["-ss", f"{c['in']:.4f}", "-t", f"{span:.4f}", "-i", c["src"], "-vf", vf, "-frames:v", "5",
-                      "-f", "rawvideo", "-"], "sampling " + os.path.basename(c["src"]))
+        if p.get("still"):                                 # one picture; ffmpeg returns nothing for -ss on an image
+            vf = ",".join(head + [f"scale={sw}:{sh}:flags=area:in_color_matrix={mtx}:in_range={rng}", "format=rgb24"])
+            raw = ff_raw(["-i", c["src"], "-vf", vf, "-frames:v", "1", "-f", "rawvideo", "-"],
+                         "sampling " + os.path.basename(c["src"]))
+        else:
+            raw = ff_raw(["-ss", f"{c['in']:.4f}", "-t", f"{span:.4f}", "-i", c["src"], "-vf", vf, "-frames:v", "5",
+                          "-f", "rawvideo", "-"], "sampling " + os.path.basename(c["src"]))
         n = len(raw) // (sw * sh * 3)
         if not n:
             m = {"blk": 0.0, "fv": None, "fy": None, "noise": 0.0, "wht": 255.0}
@@ -1386,12 +1495,12 @@ class Render:
                     info["held"] = {"face": round(float(np.median(before[sel]))), "black": round(float(np.percentile(yl, 0.5)) * 255 - b2 * 255)}
         return b, gam, m["noise"], b2, info
 
-    def grade(self, c, look, tw=1920, th=1080, vig=True):
+    def grade(self, c, look, tw=1920, th=1080, vig=True, canvas_box=None, pix="yuv420p"):
         """Filters from BT.709 YUV to graded BT.709 8-bit YUV. tw x th = the frame being graded (the halation blur
         is sized from it); vig=False for split/grid cells, which would each get their own dark corners."""
         g = self.looks.get(look, {})
         if not g:
-            return ["format=yuv420p"], ""
+            return [f"format={pix}"], ""
         b, gam, noise, b2, info = self.exposure(c, look)
         mode = c.get("denoise")
         noisy = noise > STYLE["grade"]["noisy_above"] or gam < 0.75
@@ -1404,6 +1513,8 @@ class Render:
         if b > 0.002:
             f.append(f"colorlevels=rimin={b:.4f}:gimin={b:.4f}:bimin={b:.4f}")
         obox = self.out_box(c, info["local"]) if info["local"] and vig and (tw, th) == (self.w, self.h) else None
+        if canvas_box is not None:                         # a photo is graded on its canvas, before the move: the
+            obox = canvas_box(info["local"]) if info["local"] else None        # window travels with the face
         if gam < 0.995 and obox:
             # the lift through a soft window on the face (a still mask, repeated for every frame)
             f.append(f"split[la][lb];[lb]lut3d='{self.lift_cube(gam)}'[lc];movie='{self.window_file(obox, tw, th)}',"
@@ -1432,7 +1543,7 @@ class Render:
         x = f"clip((val/maxval-{b2:.4f})/{1 - b2:.4f},0,1)"
         e = f"maxval*if(gt({x},{kn}),{kn}+{ce - kn:.4f}*tanh(({x}-{kn})/{ce - kn:.4f}),{x})"
         f.append(f"lutrgb=r='{e}':g='{e}':b='{e}'")
-        f.append("scale=out_color_matrix=bt709:out_range=tv:sws_dither=ed,format=yuv420p")
+        f.append(f"scale=out_color_matrix=bt709:out_range=tv:sws_dither=ed,format={pix}")
         sat = float(g.get("saturation", 1))
         if abs(sat - 1) > 0.004:
             f.append(f"hue=s={sat:.3f}")
@@ -1457,6 +1568,452 @@ class Render:
                      "light on the face")
         return f, note
 
+    # ------------------------------------------------------------ photos
+    def check_move(self, c, where):
+        """Validate a photo's "move" and "keep" (shape only: the framing is worked out in still_geo)."""
+        def box_ok(b):
+            return (isinstance(b, list) and len(b) == 4 and all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                    and 0 <= x <= 1 for x in b) and b[2] > b[0] and b[3] > b[1])
+        k = c.get("keep")
+        if k is not None and k is not False and not box_ok(k):
+            raise EDLError(f"{where}: keep must be [x0, y0, x1, y1] with 0..1 values of the photo (what the framing "
+                           "may never crop), or false (frame on the centre, ignore faces)")
+        mv = c.get("move")
+        if mv is None:
+            return
+        if isinstance(mv, str):
+            mv = {"type": mv}
+        if not isinstance(mv, dict):
+            raise EDLError(f"{where}: move must be one of {', '.join(MOVES[:-1])} or an object such as "
+                           "{\"type\": \"push\", \"amount\": 0.08, \"to\": \"face\"}")
+        self.check_keys(mv, MOVE_KEYS, where + ".move")
+        ty = mv.get("type", "path" if ("from" in mv or "to" in mv) else "hold")
+        if ty not in MOVES:
+            raise EDLError(f"{where}: unknown move \"{ty}\". Allowed: {', '.join(MOVES)}")
+        self.num(mv, "amount", where + ".move", above=0, hi=45 if ty == "rotate" else 3)
+        self.num(mv, "tight", where + ".move", lo=1.2, hi=12)
+        if mv.get("ease", "auto") not in EASES:
+            raise EDLError(f"{where}: move ease must be one of {', '.join(EASES)}")
+        if mv.get("dir", "right") not in ("left", "right", "up", "down"):
+            raise EDLError(f"{where}: move dir must be left, right, up or down (the way the camera travels)")
+        for k_ in ("from", "to"):
+            v = mv.get(k_)
+            if v is not None and v not in ("full", "face", "center") and not box_ok(v):
+                raise EDLError(f"{where}: move \"{k_}\" must be \"full\", \"face\", \"center\" or a box [x0, y0, x1, y1] "
+                               "with 0..1 values of the photo")
+        r = mv.get("rotate")
+        if r is not None and not (isinstance(r, list) and len(r) == 2 and all(
+                isinstance(x, (int, float)) and not isinstance(x, bool) and -45 <= x <= 45 for x in r)):
+            raise EDLError(f"{where}: move rotate must be [start, end] in degrees, each between -45 and 45")
+        at = mv.get("at")
+        if at is not None:
+            at = at if isinstance(at, list) else [at]
+            if ty != "punch":
+                raise EDLError(f"{where}: move \"at\" is the time of a punch; it has no meaning on \"{ty}\"")
+            if not at or len(at) > 4 or not all(isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0 for x in at) \
+                    or any(b <= a for a, b in zip(at, at[1:])):
+                raise EDLError(f"{where}: move at must be seconds after the photo comes on (one, or up to four rising)")
+
+    _det = None
+
+    def still_faces(self, src):
+        """Face boxes of a photo, 0..1 of the picture as displayed, largest first. [] when it has none or when the
+        detector is not installed (said once). Kept in the part cache: detection runs once per photo."""
+        if src in self._sfaces:
+            return self._sfaces[src]
+        st = os.stat(src)
+        disk = None
+        cdir = self.cache or os.path.join(tempfile.gettempdir(), "joe-edit-cache")
+        try:
+            os.makedirs(cdir, exist_ok=True)
+            disk = os.path.join(cdir, "faces-" + hashlib.sha256(
+                f"{os.path.abspath(src)}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:32] + ".json")
+            if os.path.exists(disk):
+                self._sfaces[src] = json.load(open(disk))
+                return self._sfaces[src]
+        except (OSError, ValueError):
+            disk = None
+        boxes = []
+        try:
+            if Render._det is None:
+                sys.path.insert(0, HERE)
+                import faces as fc
+                Render._det = (fc, fc.Detector())
+            fc, det = Render._det
+            if not det.ok:
+                warn(f"photo framing: {det.why}, so photos are framed on their centre or on the clip's \"face\" box "
+                     "(set \"keep\" or \"focus\" by eye where a head is cut)")
+                disk = None
+            else:
+                fr = fc.frames(src, [0], w=960)
+                boxes = [b for b, _ in det.all(fr[0])] if fr else []
+        except Exception as ex:                             # framing falls back to the centre; never stop a render
+            warn(f"photo framing: face detection failed ({type(ex).__name__}); photos are framed on their centre")
+            disk = None
+        if disk:
+            try:
+                json.dump(boxes, open(disk, "w"))
+            except OSError:
+                pass
+        self._sfaces[src] = boxes
+        return boxes
+
+    @staticmethod
+    def still_at(g, i):
+        """The camera on frame i of a photo clip: (cx, cy, half width, angle in degrees), stage pixels."""
+        for n0, n1, a, b, ease in g["segs"]:
+            if i <= n1 or (n0, n1) == g["segs"][-1][:2]:
+                P = min(max((i - n0) / max(n1 - n0, 1), 0.0), 1.0)
+                E = {"linear": P, "inout": P * P * (3 - 2 * P), "in": P * P, "out": 1 - (1 - P) ** 2}[ease]
+                return (a[0] + (b[0] - a[0]) * E, a[1] + (b[1] - a[1]) * E, a[2] * (b[2] / a[2]) ** E, a[3] + (b[3] - a[3]) * E)
+
+    def still_box(self, g, i, stage=False):
+        """What frame i shows: [x0, y0, x1, y1] as 0..1 of the photo (or stage pixels), turning ignored."""
+        cx, cy, hw, _ = self.still_at(g, i)
+        hh = hw / g["A"]
+        if stage:
+            return [cx - hw, cy - hh, cx + hw, cy + hh]
+        p = probe(g["src"])
+        return [round((cx - hw - g["ox"]) / p["w"], 4), round((cy - hh - g["oy"]) / p["h"], 4),
+                round((cx + hw - g["ox"]) / p["w"], 4), round((cy + hh - g["oy"]) / p["h"], 4)]
+
+    def still_geo(self, c, tw, th, cell=False, nf=None):
+        """Where the camera is on every frame of a photo clip. The "stage" is the picture the camera looks at, in
+        photo pixels: the photo itself ("cover"), or the photo whole on a film-shaped backdrop ("pillar", "blur").
+        A framing is (centre x, centre y, half width, angle); its height follows the film's shape. Framings keep
+        the "keep" box (heads, with room above them) inside the frame wherever that is possible."""
+        p = probe(c["src"])
+        fps = self.fpsf
+        n = int(nf or max(1, round((c["out"] - c["in"]) * fps)))
+        key = (c["src"], json.dumps([c.get(k) for k in ("move", "keep", "face", "fit", "focus", "focus_y")]), n, tw, th, cell)
+        if key in self._sgeo:
+            return self._sgeo[key]
+        pw, ph, A = float(p["w"]), float(p["h"]), tw / th
+        name = os.path.basename(c["src"])
+        turned = (ph > pw * 1.1 and tw > th) or (pw > ph * 1.1 and th > tw)
+        fit = c.get("fit") or ("blur" if turned and not cell else "cover")
+        if fit == "cover":
+            SW, SH, ox, oy = pw, ph, 0.0, 0.0
+        else:
+            SW, SH = (ph * A, ph) if pw / ph < A else (pw, pw / A)
+            ox, oy = (SW - pw) / 2, (SH - ph) / 2
+        hwF = min(SW / 2, SH * A / 2)
+
+        def st(b):                                         # a box of the photo -> stage pixels
+            return [b[0] * pw + ox, b[1] * ph + oy, b[2] * pw + ox, b[3] * ph + oy]
+        det = self.still_faces(c["src"]) if c.get("keep") is not False else []
+        main = c["face"] if isinstance(c.get("face"), list) else (det[0] if det else None)
+        keep = None
+        if isinstance(c.get("keep"), list):
+            keep = st(c["keep"])
+        elif c.get("keep") is None:
+            fb = list(det) + ([c["face"]] if isinstance(c.get("face"), list) else [])
+            if fb:
+                big = max(b[3] - b[1] for b in fb)
+                heads = []
+                for b in fb:
+                    w_, h_ = b[2] - b[0], b[3] - b[1]
+                    if h_ >= 0.35 * big:                   # a far smaller face is a passer-by or a poster
+                        heads.append([max(b[0] - 0.3 * w_, 0), max(b[1] - 0.55 * h_, 0), min(b[2] + 0.3 * w_, 1), min(b[3] + 0.3 * h_, 1)])
+                keep = st([min(h[0] for h in heads), min(h[1] for h in heads), max(h[2] for h in heads), max(h[3] for h in heads)])
+        hard = None                                        # the faces themselves, without the room around them
+        fb_ = (list(det) + ([c["face"]] if isinstance(c.get("face"), list) else [])) if c.get("keep") is None else []
+        if fb_:
+            big_ = max(b[3] - b[1] for b in fb_)
+            fb_ = [b for b in fb_ if b[3] - b[1] >= 0.35 * big_]
+            hard = st([min(b[0] for b in fb_), min(b[1] for b in fb_), max(b[2] for b in fb_), max(b[3] for b in fb_)])
+        elif keep:
+            hard = keep
+        mainc = None
+        if main:
+            m_ = st(main)
+            mainc = ((m_[0] + m_[2]) / 2, (m_[1] + m_[3]) / 2)
+
+        def clamp(F):
+            cx, cy, hw, ang = F
+            a = math.radians(ang)
+            hw = min(hw, hwF)
+            for _ in range(2):
+                hh = hw / A
+                ex, ey = hw * abs(math.cos(a)) + hh * abs(math.sin(a)), hw * abs(math.sin(a)) + hh * abs(math.cos(a))
+                k_ = min(1.0, (SW / 2) / ex, (SH / 2) / ey)
+                hw *= k_
+            hh = hw / A
+            ex, ey = hw * abs(math.cos(a)) + hh * abs(math.sin(a)), hw * abs(math.sin(a)) + hh * abs(math.cos(a))
+            return (min(max(cx, ex), SW - ex), min(max(cy, ey), SH - ey), hw, ang)
+
+        def keepfit(F, box=None):
+            box = box or keep
+            if not box:
+                return clamp(F)
+            cx, cy, hw, ang = F
+            hh = hw / A
+            kx0, ky0, kx1, ky1 = box
+            cx = (kx0 + kx1) / 2 if kx1 - kx0 > 2 * hw else min(max(cx, kx1 - hw), kx0 + hw)
+            cy = (ky0 + ky1) / 2 if ky1 - ky0 > 2 * hh else min(max(cy, ky1 - hh), ky0 + hh)
+            return clamp((cx, cy, hw, ang))
+
+        def crops(F):                                      # does this framing cut into a face?
+            if not hard:
+                return False
+            x0, y0, x1, y1 = F[0] - F[2], F[1] - F[2] / A, F[0] + F[2], F[1] + F[2] / A
+            return hard[0] < x0 - 1 or hard[1] < y0 - 1 or hard[2] > x1 + 1 or hard[3] > y1 + 1
+
+        if fit == "cover" and ("focus" in c or "focus_y" in c):
+            hhF = hwF / A
+            base = clamp((hwF + (SW - 2 * hwF) * float(c.get("focus", 0.5)), hhF + (SH - 2 * hhF) * float(c.get("focus_y", 0.5)), hwF, 0.0))
+        else:
+            base = keepfit((SW / 2, SH / 2, hwF, 0.0))
+
+        def zoom(F, z, toward=None, fitk=True):
+            cx, cy, hw, ang = F
+            if toward:
+                cx, cy = toward[0] + (cx - toward[0]) / z, toward[1] + (cy - toward[1]) / z
+            F2 = (cx, cy, hw / z, ang)
+            return keepfit(F2) if fitk else clamp(F2)
+
+        mv = c.get("move") or "hold"
+        mv = {"type": mv} if isinstance(mv, str) else dict(mv)
+        ty = mv.get("type", "path" if ("from" in mv or "to" in mv) else "hold")
+        dur = n / fps
+        auto = "amount" not in mv
+        amt = float(mv.get("amount", {"rotate": 1.6, "punch": 0.15}.get(ty, min(max(0.03 * dur + 0.02, 0.04), 0.14))))
+        notes = []
+
+        def framing(spec):
+            if spec in (None, "full"):
+                return base
+            if spec == "center":
+                return clamp((SW / 2, SH / 2, hwF, 0.0))
+            if spec == "face":
+                if not main:
+                    notes.append("no face found for \"face\": framed on the centre (give the clip a \"face\" box)")
+                    return zoom(base, 1.25, fitk=False)
+                m_ = st(main)
+                fh = (m_[3] - m_[1]) * float(mv.get("tight", 3.0))
+                head = [m_[0] - 0.3 * (m_[2] - m_[0]), m_[1] - 0.55 * (m_[3] - m_[1]), m_[2] + 0.3 * (m_[2] - m_[0]), m_[3] + 0.3 * (m_[3] - m_[1])]
+                return keepfit((mainc[0], mainc[1] + 0.12 * (m_[3] - m_[1]), max(fh * A / 2, (head[2] - head[0]) / 2), 0.0), head)
+            b = st(spec)
+            return clamp(((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, max((b[2] - b[0]) / 2, (b[3] - b[1]) * A / 2), 0.0))
+
+        def limited(z):                                    # an unasked amount never pushes a head out of frame
+            if auto and keep:
+                zf = min(2 * base[2] / max(keep[2] - keep[0], 1), 2 * base[2] / A / max(keep[3] - keep[1], 1))
+                return max(min(z, zf), 1.03)
+            return z
+        dx, dy = {"left": (-1, 0), "right": (1, 0), "up": (0, -1), "down": (0, 1)}[mv.get("dir", "right")]
+        toward = None if mv.get("to") == "center" else mainc
+        ks = None                                          # [(frame, framing)] for a punch
+        if ty == "hold":
+            F0 = F1 = base
+        elif ty in ("push", "pull"):
+            z = limited(1 + amt)
+            F0, F1 = framing(mv.get("from")), None
+            F1 = framing(mv["to"]) if isinstance(mv.get("to"), list) else zoom(F0, z, toward)
+            if ty == "pull":
+                F0, F1 = F1, F0
+        elif ty in ("pan", "drift"):
+            z1 = limited(1 + amt)
+            z0 = z1 if ty == "pan" else 1 + (z1 - 1) * 0.4
+            hw0, hw1 = base[2] / z0, base[2] / z1
+            # room to travel: what the tighter framing leaves free, each way from where the photo is framed
+            tx, ty_ = (SW - 2 * hw0) * abs(dx), (SH - 2 * hw0 / A) * abs(dy)
+            if ty == "drift":
+                tx, ty_ = min(tx, 2 * (base[2] - hw0) + 1e-9), min(ty_, 2 * (base[2] - hw0) / A + 1e-9)
+            F0 = keepfit((base[0] - dx * tx / 2, base[1] - dy * ty_ / 2, hw0, 0.0))
+            F1 = keepfit((base[0] + dx * tx / 2, base[1] + dy * ty_ / 2, hw1, 0.0))
+            if ty == "pan" and abs(F1[0] - F0[0]) + abs(F1[1] - F0[1]) < 0.004 * SW:
+                notes.append("has no room to pan that way without cutting a head, so it does not move: raise "
+                             "\"amount\", pan the other axis, or set \"keep\": false")
+            if ty == "drift" and toward:
+                F1 = keepfit((F1[0] + (toward[0] - base[0]) * (1 - 1 / z1), F1[1] + (toward[1] - base[1]) * (1 - 1 / z1), hw1, 0.0))
+        elif ty == "rotate":
+            s_ = -1 if mv.get("dir") in ("left", "up") else 1
+            F0 = keepfit((base[0], base[1], base[2] / 1.03, -s_ * amt / 2))
+            F1 = keepfit((base[0], base[1], base[2] / 1.07, s_ * amt / 2))
+        elif ty == "punch":
+            at = mv.get("at", dur / 2)
+            at = at if isinstance(at, list) else [at]
+            ks, F = [(0, framing(mv.get("from")))], framing(mv.get("from"))
+            for j, t_ in enumerate(at):
+                k_ = int(round(t_ * fps))
+                if not 0 < k_ < n:
+                    notes.append(f"punch at {t_}s falls outside the {dur:.2f}s the photo is on screen: left out")
+                    continue
+                F = framing(mv["to"]) if isinstance(mv.get("to"), list) and j == len(at) - 1 else zoom(F, 1 + amt, toward)
+                ks.append((k_, F))
+            F0, F1 = ks[0][1], ks[-1][1]
+        else:                                              # "path": explicit start and end
+            F0, F1 = framing(mv.get("from")), framing(mv.get("to"))
+        if mv.get("rotate") and ty != "punch":
+            F0, F1 = clamp(F0[:3] + (float(mv["rotate"][0]),)), clamp(F1[:3] + (float(mv["rotate"][1]),))
+        ease = mv.get("ease", "auto")
+        if ease == "auto":                                 # a short shot is cut into and out of while it moves; a
+            ease = "linear" if dur < 2.0 else "inout"      # long one settles
+        if ks:
+            segs = [(k0, k1 - 1 if j + 1 < len(ks) else n - 1, F, F, "linear")
+                    for j, ((k0, F), k1) in enumerate(zip(ks, [k for k, _ in ks[1:]] + [n]))]
+        else:
+            segs = [(0, n - 1, F0, F1, ease)]
+        z0, z1 = hwF / F0[2], hwF / F1[2]
+        if ty == "hold":
+            desc = "hold"
+        else:
+            desc = f"{ty} {z0:.2f}>{z1:.2f}x"
+            if abs(F1[0] - F0[0]) > 0.004 * SW or abs(F1[1] - F0[1]) > 0.004 * SH:
+                desc += f" travel {(F1[0] - F0[0]) / (2 * F0[2]) * 100:+.0f}%,{(F1[1] - F0[1]) / (2 * F0[2] / A) * 100:+.0f}%"
+            if F0[3] or F1[3]:
+                desc += f" turn {F0[3]:+.1f}>{F1[3]:+.1f} deg"
+            if ty == "punch":
+                desc += " at " + ",".join(f"{k / fps:.2f}s" for k, _ in ks[1:])
+            if not ks:
+                desc += f" {ease}"
+        if fit != "cover":
+            desc += f" [{fit}]"
+        where = f"{name}" + (f" ({ty})" if ty != "hold" else "")
+        if turned and not cell and "fit" not in c:
+            notes.append(f"is {'portrait' if ph > pw else 'landscape'} in a {'landscape' if tw > th else 'portrait'} film: "
+                         "shown whole on a blurred copy of itself (\"fit\": \"blur\"). \"pillar\" puts it on black, "
+                         "\"cover\" crops it to fill the frame")
+        if any(crops(F) for F in (F0, F1)) or (ks and any(crops(F) for _, F in ks)):
+            notes.append("the framing cuts into a face (the faces do not all fit): look at a still, then lower "
+                         "\"amount\", give \"from\"/\"to\" boxes, or set \"keep\" to the part that matters")
+        tight = min(F[2] for F in ([F0, F1] + [F for _, F in (ks or [])]))
+        if 2 * tight * 1.02 < tw and not self.draft and not cell:
+            notes.append(f"upscaled: the tightest framing shows {2 * tight:.0f} photo pixels across a {tw}-pixel frame "
+                         "(soft). Use the full-resolution photo or a wider framing")
+        for t_ in notes:
+            warn(f"photo: {where} {t_}" if not t_.startswith("upscaled") else f"{t_[:10]}{where}: {t_[10:]}")
+        g = {"src": c["src"], "fit": fit, "SW": SW, "SH": SH, "ox": ox, "oy": oy, "A": A, "n": n, "segs": segs,
+             "desc": desc, "type": ty, "moving": any(a != b for _, _, a, b, _ in segs) or len(segs) > 1,
+             "turns": any(a[3] or b[3] for _, _, a, b, _ in segs), "keep": keep, "main": main}
+        self._sgeo[key] = g
+        return g
+
+    _on0 = None
+
+    def warp_first(self):
+        """The number ffmpeg's perspective filter gives its first frame in "on" (1 in ffmpeg 6; measured, not
+        assumed, because a move that starts a frame early also ends a frame early and a punch lands off the beat)."""
+        if Render._on0 is None:
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                                "testsrc2=s=64x48:r=25,trim=end_frame=6", "-vf",
+                                "perspective=x0='if(lt(on,3),0,20)':x2='if(lt(on,3),0,20)':eval=frame,signalstats,"
+                                "metadata=print:key=lavfi.signalstats.YAVG:file=-", "-f", "null", "-"],
+                               capture_output=True, text=True)
+            v = re.findall(r"YAVG=([\d.]+)", r.stdout)
+            same = next((i for i, x in enumerate(v) if x != v[0]), None) if v else None
+            Render._on0 = 3 - same if same in (2, 3) else 1
+        return Render._on0
+
+    def still_chain(self, c, nf, tw, th, lead, tail, look, vig):
+        """ffmpeg input args and filters for a photo: lead+nf+tail graded frames of tw x th.
+        The photo is decoded, cropped to what the move ever shows, scaled (lanczos) to a canvas and graded ONCE; the
+        canvas is then repeated and the camera is a `perspective` warp with cubic sampling, whose corners are
+        positions to 1/256 pixel worked out for every frame, so a slow move never steps by whole pixels (zoompan
+        does, and jitters). The canvas is at least as large as the film frame at the tightest framing, so the warp
+        only ever enlarges and the last lanczos scale only ever reduces: no stair-steps, no shimmer."""
+        p = probe(c["src"])
+        g = self.still_geo(c, tw, th, cell=not vig, nf=nf)
+        A, SW, SH = g["A"], g["SW"], g["SH"]
+        tot = lead + nf + tail
+        fr = [self.still_at(g, i) for i in range(nf)]
+        ext = []
+        for cx, cy, hw, ang in fr:
+            a, hh = math.radians(ang), hw / A
+            ex, ey = hw * abs(math.cos(a)) + hh * abs(math.sin(a)), hw * abs(math.sin(a)) + hh * abs(math.cos(a))
+            ext.append((cx - ex, cy - ey, cx + ex, cy + ey))
+        tight = min(f_[2] for f_ in fr)
+        fl = "flags=lanczos+accurate_rnd+full_chroma_int"
+        mtx, rng = in_matrix(p), in_range(p)
+        conv = f"in_color_matrix={mtx}:in_range={rng}:out_color_matrix=bt709:out_range=tv"
+        f = []
+        if g["fit"] == "cover":
+            pad_ = 0 if not g["moving"] else 4
+            bx0 = max(int(math.floor(min(e[0] for e in ext) - pad_)) // 2 * 2, 0)
+            by0 = max(int(math.floor(min(e[1] for e in ext) - pad_)) // 2 * 2, 0)
+            bx1 = min(-(-int(math.ceil(max(e[2] for e in ext) + pad_)) // 2) * 2, int(SW) // 2 * 2)
+            by1 = min(-(-int(math.ceil(max(e[3] for e in ext) + pad_)) // 2) * 2, int(SH) // 2 * 2)
+            if not g["moving"]:                            # a hold: one whole-pixel crop, one lanczos scale
+                bx0, by0 = int(round(ext[0][0] / 2)) * 2, int(round(ext[0][1] / 2)) * 2
+                bw, bh = min(int(round(2 * tight / 2)) * 2, int(SW) // 2 * 2 - bx0), min(int(round(2 * tight / A / 2)) * 2, int(SH) // 2 * 2 - by0)
+                cw, ch = tw, th
+            else:
+                bw, bh = bx1 - bx0, by1 - by0
+                k = min(1.0, tw / (2 * tight))             # photo pixels are never enlarged before the warp
+                cw, ch = max(int(round(bw * k / 2)) * 2, 16), max(int(round(bh * k / 2)) * 2, 16)
+            f.append(f"crop={bw}:{bh}:{bx0}:{by0}:exact=1,scale={cw}:{ch}:{fl}:{conv},format=yuv444p")
+        else:
+            bx0 = by0 = 0
+            bw, bh = SW, SH
+            zmax = min(SW / (2 * tight), max(SW / tw, 1.0))    # as large as the tightest framing needs, never above the photo
+            cw, ch = int(round(tw * zmax / 2)) * 2, int(round(th * zmax / 2)) * 2
+            fw, fh = min(int(round(p["w"] * cw / SW / 2)) * 2, cw), min(int(round(p["h"] * ch / SH / 2)) * 2, ch)
+            if g["fit"] == "pillar":
+                f.append(f"scale={fw}:{fh}:{fl}:{conv},format=yuv444p,pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2:color=black")
+            else:                                          # the photo whole, on a soft dimmed copy of itself
+                qw, qh = max(cw // 16 * 2, 16), max(ch // 16 * 2, 16)
+                f.append(f"split[sa][sb];[sb]scale={qw}:{qh}:force_original_aspect_ratio=increase:flags=bilinear:{conv},"
+                         f"crop={qw}:{qh},format=yuv444p,gblur=sigma={qh * 0.07:.2f},lutyuv=y='16+(val-16)*0.5',"
+                         f"scale={cw}:{ch}:flags=bicubic[sc];[sa]scale={fw}:{fh}:{fl}:{conv},format=yuv444p[sd];"
+                         f"[sc][sd]overlay=(W-w)/2:(H-h)/2:format=yuv444,format=yuv444p")
+        kx, ky = cw / bw, ch / bh
+
+        def canvas_box(b):                                 # a box of the photo -> 0..1 of the canvas (for the face window)
+            o = [(b[0] * p["w"] + g["ox"] - bx0) / bw, (b[1] * p["h"] + g["oy"] - by0) / bh,
+                 (b[2] * p["w"] + g["ox"] - bx0) / bw, (b[3] * p["h"] + g["oy"] - by0) / bh]
+            o = [min(max(v, 0.0), 1.0) for v in o]
+            return o if o[2] - o[0] > 0.01 and o[3] - o[1] > 0.01 else None
+        gf, note = self.grade(c, look, cw, ch, vig, canvas_box=canvas_box, pix="yuv444p")
+        cut = next((i for i, x in enumerate(gf) if x.startswith(("unsharp=", "deband=", "noise=", "vignette="))), len(gf))
+        f += gf[:cut]                                      # the colour is the same on every frame: done once
+        F = self.fps_s
+        f += [f"loop=loop=-1:size=1:start=0,trim=end_frame={tot}",
+              f"settb=expr={self.fps.denominator}/{self.fps.numerator},setpts=N,fps={F}"]
+        if g["moving"]:
+            on0 = self.warp_first()
+
+            def seg_expr(seg, sx, sy, axis):
+                n0, n1, a, b, ease = seg
+                def const(F_):
+                    an, hh = math.radians(F_[3]), F_[2] / A
+                    X = F_[0] + sx * F_[2] * math.cos(an) - sy * hh * math.sin(an)
+                    Y = F_[1] + sx * F_[2] * math.sin(an) + sy * hh * math.cos(an)
+                    return (X - bx0) * kx if axis == "x" else (Y - by0) * ky
+                if a == b:
+                    return f"{const(a):.4f}"
+                P = f"clip((on-{on0 + lead + n0})/{max(n1 - n0, 1)},0,1)"
+                E = {"linear": P, "inout": f"({P}*{P}*(3-2*{P}))", "in": f"({P}*{P})", "out": f"(1-(1-{P})*(1-{P}))"}[ease]
+                hw = f"{a[2]:.5f}" if abs(b[2] - a[2]) < 1e-7 else f"({a[2]:.5f}*exp({math.log(b[2] / a[2]):.9f}*{E}))"
+                cc, dd = (a[0], b[0] - a[0]) if axis == "x" else (a[1], b[1] - a[1])
+                ctr = f"{cc:.5f}" if abs(dd) < 1e-7 else f"({cc:.5f}+{dd:.5f}*{E})"
+                if not (a[3] or b[3]):
+                    v = f"({ctr}+{(sx if axis == 'x' else sy / A):.9f}*{hw})"
+                else:
+                    an = (f"{math.radians(a[3]):.9f}" if a[3] == b[3] else
+                          f"({math.radians(a[3]):.9f}+{math.radians(b[3] - a[3]):.9f}*{E})")
+                    v = (f"({ctr}+{sx}*{hw}*cos({an})-{sy / A:.9f}*{hw}*sin({an}))" if axis == "x" else
+                         f"({ctr}+{sx}*{hw}*sin({an})+{sy / A:.9f}*{hw}*cos({an}))")
+                off, k_ = (bx0, kx) if axis == "x" else (by0, ky)
+                return f"({v}-{off})*{k_:.9f}"
+
+            def expr(sx, sy, axis):
+                out = None
+                for j in range(len(g["segs"]) - 1, -1, -1):
+                    e_ = seg_expr(g["segs"][j], sx, sy, axis)
+                    out = e_ if out is None else f"if(lt(on,{on0 + lead + g['segs'][j + 1][0]}),{e_},{out})"
+                return out
+            cs = [("x0", -1, -1, "x"), ("y0", -1, -1, "y"), ("x1", 1, -1, "x"), ("y1", 1, -1, "y"),
+                  ("x2", -1, 1, "x"), ("y2", -1, 1, "y"), ("x3", 1, 1, "x"), ("y3", 1, 1, "y")]
+            f.append("perspective=" + ":".join(f"{nm}='{expr(sx, sy, ax)}'" for nm, sx, sy, ax in cs)
+                     + ":interpolation=cubic:sense=source:eval=frame")
+        if (cw, ch) != (tw, th):
+            f.append(f"scale={tw}:{th}:flags=lanczos+accurate_rnd+full_chroma_int")
+        f.append("setsar=1")                               # a move's canvas has another shape than the frame; without this
+        f += gf[cut:]                                      # the vignette reads the odd pixel shape and blacks the corners
+        ins = ["-i", c["src"]]
+        return ins, f, note
+
     # ------------------------------------------------------------ per-clip video chain
     def clip_chain(self, c, nf, tw, th, lead=0, tail=0, default_look=None, t_on=0.0, vig=True):
         """ffmpeg input args and a filter chain giving exactly lead+nf+tail graded frames of tw x th.
@@ -1464,6 +2021,11 @@ class Render:
         p = probe(c["src"])
         fps, F = self.fpsf, self.fps_s
         look = c.get("look") or default_look or self.edl.get("look", "club")
+        if p.get("still"):
+            ins, f, note = self.still_chain(c, nf, tw, th, lead, tail, look, vig)
+            self.clip_fx(c, f, tw, th, lead, t_on)
+            f.append("setsar=1,format=yuv420p")
+            return ins, ",".join(f), note
         sp0 = self.ramp_points(c)[0][1]
         want_lead = lead / fps * sp0
         lead_src = min(want_lead, c["in"]) if not c.get("reverse") else 0.0
@@ -1510,7 +2072,17 @@ class Render:
                      f"crop={tw}:{th}:(iw-{tw})*{fx}:(ih-{th})*{fy}")
         gf, note = self.grade(c, look, tw, th, vig)
         f += gf
+        self.clip_fx(c, f, tw, th, lead, t_on)
+        f.append("setsar=1,format=yuv420p")
+        return ins, ",".join(f), note
+
+    def clip_fx(self, c, f, tw, th, lead, t_on):
+        """Append the clip's "fx" and "punch" filters to f (on the graded frame, at film size)."""
+        fps, F = self.fpsf, self.fps_s
         t0 = lead / fps                                   # effect clock starts at the clip's own first frame
+        fr = c.get("freeze", 0)
+        fr_flash = isinstance(fr, dict) and fr.get("flash", False)
+        fr = float(fr.get("dur", 0) if isinstance(fr, dict) else fr)
         if fr > 0 and fr_flash:
             tf = t0 + self.ramp_out(c, c["out"] - c["in"])
             f.append(f"fade=t=in:st={tf:.4f}:d=0.15:color=white:enable='gte(t,{tf:.4f})'")
@@ -1550,8 +2122,6 @@ class Render:
                 z = f"(1+{a}*exp(-7*max(t-{t0:.4f},0)))"
             f.append(f"scale=w='2*trunc({tw}*{z}/2)':h='2*trunc({th}*{z}/2)':eval=frame:flags=bilinear,"
                      f"crop={tw}:{th}:(iw-{tw})/2:(ih-{th})/2")
-        f.append("setsar=1,format=yuv420p")
-        return ins, ",".join(f), note
 
     def part_args(self, path):
         if self.draft:
@@ -1639,6 +2209,14 @@ class Render:
             if it["kind"] == "grid":
                 cw, ch = W // 2, H // 2
                 cells = [(0, 0), (cw, 0), (0, ch), (cw, ch)]
+            elif c.get("bleed"):                           # panels fill the frame, hairline gutters between
+                n, g = len(subs), max(2, int(round(min(W, H) / 360 / 2)) * 2)
+                if W >= H:
+                    cw, ch = int((W - g * (n - 1)) / n / 2) * 2, H        # first panel at 0, last ends at W; gutters take the slack
+                    cells = [(int(round(k * (W - cw) / max(n - 1, 1))), 0) for k in range(n)]
+                else:
+                    cw, ch = W, int((H - g * (n - 1)) / n / 2) * 2
+                    cells = [(0, int(round(k * (H - ch) / max(n - 1, 1)))) for k in range(n)]
             elif W >= H:                                   # vertical panels side by side
                 ch = int(H * 0.89 / 2) * 2
                 cw = min(int(ch * 9 / 16 / 2) * 2, int(W * 0.94 / len(subs) / 2) * 2)
@@ -1653,6 +2231,8 @@ class Render:
             for k, s in enumerate(subs):
                 s = dict(s)
                 s["out"] = min(s["in"] + nf / fps * float(s.get("speed", 1)), probe(s["src"])["vdur"])
+                if probe(s["src"]).get("still"):
+                    s.setdefault("fit", "cover")
                 i2, ch2, _ = self.clip_chain(s, nf, cw, ch, default_look=c.get("look"), t_on=it["f0"] / fps, vig=False)
                 ins += i2
                 fc.append(f"[{k}:v]{ch2}[c{k}]")
@@ -2276,9 +2856,18 @@ class Render:
                 + (f"{I:.1f} LUFS, true peak {TP:.1f} dBTP" if I > -69 else "silent")), TP
 
     # ------------------------------------------------------------ levels of the finished file
-    def out_box(self, c, box):
+    def out_box(self, c, box, frac=0.5, nf=None):
         """A box given as 0..1 of the source frame -> 0..1 of the film frame (None when the fit bends the picture)."""
         p = probe(c["src"])
+        if p.get("still"):
+            g_ = self.still_geo(c, self.w, self.h, nf=nf)
+            i = int(round(frac * (g_["n"] - 1)))
+            wx0, wy0, wx1, wy1 = self.still_box(g_, i, stage=True)
+            x0, y0, x1, y1 = box
+            o = [(x0 * p["w"] + g_["ox"] - wx0) / (wx1 - wx0), (y0 * p["h"] + g_["oy"] - wy0) / (wy1 - wy0),
+                 (x1 * p["w"] + g_["ox"] - wx0) / (wx1 - wx0), (y1 * p["h"] + g_["oy"] - wy0) / (wy1 - wy0)]
+            o = [min(max(v, 0.0), 1.0) for v in o]
+            return o if o[2] - o[0] > 0.01 and o[3] - o[1] > 0.01 else None
         fit = c.get("fit", "cover")
         if fit == "fisheye":
             return None
@@ -2317,7 +2906,7 @@ class Render:
             look = c.get("look") or self.edl.get("look", "club")
             p1, p99 = float(np.percentile(y, 1)), float(np.percentile(y, 99))
             face = None
-            box = self.out_box(c, c["face"]) if c.get("face") else None
+            box = self.out_box(c, c["face"], (n - it["f0"]) / max(it["nf"] - 1, 1), it["nf"]) if c.get("face") else None
             if box:
                 r0, r1 = int(box[1] * sh), max(int(box[3] * sh), int(box[1] * sh) + 2)
                 c0, c1 = int(box[0] * sw), max(int(box[2] * sw), int(box[0] * sw) + 2)
@@ -2367,6 +2956,11 @@ class Render:
         self.validate()
         self.choose_format()
         self.build_timeline()
+        for c, _ in self.all_src_clips():                  # faces of every photo, before anything runs in parallel
+            if probe(c["src"]).get("still") and c.get("keep") is not False:
+                self.still_faces(c["src"])
+        if self.photo_note and mode != "plan":
+            print("note: " + self.photo_note)
         if mode == "levels":
             rows = self.levels(film)
             for r in rows:
@@ -2384,6 +2978,8 @@ class Render:
             print(f"{pl['out']}  {self.w}x{self.h} {self.fps_s} fps  {self.total:.2f}s  {len(self.items)} segments")
             for s in pl["segments"]:
                 extra = f"{os.path.basename(s['src'])} {s['in']:.2f}-{s['out']:.2f}" if "src" in s else s["kind"]
+                if s.get("still"):
+                    extra = f"{os.path.basename(s['src'])} photo  {s['move']}"
                 print(f"  {s['start']:8.3f}  {s['dur']:6.3f}s  {s['frames']:4d}f  clips[{s['clip']}] {extra}")
             for wmsg in WARN:
                 print("warning: " + wmsg)

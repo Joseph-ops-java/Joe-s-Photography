@@ -33,7 +33,7 @@ vertical, never a forced frame rate, unless Joe asks.
 | `luts_fetch.sh <fileId>` | Fetch and unpack the licensed LUT pack; prints the `export JOE_LUTS=...` line to run. Never write the file ID into a file. |
 | `probe.sh <file> [dir] [--dense [fps]] [--from S --to S]` | One file: streams, duration, cuts, luma, loudness, true peak, a 20-frame sheet. `--dense` adds sheets at 2 frames a second, each tile labelled with the time of the frame shown. `--dense 10 --from 9.5 --to 11.5` sheets the frames around a cut. |
 | `cuts.py <film> [--json f] [--plan edl]` | Cut and flash times of an edited film, to the frame (not camera files; dissolves are not found; a burst is one flash event). `--plan <edl>` checks a rendered film against its edit list. |
-| `selects.py <clips...> --out dir [--cuts]` | First pass over a shoot: ranks every second, prints the best moments with face boxes and the quiet passages (where a line may be spoken). `--cuts` only for an edited film (see "Recutting an export"). |
+| `selects.py <clips...> --out dir [--cuts]` | First pass over a shoot: ranks every second (and every photo), prints the best moments with face boxes and the quiet passages (where a line may be spoken). `--cuts` only for an edited film (see "Recutting an export"). |
 | `stt_audio.sh <video> <mp3>` | Small speech track for the AssemblyAI upload. |
 | `sections.py <track> --json s.json` | Song structure: sections with shot-length bands, and **drop times**. |
 | `beats.py <track> [--start S --dur D] --json b.json` | **Tempo and beat grid** (`bpm`, `alt_bpm`, `confidence`, `beats`). `bpm` null = no beat there. |
@@ -46,7 +46,7 @@ vertical, never a forced frame rate, unless Joe asks.
 | `qc.py <film.mp4> [--guide]` | Delivery checks on an encoded file: loudness, true peak, silence, audio gaps, sync, tags. Run it on every deliverable (master and `.instagram.mp4`). |
 | `review.py <edl> <film> <out.html> --stage "<name>" [--sections s.json] [--rules r.json]` | The editor view Joe watches in Claude Code (`--rules`: output of `rules_check.py --json`). |
 | `to_resolve_lua.py`, `to_resolve.py` | Resolve hand-off, only if he asks. |
-| `selftest.py` | Regression tests on synthetic footage (about 30 s). Run after changing any script. |
+| `selftest.py` | Regression tests on synthetic footage (about 45 s). Run after changing any script. |
 
 `captions.py` and `titles.js` are called by the renderer; you do not run them.
 
@@ -206,6 +206,26 @@ Do them in this order. Each step names what it hands to the next.
 - **The looks are provisional**: tuned on Joe's finished exports, which already carry his matte grade. On the
   first raw shoot, before trusting a look, follow `looks_provisional` in `style.json` (about 10 clips per
   scene type, with and without the look), and tell Joe the grade is a first pass.
+
+## Photo films
+
+A photo is a clip: `{"src": "a.jpg", "in": 0, "out": 1.5, "move": "push"}` shows it for `out - in` seconds.
+`render.py -h` ("PHOTOS") is the reference; every script above takes photo edits.
+
+- **Selects.** `selects.py <photos...> --out dir` ranks stills (sharpness on the face, faces, exposure) into
+  `photos.json` and `photos-NN.jpg`. Then `faces.py`.
+- **Moves:** `hold` (default), `push`, `pull`, `pan`, `drift`, `rotate`, `punch` (jumps in at `"at"` seconds: at
+  most two, on the drop), or `{"from": ..., "to": ...}` with boxes, `"full"` or `"face"`. Slow (3-4% a second);
+  under 0.8 s, hold. Heads stay in frame (`"keep"` overrides). `--check` prints each move and warns where a face
+  is cut or a framing is upscaled: look at those stills.
+- **Portrait photo** in a landscape film: whole on a blurred fill (`"fit": "blur"`, the default), `"pillar"`, or
+  `"cover"` (cropped). Never stretched.
+- **Stutter** = a `burst` of stills; `split` and `grid` take stills. In a photo film give the split
+  `"bleed": true` (panels edge to edge, hairline gutters): the default black borders are the only black
+  framing in the body of such a film and read as a template.
+- Photo-only films run at 25 fps in the photos' shape (3:2 gives 2160x1440). Photos Joe already edited carry
+  his grade: `"look": "none"`.
+- `to_resolve*` place a photo, not its move.
 
 ## Recutting an export
 

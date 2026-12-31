@@ -34,9 +34,11 @@
       "master": {
         "preset": "slow",
         "gop_s": 5,
-        "bframes": 3,
+        "bframes": 0,
+        "crf": 17,
+        "maxrate": "60M",
         "audio": "256k",
-        "note": "DEFAULT. Highest quality file, for the site and for archive. crf and maxrate come from the format"
+        "note": "DEFAULT. Highest quality file, for the site and for archive. No B-frames: with 3, grain and fine detail on a moving still pulsed every fourth frame (the grain only changed on each P frame). crf 17 under a 60M cap, not the format's 16 under 24M: without B-frames a 2160x1440 film with grain asks for 40-60 Mbit/s at crf 16, hit the 24M cap and starved in a 13-frame cycle (7 frames of 300 kB, then 6 of 10 kB), which pulses worse; crf 18 was even but lost the grain on flat areas (selftest). Measured at crf 17: about 20-28 Mbit/s, grain 0.4 levels a frame on every frame. If a master's frame sizes cycle (ffprobe -show_entries frame=pkt_size), raise crf, not the cap"
       },
       "instagram": {
         "preset": "slow",

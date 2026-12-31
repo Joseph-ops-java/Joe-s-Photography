@@ -138,7 +138,8 @@ def against_plan(film, edl_path):
         sg = next((x for x in segs if x["start"] <= t < x["start"] + x["dur"]), segs[-1])
         c = clips[sg["clip"]] if sg["clip"] < len(clips) else {}
         fx = c.get("fx") or []
-        if sg.get("burst") or c.get("signoff") or (("flash" in fx or "strobe" in fx) and ("strobe" in fx or t - sg["start"] < 0.2)):
+        punch = any(abs(t - j) <= 2.5 / fps for j in sg.get("jumps", []))      # a photo's punch: a jump the edit asked for
+        if punch or sg.get("burst") or c.get("signoff") or (("flash" in fx or "strobe" in fx) and ("strobe" in fx or t - sg["start"] < 0.2)):
             meant += 1                                      # a burst, a white pop or a strobe the edit list asked for
             continue
         extra.append(f"  {t:8.3f}  inside {what(sg)}, {t - sg['start']:.2f} s in, change {d[k]:.0f} of 255")
@@ -147,7 +148,7 @@ def against_plan(film, edl_path):
     print(f"planned cuts not seen: {len(missing)}" + ("" if missing else " (none)"))
     print("\n".join(missing) if missing else "", end="\n" if missing else "")
     print(f"picture changes away from any planned cut: {len(extra)}"
-          + (f", plus {meant} inside a burst, a flash or the sign-off the edit list asks for" if meant else "") + (" (a fast pan, a strobe or flash in the shot, "
+          + (f", plus {meant} inside a burst, a flash, a photo punch or the sign-off the edit list asks for" if meant else "") + (" (a fast pan, a strobe or flash in the shot, "
           "a sign-off pop, or repeated frames from a mixed frame rate; a problem only where you did not expect one)"
           if extra else " (none)"))
     print("\n".join(extra) if extra else "", end="\n" if extra else "")

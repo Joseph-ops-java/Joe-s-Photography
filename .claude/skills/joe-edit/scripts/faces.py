@@ -45,9 +45,9 @@ class Detector:
             sys.argv = argv
         self.ok, self.why = self.f.sess is not None, self.f.why
 
-    def best(self, rgb, thr=0.75):
-        """rgb: (h, w, 3) uint8, any size. Largest trusted face as (box 0..1 of the frame, score) or None.
-        Looks at the frame as it is and at a brightened copy."""
+    def all(self, rgb, thr=0.75):
+        """rgb: (h, w, 3) uint8, any size. Every trusted face as [(box 0..1 of the frame, score)], largest first.
+        Looks at the frame as it is and at a brightened copy; a face found in both is listed once."""
         h, w = rgb.shape[:2]
         k = S / max(w, h)
         cw, ch = max(2, int(round(w * k))), max(2, int(round(h * k)))
@@ -65,20 +65,41 @@ class Detector:
                 b = [round(float(min(max(v, 0.0), 1.0)), 3) for v in b]
                 if b[2] - b[0] > 0.02 and b[3] - b[1] > 0.02:
                     found.append((b, float(sc)))
-        if not found:
-            return None
-        return max(found, key=lambda f: (f[0][2] - f[0][0]) * (f[0][3] - f[0][1]) * f[1])
+        found.sort(key=lambda f: -(f[0][2] - f[0][0]) * (f[0][3] - f[0][1]) * f[1])
+        out = []
+        for b, sc in found:
+            cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+            if not any(o[0] <= cx <= o[2] and o[1] <= cy <= o[3] for o, _ in out):
+                out.append((b, sc))
+        return out
+
+    def best(self, rgb, thr=0.75):
+        """Largest trusted face as (box 0..1 of the frame, score) or None."""
+        found = self.all(rgb, thr)
+        return found[0] if found else None
+
+
+STILL_EXT = (".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp")
+
+
+def is_still(src):
+    """A photo (one picture, no time): the scripts treat it as an endless clip at the film's frame rate."""
+    return str(src).lower().endswith(STILL_EXT)
 
 
 def frames(src, times, w=640):
-    """RGB frames of a source at the given times, (h, w, 3) uint8, display orientation."""
+    """RGB frames of a source at the given times, (h, w, 3) uint8, display orientation. A photo gives its one
+    picture for every time asked (and is never seeked: ffmpeg returns nothing for -ss on a single image)."""
     out = []
     for t in times:
-        r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{max(t, 0):.3f}", "-i", src, "-frames:v", "1",
+        seek = [] if is_still(src) else ["-ss", f"{max(t, 0):.3f}"]
+        r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin"] + seek + ["-i", src, "-frames:v", "1",
                             "-vf", f"scale={w}:-2:flags=bilinear,format=rgb24", "-f", "rawvideo", "-"], capture_output=True)
         n = len(r.stdout) // (w * 3)
         if n >= 2:
             out.append(np.frombuffer(r.stdout[:n * w * 3], np.uint8).reshape(n, w, 3))
+        if is_still(src):
+            break
     return out
 
 
@@ -94,7 +115,7 @@ def measure(rgb, box):
 def find(det, src, t_in, t_out):
     """Best face over three frames of [t_in, t_out): {"face", "t", "luma", "black", "flag"} or None."""
     span = max(t_out - t_in, 0.04)
-    ts = [t_in + span * k for k in (0.5, 0.15, 0.85)] if span > 0.3 else [t_in + span / 2]
+    ts = [t_in + span * k for k in (0.5, 0.15, 0.85)] if span > 0.3 and not is_still(src) else [t_in + span / 2]
     best = None
     for t, fr in zip(ts, frames(src, ts)):
         hit = det.best(fr)

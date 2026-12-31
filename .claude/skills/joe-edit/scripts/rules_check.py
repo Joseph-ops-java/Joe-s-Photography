@@ -70,6 +70,7 @@ LIMITS = {
     "sfx_gain": (0.6, 0.8),
     "sfx_window": (3.1, 0.5),         # seconds before / after the moment it sits under
     "say_so_fx": ("shake", "punch", "reverse", "freeze", "dissolve"),
+    "photo_punch_max": 2,
     "hard_cut_share": 0.9,            # describes the references; reported, never a FAIL
     "burst_flash_default": False,     # render.py: a burst adds a white pop to the next clip only with "flash": true
     # rule 4: club grade (only what an edit list shows)
@@ -151,11 +152,18 @@ def why_tag(c):
 _probe = {}
 
 
+def is_photo(path):
+    return str(path).lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"))
+
+
 def probe_fps(path):
     """Frame rate of the first video stream, or None when the file is missing or ffprobe cannot read it."""
     if path in _probe:
         return _probe[path]
     fps = None
+    if is_photo(path):                                     # a photo has no frame rate: it runs at the film's
+        _probe[path] = None
+        return None
     if os.path.isfile(path):
         try:
             out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
@@ -278,7 +286,10 @@ class Checker:
                     secs[round(f, 3)] = secs.get(round(f, 3), 0) + d
         if secs:
             return max(secs, key=lambda k: (secs[k], k))
-        self.notes.append("frame rate: no \"fps\" in the edit list and no readable source; 25 fps assumed")
+        photos = any(is_photo(str(s.get("src", ""))) for c in e["clips"] if isinstance(c, dict)
+                     for s in ([c] if "src" in c else []) + [x for k in ("burst", "split", "grid") for x in as_list(c.get(k)) if isinstance(x, dict)])
+        self.notes.append("frame rate: a film of photos only runs at 25 fps (as render.py does) unless the edit list sets \"fps\""
+                          if photos else "frame rate: no \"fps\" in the edit list and no readable source; 25 fps assumed")
         return 25.0
 
     def build(self):
@@ -1123,6 +1134,26 @@ class Checker:
         self.add("3.say-so", "Effects that need Joe's say-so", "WARN" if say else "PASS",
                  f"{len(say)} clip(s) use shake, punch, reverse, freeze or dissolve" +
                  (": allowed only if Joe asked for them" if say else ""), {"clips": len(say)}, say)
+        # photo punches: a jump in on a still is the photo film's hit, so it is capped and sits at a drop
+        pun = []
+        for s in items:
+            mv = s["c"].get("move") if s["kind"] == "clip" else None
+            mv = {"type": mv} if isinstance(mv, str) else mv
+            if isinstance(mv, dict) and mv.get("type") == "punch":
+                at = mv.get("at", s["dur"] / 2)
+                for t in (at if isinstance(at, list) else [at]):
+                    if isinstance(t, (int, float)) and 0 < t < s["dur"]:
+                        pun.append((s, s["start"] + float(t)))
+        if pun:
+            offs = [self.off(s, f"punch at {t:.2f} s is outside drop to drop+{L['fx_after_drop']:g} s")
+                    for s, t in pun if self.drops and not self.near_drop(t, 0, L["fx_after_drop"])]
+            over = len(pun) > L["photo_punch_max"]
+            st = "FAIL" if (offs or over) else ("WARN" if not self.drops else "PASS")
+            self.add("3.photo-punch", "Photo punches", st,
+                     f"{len(pun)} punch jump(s) on photos (cap {L['photo_punch_max']}), {len(offs)} away from a drop"
+                     + ("" if self.drops else "; no drop time known (pass --sections)"),
+                     {"punches": len(pun), "misplaced": len(offs)},
+                     offs or ([self.off(s, f"punch at {t:.2f} s") for s, t in pun] if over else []))
         # sound effects
         anchors = [(d, "drop") for d in self.drops] + [(t, k) for _, k, t in placed] + \
                   [(s["start"], "ramp") for s in ramps] + [(s["end"], "ramp end") for s in ramps]
