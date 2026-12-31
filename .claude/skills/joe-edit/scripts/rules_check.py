@@ -58,6 +58,7 @@ LIMITS = {
     "strobe_runs_max": 1,
     "strobe_inserts_max": 6,
     "strobe_black": (0.04, 0.12),
+    "hole_max": 0.3,                  # one black, silent gap of up to this length ending on a drop (why "hole:")
     "strobe_picture": (0.12, 0.2),
     "strobe_black_guess": 0.2,        # ours: an untagged black gap this short is taken as a strobe insert
     "strobe_gap_max": 0.5,            # ours: inserts further apart than this are separate runs
@@ -74,6 +75,9 @@ LIMITS = {
     # rule 4: club grade (only what an edit list shows)
     "lut_strength_max": 0.7,
     "saturation_max": 1.1,
+    "grain_max": 6,                   # fine grain: luma noise strength (style.json default 4)
+    "vignette_max": 0.314,            # a light vignette: lens angle in radians (default 0.2)
+    "halation_opacity_max": 0.5,      # soft halation (default 0.4 club, 0.2 room, 0.28 street)
     # rule 5: titles nearly gone
     "titles_max": 1,
     "title_start_max": 3.0,
@@ -95,10 +99,12 @@ LIMITS = {
     "slow_len": (1.5, 4.0),
     "slow_min_fps_hfr_timeline": 24,  # on a 50/60 fps timeline 24 source frames a second pass if Joe accepts it
 }
-WHY_TAGS = ("flash", "strobe", "burst", "whip", "ramp", "slow", "hold", "texture-bw", "texture-lofi", "endcard")
+WHY_TAGS = ("flash", "strobe", "burst", "whip", "ramp", "slow", "hold", "texture-bw", "texture-lofi", "endcard", "hole")
 NOT_CHECKED = [
-    "grade on the pixels: black point, highlight ceiling, face brightness (rule 4: measure stills)",
-    "whether a flash clip is really overexposed source, and whether whip directions match (rule 3)",
+    "grade on the pixels: black point, highlight ceiling, face brightness (rule 4: read the levels table render.py "
+    "prints after every render, and look at the face stills)",
+    "whether a flash clip is really overexposed source (scripts/flashes.py finds such frames), and whether whip "
+    "directions match (rule 3)",
     "what the sound is: venue sound, speech or music, and whether the track is cleared (rule 2, order of work)",
     "what is in a shot: face or crowd in a slowed clip, a readable face, a spoken line without nat (rules 4, 5, 7)",
     "Joe's say-so for shake, punch, reverse, freeze, dissolve or a whole film in black and white",
@@ -368,6 +374,8 @@ class Checker:
         for k, it in enumerate(items):
             if it["kind"] == "black" and (it["c"].get("signoff") or it["tag"] == "endcard"):
                 it["roles"].add("endcard")
+        if items and items[-1]["kind"] == "clip" and items[-1]["tag"] == "endcard":
+            items[-1]["roles"].add("endcard")       # Joe's own sign-off card, cut from one of his exports
         for k, it in enumerate(items[:-1]):
             if it["kind"] == "black" and "endcard" in items[k + 1]["roles"] and it["tag"] != "strobe":
                 it["roles"].add("endcard")
@@ -380,7 +388,9 @@ class Checker:
         # strobe inserts and runs
         for it in items:
             if it["kind"] == "black" and "endcard" not in it["roles"]:
-                if it["tag"] == "strobe" or it["dur"] <= L["strobe_black_guess"] + self.hf:
+                if it["tag"] == "hole":
+                    it["roles"].add("hole")
+                elif it["tag"] == "strobe" or it["dur"] <= L["strobe_black_guess"] + self.hf:
                     it["roles"].add("strobe")
                 else:
                     it["roles"].add("gap")
@@ -407,6 +417,8 @@ class Checker:
             if it["kind"] != "clip":
                 continue
             c, r = it["c"], it["roles"]
+            if "endcard" in r:                  # Joe's own sign-off card: not a shot, a device or a spoken line
+                continue
             look = c.get("look")
             if it.get("burst"):
                 r.add("burst")
@@ -755,9 +767,24 @@ class Checker:
         def keep(r):
             self.slow_ids = {s["n"] for s in r}
 
+        # A slowed clip (speed below 1) is not an ordinary shot, but 2-6 s of it on screen is a quiet beat all the
+        # same: it stands in as the slow passage when no ordinary shot does.
+        slowed = [s for s in self.items if "slow" in s["roles"] and self.inside(s["dur"], band)
+                  and s["start"] < self.body_end]
+
+        def slowed_note(s):
+            return (f"the slowed clip at {s['start']:.2f}-{s['end']:.2f} s (clips[{s['idx']}], "
+                    f"{float(s['c'].get('speed', 1)):g}x, {s['dur']:.2f} s on screen) is the slow passage")
+
         if self.sec_raw is None:
             runs = self.slow_runs(self.shots)
             lone = [s for s in self.shots if self.inside(s["dur"], band)]
+            if not runs and not lone and slowed:
+                keep(slowed[-1:])
+                self.slow_verdict = ("PASS", "no ordinary 2-6 s shot; " + slowed_note(slowed[-1])
+                                     + ". Without --sections it cannot be placed against the song", {"runs": 0,
+                                     "slowed": 1}, [])
+                return
             if not runs and lone:
                 self.slow_verdict = ("WARN", f"no run of two or more 2-6 s shots; {len(lone)} single shot(s) that "
                                      "long. One is enough inside a breakdown, or in a film under "
@@ -788,8 +815,12 @@ class Checker:
             hold = [s for s in self.items if "hold" in s["roles"] and in_secs(s, [big])]
             st, det, offs = "PASS", f"the longest breakdown ({big['start']:.1f}-{big['end']:.1f} s) is the slow passage", []
             keep(has)
-            if not has and not hold:
-                st, det = "FAIL", det + " but holds no 2-6 s shot"
+            sl = [s for s in slowed if in_secs(s, [big])]
+            if not has and not hold and sl:
+                keep(sl[-1:])
+                det += "; " + slowed_note(sl[-1])
+            elif not has and not hold:
+                st, det = "FAIL", det + " but holds no 2-6 s shot (ordinary or slowed)"
             if gruns:
                 st = "FAIL"
                 det += f"; {len(gruns)} more slow run(s) in the groove at " + ", ".join(where(r) for r in gruns)
@@ -813,12 +844,20 @@ class Checker:
                 self.slow_verdict = ("FAIL", f"no breakdown in the song; {len(lone)} separate 2-6 s shots in the groove: "
                                      "keep one quiet beat (or put two together as one run)", {"groove_runs": 0},
                                      [self.off(s, "slow shot") for s in lone])
+            elif not gruns and not lone and [s for s in slowed if in_secs(s, loud)]:
+                sl = [s for s in slowed if in_secs(s, loud)]
+                keep(sl[-1:])
+                self.slow_verdict = ("PASS", "no breakdown in the song; " + slowed_note(sl[-1]) + last_note(sl[-1:]),
+                                     {"groove_runs": 0, "single": 1, "slowed": 1}, [])
             else:
+                seen = [s for s in self.items if "slow" in s["roles"] and s["start"] < self.body_end]
                 self.slow_verdict = ("FAIL", "no breakdown in the song; " + (
-                    ("and no 2-6 s shot after the first groove (one is enough in a film under "
+                    ("and no 2-6 s shot (ordinary or slowed) after the first groove (one is enough in a film under "
                      f"{L['slow_single_under']:g} s)" if short else
                      "and no run of two or more 2-6 s shots after the first groove") if not gruns else
-                    f"{len(gruns)} runs of 2-6 s shots in the groove at " + ", ".join(where(r) for r in gruns)),
+                    f"{len(gruns)} runs of 2-6 s shots in the groove at " + ", ".join(where(r) for r in gruns))
+                    + ("" if gruns or not seen else "; slowed clip(s) seen but not counted (under 2 s or over 6 s on "
+                       "screen, or outside the groove): " + ", ".join(f"clips[{s['idx']}] {s['dur']:.2f} s" for s in seen)),
                     {"groove_runs": len(gruns)}, [self.off(r[0], "slow run") for r in gruns])
 
     def r1_slow_passage(self):
@@ -995,12 +1034,42 @@ class Checker:
         gaps = [s for s in items if "gap" in s["roles"]]
         for s in gaps:
             st = max(st, "WARN", key=ORDER.get)
-            offs.append(self.off(s, "black gap that is neither a strobe insert nor the end card"))
+            offs.append(self.off(s, "black gap that is neither a strobe insert, a pre-drop hole (why \"hole:\", up to "
+                                    f"{L['hole_max']:g} s, ending on the drop) nor the end card"))
+        # the pre-drop hole: one black gap of up to 0.3 s that ends on a drop, with the music muted under it
+        holes = [s for s in items if "hole" in s["roles"]]
+        mutes = []
+        m = self.edl.get("music") if isinstance(self.edl.get("music"), dict) else {}
+        for mm in (m.get("mute") or []):
+            try:
+                mutes.append((float(mm[0]), float(mm[1])))
+            except (TypeError, ValueError, IndexError):
+                pass
+        for k, s in enumerate(holes):
+            if k:
+                st = "FAIL"
+                offs.append(self.off(s, "second hole: one per film"))
+            if s["dur"] > L["hole_max"] + self.hf:
+                st = "FAIL"
+                offs.append(self.off(s, f"a hole is at most {L['hole_max']:g} s of black"))
+            if self.drops and not any(abs(s["end"] - d) <= 2 / self.fps + 1e-6 for d in self.drops):
+                st = "FAIL"
+                offs.append(self.off(s, f"a hole must end on a drop (ends {s['end']:.2f} s; drops at "
+                                        + ", ".join(f"{d:.2f}" for d in self.drops) + " s)"))
+            elif not self.drops:
+                st = max(st, "WARN", key=ORDER.get)
+                offs.append(self.off(s, "hole: no drop known, so its place is not checked"))
+            if m.get("src") and not any(a <= s["start"] + 0.06 and b >= s["end"] - 0.06 for a, b in mutes):
+                st = max(st, "WARN", key=ORDER.get)
+                offs.append(self.off(s, "the music plays through this hole: add \"mute\": "
+                                        f"[[{s['start']:.2f}, {s['end'] - 0.01:.2f}]] to \"music\" for a silent one"))
         self.add("3.strobe", "Black-frame strobe runs", st,
                  f"{len(runs)} strobe run(s) (cap {L['strobe_runs_max']})" + ("" if not runs else ": " + ", ".join(
                      ("fx strobe" if r["fx"] else f"{len(r['inserts'])} black insert(s)") + f" at {r['start']:.2f} s"
-                     for r in runs)) + (f"; {len(gaps)} other black gap(s)" if gaps else ""),
-                 {"runs": len(runs), "inserts": sum(len(r["inserts"]) for r in runs), "other_black_gaps": len(gaps)},
+                     for r in runs)) + (f"; {len(holes)} pre-drop hole(s)" if holes else "")
+                 + (f"; {len(gaps)} other black gap(s)" if gaps else ""),
+                 {"runs": len(runs), "inserts": sum(len(r["inserts"]) for r in runs), "other_black_gaps": len(gaps),
+                  "holes": len(holes)},
                  offs)
         # whip
         whips = [s for s in items if "whip" in s["roles"]]
@@ -1087,7 +1156,7 @@ class Checker:
         for a, b in zip(items, items[1:]):
             if (b["kind"] == "clip" and (b["c"].get("trans") or set(b["fx"]) & {"flash", "invert", "strobe"}
                                          or "flash_from_burst" in b)) or "strobe" in a["roles"] | b["roles"] \
-                    or "gap" in a["roles"] | b["roles"]:
+                    or {"gap", "hole"} & (a["roles"] | b["roles"]):
                 soft += 1
         share = 1.0 if not joins else (joins - soft) / joins
         self.add("3.hard-cuts", "Share of hard cuts", "PASS" if share >= L["hard_cut_share"] - 1e-9 else "WARN",
@@ -1109,8 +1178,15 @@ class Checker:
                     bad.append(f"looks.{name}.strength {v['strength']} is above {L['lut_strength_max']}")
                 if v.get("saturation") is not None and float(v["saturation"]) > L["saturation_max"] + 1e-9:
                     bad.append(f"looks.{name}.saturation {v['saturation']} is above {L['saturation_max']}")
+                for key, lim in (("grain", L["grain_max"]), ("vignette", L["vignette_max"])):
+                    if v.get(key) is not None and float(v[key]) > lim + 1e-9:
+                        bad.append(f"looks.{name}.{key} {v[key]} is above {lim}")
+                hal = v.get("halation")
+                if isinstance(hal, dict) and hal.get("opacity") is not None \
+                        and float(hal["opacity"]) > L["halation_opacity_max"] + 1e-9:
+                    bad.append(f"looks.{name}.halation.opacity {hal['opacity']} is above {L['halation_opacity_max']}")
             except (TypeError, ValueError):
-                bad.append(f"looks.{name}: strength and saturation must be numbers")
+                bad.append(f"looks.{name}: strength, saturation, grain, vignette and halation.opacity must be numbers")
             lut = v.get("lut")
             if isinstance(lut, str) and lut:
                 real = os.path.realpath(os.path.join(self.base, lut))
@@ -1179,9 +1255,21 @@ class Checker:
         # end card
         last = items[-1]
         st, bits, offs = "PASS", [], []
-        if not (last["kind"] == "black" and last["c"].get("signoff")):
+        if last["kind"] == "clip" and last["tag"] == "endcard":
+            if not self.inside(last["dur"], L["signoff_black"]):
+                st = "FAIL"
+                bits.append(f"the sign-off clip is {last['dur']:.2f} s (must be {L['signoff_black'][0]:g}-"
+                            f"{L['signoff_black'][1]:g})")
+            if str(last["c"].get("look", "")) != "none":
+                st = max(st, "WARN", key=ORDER.get)
+                bits.append("the sign-off clip should have \"look\": \"none\" (his card is already finished)")
+            if not bits:
+                bits.append(f"Joe's own sign-off card as a clip ({last['dur']:.2f} s, \"why\" starts endcard:). Not "
+                            "read here: look at the last frames and see that the card is complete")
+        elif not (last["kind"] == "black" and last["c"].get("signoff")):
             st = "FAIL"
-            bits.append(f"the last clip is not {{\"black\": d, \"signoff\": \"{L['signoff_text']}\"}}")
+            bits.append(f"the last clip is not {{\"black\": d, \"signoff\": \"{L['signoff_text']}\"}} (or a clip of "
+                        "Joe's own sign-off card whose \"why\" starts endcard:)")
             offs.append(self.off(last, "last clip"))
         else:
             txt = str(last["c"]["signoff"])
@@ -1233,7 +1321,10 @@ class Checker:
                 offs.append({"clip": seg["idx"], "t": round(t["start"], 3), "dur": round(t["end"] - t["start"], 3),
                              "title": t["i"], "note": f"subtitle \"{t['text']}\" is not over a clip with nat above 0 "
                                                       "(nobody is speaking there)"})
+        burned = [s for s in spoken if s["c"].get("subs_in_picture")]
         for s in spoken:
+            if s["c"].get("subs_in_picture"):              # the export already carries its subtitles in the picture
+                continue
             if s["nat"] >= 0.5 and os.path.basename(str(s["c"].get("src", ""))) not in wsrc \
                     and not any(t["start"] < s["end"] and t["end"] > s["start"] for t in subs):
                 st = max(st, "WARN", key=ORDER.get)
@@ -1244,7 +1335,8 @@ class Checker:
             st = max(st, "WARN", key=ORDER.get)
         self.add("5.subtitles", "Subtitles only where someone speaks", st,
                  f"{len(subs)} \"sub\" title(s), captions for {len(words)} source(s), {len(spoken)} clip(s) with nat "
-                 "above 0" + (f"; captions given for {', '.join(map(str, unused))} but no clip of it has nat above 0"
+                 "above 0" + (f", {len(burned)} of them with subtitles already in the picture (\"subs_in_picture\")"
+                              if burned else "") + (f"; captions given for {', '.join(map(str, unused))} but no clip of it has nat above 0"
                               if unused else ""), {"subs": len(subs), "caption_sources": len(words),
                                                    "nat_clips": len(spoken)}, offs)
 

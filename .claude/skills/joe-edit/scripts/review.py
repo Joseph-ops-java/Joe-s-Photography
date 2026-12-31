@@ -1,7 +1,19 @@
 #!/usr/bin/env python3
-"""review.py <edl.json> <film.mp4> <out.html> [--stage "Rough cut"] — one self-contained, view-only page laid out like a
+"""review.py <edl.json> <film.mp4> <out.html> [--stage "Rough cut"] [--sections sections.json] [--rules rules.json] — one self-contained, view-only page laid out like a
 video editor, for Joe to watch inside Claude Code: viewer, inspector (the reason for each cut, clip field "why") with a
 cut list, transport, and a timeline with titles, video thumbnails, the music waveform and sound effects.
+
+  --sections FILE  output of sections.py for the edit's music: adds a Song track under the ruler with the song's
+                   sections and a marker on every drop (track times are moved to the timeline by music.at - music.start)
+  --rules FILE     output of `rules_check.py <edl> --sections ... --json`: adds a Rules tab to the side panel (PASS /
+                   WARN / FAIL per rule, each offending clip a button that jumps to it) and marks offending clips on
+                   the timeline (red = FAIL, amber = WARN). Without --sections its own section list is drawn.
+Both are optional; the page is the same as before without them.
+
+Cut times come from `render.py <edl> --plan` (the renderer's own whole-frame timeline: bursts shot by shot, splits and
+grids, ramps, freezes, clips trimmed for a burst "at"), so the markers sit on the frames the film was built with. If
+the plan cannot be made (a source has moved), the times are worked out from the edit list and checked against the
+picture, as described below, and a warning says so.
 
 The timeline, cut list and first inspector are written as static HTML so the page still reads without JavaScript; the
 script adds the playhead, scrubbing, zoom, selection and keyboard (Space, arrows, J/K/L). Cut points start from the EDL
@@ -100,6 +112,9 @@ def cut_frames(clips, durs, nf, fps, film):
             bounds[i] = max(bounds[i - 1] + 1, min(bounds[i], nf - (len(bounds) - i)))
     return bounds, moved + sum(x != y for x, y in zip(bounds, nominal)), blk
 
+def fr0(t, fps, nf):
+    return max(0, min(nf - 1, int(round(t * fps))))
+
 def lo_hi(f, cand):
     return min(cand) <= f <= max(cand)
 
@@ -141,14 +156,57 @@ def waveform(film, total):
     return n, "M0,50" + "".join("L%d,%d" % (i, 50 - p) for i, p in enumerate(pk)) + "L%d,50" % n + \
         "".join("L%d,%d" % (i, 50 + p) for i, p in reversed(list(enumerate(pk)))) + "Z"
 
+SECT = {"intro": "#566072", "build": "#9a7a2c", "drop": "#c2453f", "groove": "#2f7d95", "breakdown": "#6a55a8", "outro": "#566072"}
+
+def plan_segments(edl_path):
+    """The renderer's own timeline (render.py --plan): [{clip, kind, start, dur, frames, src, in, out, burst}], or None."""
+    r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "render.py"), edl_path, "--plan"],
+                       capture_output=True, text=True)
+    try:
+        p = json.loads(r.stdout)
+        return p if p.get("segments") else None
+    except ValueError:
+        return None
+
+def opt(args, name):
+    if name not in args:
+        return None
+    i = args.index(name)
+    if i + 1 >= len(args):
+        sys.exit("review.py: %s needs a value" % name)
+    v = args[i + 1]; del args[i:i + 2]
+    return v
+
+def load(path, what):
+    try:
+        return json.load(open(path))
+    except (OSError, ValueError) as e:
+        sys.exit("review.py: cannot read %s %s (%s)" % (what, path, e))
+
+def need_ffmpeg(tool):
+    """Stop with one plain line when ffmpeg or ffprobe is not installed."""
+    import shutil
+    miss = [x for x in ("ffmpeg", "ffprobe") if not shutil.which(x)]
+    if miss:
+        sys.exit(f"{tool}: {' and '.join(miss)} not found on PATH. Install ffmpeg (apt-get install ffmpeg, or "
+                 "brew install ffmpeg); every script in this skill needs it")
+
 def main():
     args = sys.argv[1:]
-    stage = "Edit"
-    if "--stage" in args:
-        i = args.index("--stage"); stage = args[i + 1]; del args[i:i + 2]
-    if len(args) < 3:
+    if any(a in ("-h", "--help") for a in args):
+        print(__doc__); return
+    need_ffmpeg("review.py")
+    stage = opt(args, "--stage") or "Edit"
+    sec_path, rules_path = opt(args, "--sections"), opt(args, "--rules")
+    if len(args) != 3 or any(a.startswith("--") for a in args):
         sys.exit(__doc__.split(" — ")[0])
-    edl = json.load(open(args[0])); film, out = args[1], args[2]
+    edl = load(args[0], "the edit list"); film, out = args[1], args[2]
+    if not os.path.isfile(film):
+        sys.exit("review.py: film not found: " + film)
+    song = load(sec_path, "--sections") if sec_path else None
+    rules = load(rules_path, "--rules") if rules_path else None
+    if rules is not None and not isinstance(rules.get("checks"), list):
+        sys.exit("review.py: --rules must be the output of rules_check.py --json")
     tmp = tempfile.mkdtemp(prefix="joe-review-")
     st = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                                     "stream=r_frame_rate,width,height,nb_frames:format=duration", "-of", "json", film],
@@ -177,9 +235,60 @@ def main():
     ff(["-i", film, "-vf", vf, "-c:v", "libx264", "-preset", "fast", "-crf", "27", "-maxrate", "%dk" % vk,
         "-bufsize", "%dk" % (vk * 2), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "%dk" % ak, "-movflags", "+faststart", proxy])
 
-    clips = edl["clips"]
-    durs = [(c["out"] - c["in"]) / float(c.get("speed", 1)) if "src" in c else float(c.get("black", c.get("bars", 0))) for c in clips]
-    starts, moved, blk = cut_frames(clips, durs, nf, fps, film)
+    # One entry per segment of the film. From the renderer's plan when it can be made; else from the edit list.
+    look0 = edl.get("look", "club")
+    plan = plan_segments(args[0])
+    moved, clips = 0, []
+    if plan:
+        subn = {}
+        for sg in plan["segments"]:
+            e = edl["clips"][sg["clip"]]
+            c = {"_i": sg["clip"], "why": e.get("why", "")}
+            if sg["kind"] == "clip":
+                if sg.get("burst"):
+                    j = subn.get(sg["clip"], 0); subn[sg["clip"]] = j + 1
+                    b = e["burst"][j] if j < len(e["burst"]) else {}
+                    c.update(b, look=b.get("look") or e.get("look") or look0, _dev="burst %d/%d" % (j + 1, len(e["burst"])))
+                    c["why"] = e.get("why", "")
+                else:
+                    c.update(e)
+                    c["_dev"] = ", ".join(x for x in ("speed ramp" if e.get("ramp") else "", "freeze" if e.get("freeze") else "",
+                                                     "reverse" if e.get("reverse") else "", e.get("trans") or "") if x)
+                c.update(src=sg["src"], **{"in": sg["in"], "out": sg["out"]})
+            else:
+                c["_gap"] = {"black": "black", "bars": "colour bars"}.get(sg["kind"], sg["kind"])
+                if sg["kind"] == "black":
+                    c["black"] = sg["dur"]
+                if e.get("signoff"):
+                    c["_gap"] = "end card"; c["why"] = c["why"] or "Sign-off: %s" % e["signoff"]
+                if sg["kind"] in ("split", "grid"):
+                    c["_cells"] = ", ".join(os.path.basename(x.get("src", "")) for x in e.get(sg["kind"], []))
+            c["_f"] = int(round(sg["start"] * fps)); clips.append(c)
+        starts = [min(c["_f"], max(nf - 1, 0)) for c in clips]
+        pn = int(plan.get("frames") or 0)
+        if abs(pn - nf) > 2:
+            print("warning: the film has %d frames, the edit list plans %d: is this the film rendered from this edit list? "
+                  "Markers follow the edit list" % (nf, pn), file=sys.stderr)
+        blk = [False] * (nf + 2)
+        for i, c in enumerate(clips):
+            if c.get("_gap") in ("black", "end card"):
+                for f in range(starts[i], min(nf, starts[i + 1] if i + 1 < len(clips) else nf)):
+                    blk[f] = True
+    else:
+        print("warning: render.py --plan failed for this edit list (a source missing?): cut times are worked out from "
+              "the edit list and may be a frame or two off", file=sys.stderr)
+        for i, e in enumerate(edl["clips"]):
+            if "burst" in e:
+                for j, b in enumerate(e["burst"]):
+                    n = int(e.get("frames", 3))
+                    clips.append(dict(b, out=b["in"] + n / fps * float(b.get("speed", 1)), look=b.get("look") or e.get("look") or look0,
+                                      why=e.get("why", ""), _i=i, _dev="burst %d/%d" % (j + 1, len(e["burst"]))))
+            elif "split" in e or "grid" in e:
+                clips.append({"black": float(e.get("dur", 0)), "_gap": "split" if "split" in e else "grid", "why": e.get("why", ""), "_i": i})
+            else:
+                clips.append(dict(e, _i=i))
+        durs = [(c["out"] - c["in"]) / float(c.get("speed", 1)) if "src" in c else float(c.get("black", c.get("bars", 0))) for c in clips]
+        starts, moved, blk = cut_frames(clips, durs, nf, fps, film)
     # one thumbnail per cut (its middle frame), all in a single pass over the proxy
     k = 0.5 if half else 1
     want = [int(min(max(0, nf * k - 2), (starts[i] + ((starts[i + 1] if i + 1 < len(clips) else nf) - starts[i]) / 2) * k)) for i in range(len(clips))]
@@ -212,13 +321,75 @@ def main():
     for i, c in enumerate(clips):
         f = starts[i]; n = (starts[i + 1] if i + 1 < len(clips) else nf) - f
         if "src" in c:
-            kind = c.get("look", edl.get("look", "club")); label = os.path.basename(c["src"]); gap = ""
+            kind = c.get("look") or look0; label = os.path.basename(c["src"]); gap = ""
             src = "%.2f–%.2fs" % (c["in"], c["out"])
         else:
-            kind = "gap"; gap = "black" if "black" in c else "colour bars"; label = gap; src = ""
-        cuts.append({"n": i + 1, "f": f, "nf": n, "kind": kind, "gap": gap, "col": look_col(kind), "label": label,
-                     "src": src, "multi": len(names) > 1, "fx": c.get("fx") or "", "speed": float(c.get("speed", 1)),
-                     "why": c.get("why", "")})
+            kind = "gap"; gap = c.get("_gap") or ("black" if "black" in c else "colour bars"); label = gap; src = c.get("_cells", "")
+        fx = c.get("fx") or ""
+        cuts.append({"n": i + 1, "f": f, "nf": max(n, 1), "kind": kind, "gap": gap, "col": look_col(kind), "label": label,
+                     "src": src, "multi": len(names) > 1, "fx": ", ".join(fx) if isinstance(fx, list) else fx,
+                     "speed": float(c.get("speed", 1)) if not isinstance(c.get("speed", 1), bool) else 1.0,
+                     "dev": c.get("_dev", ""), "clip": c.get("_i", i), "why": c.get("why", ""), "rules": [], "bad": ""})
+
+    # rules_check.py --json: what failed, and which cuts it names
+    rtab = rpane = rchip = ""
+    if rules is not None:
+        by = {}
+        for c in cuts:
+            by.setdefault(c["clip"], []).append(c)
+        order = {"FAIL": 0, "WARN": 1, "PASS": 2}
+        checks = sorted((k for k in rules["checks"] if isinstance(k, dict)), key=lambda k: (order.get(k.get("status"), 3), str(k.get("id"))))
+        cnt = {s_: sum(k.get("status") == s_ for k in checks) for s_ in order}
+        res = "FAIL" if cnt["FAIL"] else "WARN" if cnt["WARN"] else "PASS"
+        body, passed = [], []
+        for k in checks:
+            stt, name = k.get("status", "?"), "%s %s" % (k.get("id", ""), k.get("title", ""))
+            if stt == "PASS":
+                passed.append("<li>%s</li>" % ESC(name)); continue
+            offs = []
+            for o in k.get("offenders") or []:
+                hit = by.get(o.get("clip"), [])
+                near = [c for c in hit if abs(c["f"] / fps - float(o.get("t", c["f"] / fps))) < 0.5 / fps + 1e-6] or hit
+                for c in (near if len(near) == 1 else hit):
+                    c["rules"].append({"s": stt, "id": str(k.get("id", "")), "t": str(k.get("title", "")), "n": str(o.get("note", ""))})
+                    if stt == "FAIL" or not c["bad"]:
+                        c["bad"] = stt
+                tf = near[0]["f"] if near else fr0(float(o.get("t", 0)), fps, nf)
+                offs.append('<button class="ro" data-f="%d"><b>clips[%s]</b> %s%s</button>' % (
+                    tf, ESC(str(o.get("clip", "?"))), tc(tf), ESC(" · " + str(o["note"]) if o.get("note") else "")))
+            body.append('<div class="rc s%s"><div class="rt"><span class="rs">%s</span><b>%s</b></div><p>%s</p>%s</div>' % (
+                stt, ESC(stt), ESC(name), ESC(str(k.get("detail", ""))), "".join(offs)))
+        nc = "".join("<li>%s</li>" % ESC(str(x)) for x in rules.get("not_checked") or [])
+        rpane = ('<div class="pane" id="pnr" role="tabpanel"><div class="rsum s%s"><span class="rs">%s</span> %d fail · %d warn · %d pass</div>%s'
+                 '%s%s</div>') % (res, res, cnt["FAIL"], cnt["WARN"], cnt["PASS"],
+                                  "".join(body) or '<p class="rok">Every check passed.</p>',
+                                  "<details><summary>Passed (%d)</summary><ul>%s</ul></details>" % (len(passed), "".join(passed)) if passed else "",
+                                  "<details><summary>Not checked by the script</summary><ul>%s</ul></details>" % nc if nc else "")
+        rtab = '<button id="tbr" role="tab" aria-selected="false" aria-controls="pnr" class="s%s">Rules · %s</button>' % (
+            res, "%d fail" % cnt["FAIL"] if cnt["FAIL"] else "%d warn" % cnt["WARN"] if cnt["WARN"] else "pass")
+        rchip = '<span class="stage rr s%s" title="rules_check.py: %d fail, %d warn, %d pass">Rules %s</span>' % (res, cnt["FAIL"], cnt["WARN"], cnt["PASS"], res)
+
+    # song sections and drops on the timeline
+    sections, drops = [], []
+    mm_ = edl.get("music") or {}
+    src_sec = song if song is not None else ({"sections": rules.get("sections_on_timeline") or [], "drops": rules.get("drops") or []}
+                                             if rules is not None else None)
+    if src_sec:
+        try:
+            off = (float(mm_.get("at", 0)) - float(mm_.get("start", 0))) if song is not None else 0.0
+            for x in src_sec.get("sections") or []:
+                a, b = float(x["start"]) + off, float(x["end"]) + off
+                if b <= 0 or a >= total or b <= a:
+                    continue
+                fa, fb = fr0(max(a, 0), fps, nf), min(nf, int(round(min(b, total) * fps)))
+                if fb > fa:
+                    band = x.get("shot_s")
+                    sections.append({"f": fa, "nf": fb - fa, "label": str(x.get("label", "section")), "energy": x.get("energy"),
+                                     "band": "%g–%g s a shot" % (band[0], band[1]) if isinstance(band, list) and len(band) == 2 else "",
+                                     "txt": str(x.get("label", "section"))})
+            drops = sorted({fr0(float(d) + off, fps, nf) for d in src_sec.get("drops") or [] if 0 <= float(d) + off < total})
+        except (KeyError, TypeError, ValueError):
+            sys.exit("review.py: --sections must be the output of sections.py (sections with start, end, label; drops)")
 
     fr = lambda t: max(0, min(nf - 1, int(round(t * fps))))
     same = {}
@@ -228,8 +399,12 @@ def main():
                "txt": " · ".join(p["txt"] for p in v)} for k, v in sorted(same.items()) if k[0] * fps < nf]
     font = os.path.splitext(os.path.basename(edl.get("font", "")))[0]
     sfx = []
+    edl_dir = os.path.dirname(os.path.abspath(args[0]))
     for x in edl.get("sfx", []):
-        d = probe_dur(x["src"]) if os.path.exists(x["src"]) else None
+        sp = x["src"]                                  # like render.py: as given, else beside the edit list
+        if not os.path.isabs(sp) and not os.path.exists(sp) and os.path.exists(os.path.join(edl_dir, sp)):
+            sp = os.path.join(edl_dir, sp)
+        d = probe_dur(sp) if os.path.exists(sp) else None
         if x["at"] * fps < nf:
             sfx.append({"f": fr(x["at"]), "len": round(d or 0.5, 3), "nf": max(1, min(nf - fr(x["at"]), int(round((d or 0.5) * fps)))),
                         "txt": os.path.splitext(os.path.basename(x["src"]))[0], "file": os.path.basename(x["src"]),
@@ -246,7 +421,9 @@ def main():
     for x in titles + sfx:
         del x["a"], x["b"]
     m = edl.get("music")
-    music = {"src": os.path.basename(m["src"]), "gain": m.get("gain", 1), "start": m.get("start", 0)} if m else None
+    music = {"src": os.path.basename(m["src"]), "gain": m.get("gain", 1), "start": m.get("start", 0),
+             "guide": bool(m.get("guide"))} if m else None
+    guide = bool(music and music["guide"])
     wn, wpath = waveform(film, total)
 
     pc = lambda f: ("%.4f" % (f / nf * 100)).rstrip("0").rstrip(".")
@@ -258,22 +435,31 @@ def main():
     fpsl = ("%.2f" % fps).rstrip("0").rstrip(".")
     meta = "%sx%s · %s fps · %d cut%s · avg shot %.2fs" % (s0["width"], s0["height"], fpsl, len(cuts), "" if len(cuts) == 1 else "s", total / max(1, len(cuts)))
     chip = lambda c: '<span class="chip%s" style="background:%s">%s</span>' % (" g" if c["kind"] == "gap" else "", c["col"], ESC(c["gap"] or c["kind"]))
-    v1 = "".join('<div class="clip c%d" data-k="c" data-i="%d" %s title="%s"><span class="lb"><b>%d</b><s>%.2fs</s></span><i style="background:%s"></i></div>'
-                 % (i, i, pos(c), ESC("Cut %d · %.2fs · %s%s" % (c["n"], c["nf"] / fps, c["gap"] or c["kind"], " — " + c["why"] if c["why"] else "")),
+    badc = lambda c: " rf" if c["bad"] == "FAIL" else " rw" if c["bad"] == "WARN" else ""
+    v1 = "".join('<div class="clip c%d%s" data-k="c" data-i="%d" %s title="%s"><span class="lb"><b>%d</b><s>%.2fs</s></span><i style="background:%s"></i></div>'
+                 % (i, badc(c), i, pos(c), ESC("Cut %d · %.2fs · %s%s%s" % (c["n"], c["nf"] / fps, c["gap"] or c["kind"], " — " + c["why"] if c["why"] else "",
+                                                                    " — rules: " + c["bad"] if c["bad"] else "")),
                     c["n"], c["nf"] / fps, c["col"]) for i, c in enumerate(cuts))
+    sg = "".join('<div class="clip sg" tabindex="0" data-k="g" data-i="%d" %s title="%s"><span class="lb">%s</span></div>'
+                 % (i, 'style="left:%s%%;width:%s%%;background:%s"' % (pc(x["f"]), pc(x["nf"]), SECT.get(x["label"], "#566072")),
+                    ESC("Song section · %s%s" % (x["label"], " · " + x["band"] if x["band"] else "")), ESC(x["label"])) for i, x in enumerate(sections))
+    dps = "".join('<div class="dp" style="left:%s%%" title="Drop at %s"></div>' % (pc(f), tc(f)) for f in drops)
     also = lambda x: " (also here: %s)" % ", ".join(x["more"]) if x["more"] else ""
     v2 = "".join('<div class="clip tx%s" tabindex="0" data-k="t" data-i="%d" %s title="%s"><span class="lb">%s</span></div>'
                  % (cls(x), i, pos2(x), ESC("Title · " + x["txt"] + also(x)), ESC(x["txt"])) for i, x in enumerate(titles))
     a2 = "".join('<div class="clip fx%s" tabindex="0" data-k="s" data-i="%d" %s title="%s"><span class="lb"%s>%s</span></div>'
                  % (cls(x), i, pos2(x), ESC("Sound effect · " + x["txt"] + also(x)), ' data-more="+%d"' % len(x["more"]) if x["more"] else "", ESC(x["txt"])) for i, x in enumerate(sfx))
-    a1name = music["src"] if music else "Film audio"
+    # a guide track is cut to but left out of the film: the waveform drawn is the film's own sound (speech, effects)
+    a1name = ("Film sound without the guide track (%s is a timing guide, not in the film)" % music["src"] if guide
+              else music["src"] if music else "Film audio")
     a1 = ('<div class="clip mu" tabindex="0" data-k="m" data-i="0" style="left:0;width:100%%" title="%s"><svg viewBox="0 0 %d 100" preserveAspectRatio="none" aria-hidden="true">'
           '<path d="%s"/></svg><span class="lb">%s</span></div>') % (ESC(a1name), wn, wpath, ESC(a1name))
     step = next(s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600, 10 ** 9) if total / s <= 9)
     lab = lambda s: ("%d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60)) if total >= 3600 else "%d:%02d" % (s // 60, s % 60)
     ticks = "".join('<div class="tick" style="left:%s%%">%s</div>' % (pc(s * fps), lab(s)) for s in range(0, int(total), step))
-    rows = "".join('<button class="row" data-i="%d" style="--g:%s"><span class="th c%d"></span><span class="rh"><b>%d</b><span>%s</span><span>%.2fs</span>%s</span>'
-                   '<span class="rw">%s</span></button>' % (i, c["col"], i, c["n"], tc(c["f"]), c["nf"] / fps, chip(c), ESC(c["why"] or "No note for this cut."))
+    rmark = lambda c: '<span class="rm s%s" title="Rules: %s">%s</span>' % (c["bad"], ESC("; ".join(r["id"] + " " + r["t"] for r in c["rules"])), c["bad"]) if c["bad"] else ""
+    rows = "".join('<button class="row" data-i="%d" style="--g:%s"><span class="th c%d"></span><span class="rh"><b>%d</b><span>%s</span><span>%.2fs</span>%s%s</span>'
+                   '<span class="rw">%s</span></button>' % (i, c["col"], i, c["n"], tc(c["f"]), c["nf"] / fps, chip(c), rmark(c), ESC(c["why"] or "No note for this cut."))
                    for i, c in enumerate(cuts))
     kinds = []
     for c in cuts:
@@ -281,16 +467,17 @@ def main():
             kinds.append(c["kind"])
     legend = "".join('<span><i class="sw" style="background:%s"></i>%s</span>' % (look_col(k), ESC(k)) for k in kinds[:6]) + \
         ('<span title="%s">+%d</span>' % (ESC(", ".join(kinds[6:])), len(kinds) - 6) if len(kinds) > 6 else "")
-    heads = ('<div class="h hv2"><b>V2</b><span>Titles</span></div>' if titles else "") + '<div class="h hv1"><b>V1</b><span>Video</span></div>' + \
-        '<div class="h ha1"><b>A1</b><span>%s</span></div>' % ("Music" if music else "Audio") + ('<div class="h ha2"><b>A2</b><span>SFX</span></div>' if sfx else "")
-    tracks = ('<div class="track tv2" id="t1">%s</div>' % v2 if titles else "") + '<div class="track tv1" id="v1">%s</div>' % v1 + \
+    heads = ('<div class="h hsg"><b>S</b><span>Song</span></div>' if sections or drops else "") + ('<div class="h hv2"><b>V2</b><span>Titles</span></div>' if titles else "") + '<div class="h hv1"><b>V1</b><span>Video</span></div>' + \
+        '<div class="h ha1"><b>A1</b><span>%s</span></div>' % ("Guide" if guide else "Music" if music else "Audio") + ('<div class="h ha2"><b>A2</b><span>SFX</span></div>' if sfx else "")
+    tracks = ('<div class="track tsg" id="sg">%s</div>' % sg if sections or drops else "") + ('<div class="track tv2" id="t1">%s</div>' % v2 if titles else "") + '<div class="track tv1" id="v1">%s</div>' % v1 + \
         '<div class="track ta1" id="a1">%s</div>' % a1 + ('<div class="track ta2" id="a2">%s</div>' % a2 if sfx else "")
     c0 = cuts[0]
-    data = json.dumps({"cuts": cuts, "titles": titles, "sfx": sfx, "music": music, "font": font, "frames": nf, "fn": fn, "fd": fd},
+    data = json.dumps({"cuts": cuts, "titles": titles, "sfx": sfx, "music": music, "font": font, "frames": nf, "fn": fn, "fd": fd,
+                       "sections": sections, "drops": drops},
                       ensure_ascii=False).replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     name = ESC(os.path.splitext(os.path.basename(edl.get("out", film)))[0])
     sub = {"NAME": name, "STAGE": ESC(stage), "META": ESC(meta), "THUMBS": "".join(css), "LEGEND": legend, "HEADS": heads,
-           "TRACKS": tracks, "TICKS": ticks, "ROWS": rows, "TL": str(tl), "SL": str(sl), "NCUTS": str(len(cuts)),
+           "TRACKS": tracks, "DROPS": dps, "RTAB": rtab, "RPANE": rpane, "RCHIP": rchip, "TICKS": ticks, "ROWS": rows, "TL": str(tl), "SL": str(sl), "NCUTS": str(len(cuts)),
            "IT": "Cut 1 of %d" % len(cuts), "ICHIP": chip(c0), "IM": "%.2fs · %s" % (c0["nf"] / fps, tc(c0["f"])),
            "WHY": ESC(c0["why"] or "No note for this cut."), "DUR": tc(nf), "DATA": data, "POSTER": poster, "PF": '<div class="pf" id="pf">%s</div>' % ESC(pf) if pf else "", "SW": "clamp(250px,42vw,520px)" if int(s0["height"]) > int(s0["width"]) else "clamp(250px,32vw,380px)", "VIDEO": b64(proxy)}
     page = re.sub(r"__([A-Z]+)__", lambda mm: sub.get(mm.group(1), mm.group(0)), PAGE)
@@ -373,6 +560,16 @@ button.tc:hover{background:var(--panel2)}input.tc{width:128px;background:#000;bo
 .fx.rt .lb{position:absolute;left:auto;right:100%;top:0;border-radius:3px 0 0 3px}.fx.sel .lb{background:var(--accent);color:#111}.fx{background:var(--sfx);color:#fff;overflow:visible;border-left:2px solid #b6f0bf;border-radius:0 3px 3px 0}
 .fx .lb{padding:0 5px 0 4px;background:var(--sfx);border-radius:0 3px 3px 0;left:0}.fx.miss{background:repeating-linear-gradient(45deg,#6b3b3b,#6b3b3b 4px,#4b2a2a 4px,#4b2a2a 8px)}.fx.miss .lb{background:#6b3b3b}
 .mu{background:var(--mu);color:#bfe9e3}.mu svg{position:absolute;inset:0;width:100%;height:100%}.mu path{fill:var(--wave)}.mu .lb{position:sticky;background:rgba(18,40,38,.8);border-radius:3px;margin:2px 0;line-height:14px;font-size:10px}
+.hsg,.tsg{height:24px}.sg{color:#fff;opacity:.92}.sg .lb{font-size:10px;line-height:18px;text-transform:uppercase;letter-spacing:.05em}
+.dp{position:absolute;top:0;bottom:0;width:0;border-left:2px dashed #ff6b5e;z-index:5;pointer-events:none}.dp:before{content:"DROP";position:absolute;left:2px;top:30px;font-size:8px;font-weight:700;line-height:9px;color:#111;background:#ff6b5e;padding:0 3px;border-radius:0 2px 2px 0}
+.tv1 .clip.rf:after,.tv1 .clip.rw:after{content:"";position:absolute;left:0;right:0;top:0;height:5px;background:#ff5a5f}.tv1 .clip.rw:after{background:#f5d547}
+.rs,.rm{display:inline-block;padding:0 6px;border-radius:3px;font-weight:700;font-size:10px;color:#111;background:#6fcf7f;flex:none}.sFAIL .rs,.rm.sFAIL{background:#ff5a5f}.sWARN .rs,.rm.sWARN{background:#f5d547}
+.stage.rr{font-weight:600}.stage.rr.sFAIL{border-color:#ff5a5f;color:#ff8f93}.stage.rr.sWARN{border-color:#f5d547;color:#f5d547}.stage.rr.sPASS{border-color:#6fcf7f;color:#6fcf7f}
+.tabs button.sFAIL{color:#ff8f93}.tabs button.sWARN{color:#f5d547}
+#pnr{user-select:text;-webkit-user-select:text}.rsum{font-size:13px;margin-bottom:10px}.rc{border:1px solid var(--line);border-left:3px solid #f5d547;border-radius:5px;background:var(--panel2);padding:7px 9px;margin-bottom:8px}.rc.sFAIL{border-left-color:#ff5a5f}
+.rt{display:flex;gap:7px;align-items:baseline}.rt b{overflow-wrap:anywhere}.rc p{margin:4px 0 5px;color:var(--dim);overflow-wrap:anywhere}
+.ro{display:block;width:100%;text-align:left;padding:3px 6px;margin-top:3px;border:1px solid var(--line);border-radius:4px;background:var(--panel);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.ro:hover{border-color:var(--accent)}html:not(.js) .ro{cursor:default}
+#pnr details{margin-top:8px;color:var(--dim)}#pnr summary{cursor:pointer}#pnr ul{margin:4px 0;padding-left:18px}.rok{color:var(--dim)}
 .ph{position:absolute;top:0;bottom:0;width:0;border-left:1px solid var(--accent);box-shadow:1px 0 0 var(--accent);z-index:6;pointer-events:none}
 .ph:before{content:"";position:absolute;left:-7px;top:0;border:6px solid transparent;border-top:9px solid var(--accent)}.ph.snap{border-color:#fff;box-shadow:1px 0 0 #fff,0 0 6px 1px #fff}.ph.snap:before{border-top-color:#fff}
 html:not(.js) .ph{display:none}
@@ -387,15 +584,15 @@ html:not(.js) .top{grid-template-columns:minmax(0,1fr) var(--sw)}
 @media(max-width:499px){:root{--hw:44px}.bar{display:flex;justify-content:space-between}.h{padding:0;justify-content:center}.h span,#zf,#snap{display:none}.bar>div{gap:1px}.tc{font-size:14px;padding:2px 4px}}
 @media(max-width:379px){#start,#end{display:none}}
 </style><style>__THUMBS__</style></head><body>
-<header><b title="__META__">__NAME__</b><span class="stage">__STAGE__</span><span class="legend" title="Colour grade of each shot (the strip under each clip)">Grade__LEGEND__</span>
+<header><b title="__META__">__NAME__</b><span class="stage">__STAGE__</span>__RCHIP__<span class="legend" title="Colour grade of each shot (the strip under each clip)">Grade__LEGEND__</span>
 <span class="kb"><span class="hf"><u>Space</u> play · <u>←→</u> frame · <u>↑↓</u> cut · <u>J K L</u> shuttle</span><span class="nf">Click the panel to use the keyboard</span></span></header>
 <div class="top"><div class="viewer" id="vw"><video id="v" playsinline controls preload="auto"__POSTER__ src="data:video/mp4;base64,__VIDEO__"></video><div class="still" id="still"></div>
 <button class="bp" id="bp" aria-label="Play" tabindex="-1"><svg viewBox="0 0 16 16" fill="#fff"><path d="M3 1.5v13l11-6.5z"/></svg></button>
 __PF__<div class="msg" id="msg" hidden>The preview video is blocked in this panel. The timeline and notes still work; open the HTML file in a browser to watch it.</div><div class="toast" id="toast" hidden></div></div>
-<aside class="side"><div class="tabs" role="tablist"><button id="tbi" role="tab" aria-selected="true" aria-controls="pni">Inspector</button><button id="tbc" role="tab" aria-selected="false" aria-controls="pnc">Cuts · __NCUTS__</button></div>
+<aside class="side"><div class="tabs" role="tablist"><button id="tbi" role="tab" aria-selected="true" aria-controls="pni">Inspector</button><button id="tbc" role="tab" aria-selected="false" aria-controls="pnc">Cuts · __NCUTS__</button>__RTAB__</div>
 <div class="panes" id="panes"><div class="pane" id="pni" role="tabpanel"><div class="ih"><b id="it">__IT__</b><span id="ic">__ICHIP__</span><span class="im" id="im">__IM__</span><button class="go" id="gt" hidden title="Move the playhead here (or double-click the clip)">Go to</button></div>
 <p class="nl" id="nl">Why this cut</p><div class="note" id="why">__WHY__</div><div class="kv" id="kv"></div></div>
-<div class="pane" id="pnc" role="tabpanel">__ROWS__</div></div><div class="status" title="__META__">__META__</div></aside></div>
+<div class="pane" id="pnc" role="tabpanel">__ROWS__</div>__RPANE__</div><div class="status" title="__META__">__META__</div></aside></div>
 <div class="bar"><div class="bl"><button class="tc" id="tcb" title="Timecode. Click to type a time: 1200 or 12:00 = 12 s 00 frames, 12.5s = seconds, +2s / -10 = relative">00:00:00:00</button><input class="tc" id="tci" hidden aria-label="Go to timecode" spellcheck="false" autocomplete="off"><span class="sh" id="sh"></span></div>
 <div class="bc"><button class="ib" id="start" title="Go to start (Home)" aria-label="Go to start"><svg viewBox="0 0 16 16"><path d="M2 2h2v12H2zM14 2v12L5 8z"/></svg></button>
 <button class="ib" id="prev" title="Previous cut (↑)" aria-label="Previous cut"><svg viewBox="0 0 16 16"><path d="M8 2v12L1 8zM15 2v12L8 8z"/></svg></button>
@@ -408,7 +605,7 @@ __PF__<div class="msg" id="msg" hidden>The preview video is blocked in this pane
 <button class="ib" id="mute" title="Mute (M)" aria-label="Mute" aria-pressed="false"><svg class="a" viewBox="0 0 16 16"><path d="M2 6h3l4-3v10L5 10H2zM11 5a4 4 0 0 1 0 6v-1.4a2.6 2.6 0 0 0 0-3.2zM12.5 2.6a7 7 0 0 1 0 10.8l-.8-.9a5.8 5.8 0 0 0 0-9z"/></svg><svg class="b" viewBox="0 0 16 16"><path d="M2 6h3l4-3v10L5 10H2zM10.6 6l1.4 1.4L13.4 6l.9.9L12.9 8.3l1.4 1.4-.9.9L12 9.2l-1.4 1.4-.9-.9 1.4-1.4-1.4-1.4z"/></svg></button>
 <button class="ib" id="fs" title="Full screen viewer (F)" aria-label="Full screen viewer"><svg viewBox="0 0 16 16"><path d="M2 2h5v2H4v3H2zm7 0h5v5h-2V4H9zM2 9h2v3h3v2H2zm10 0h2v5H9v-2h3z"/></svg></button></div></div>
 <div class="tl"><div class="heads"><div class="zc"><button id="zo" title="Zoom out (-)" aria-label="Zoom timeline out">−</button><button id="zf" title="Fit the whole film (Shift+Z)" aria-label="Fit whole film">Fit</button><button id="zi" title="Zoom in (+). Ctrl/Alt + wheel zooms at the cursor" aria-label="Zoom timeline in">+</button></div>__HEADS__</div>
-<div class="scroll" id="sc"><div class="inner" id="in"><div class="ruler" id="ru"><div id="tk">__TICKS__</div><div class="lp" id="lp" hidden></div></div>__TRACKS__<div class="ph" id="ph"></div></div></div></div>
+<div class="scroll" id="sc"><div class="inner" id="in"><div class="ruler" id="ru"><div id="tk">__TICKS__</div><div class="lp" id="lp" hidden></div></div>__TRACKS____DROPS__<div class="ph" id="ph"></div></div></div></div>
 <div class="tip" id="tip" hidden></div>
 <script>
 (()=>{'use strict';
@@ -423,25 +620,28 @@ const vclips=[...document.querySelectorAll('#v1 .clip')],rows=[...document.query
 document.querySelectorAll('.clip[title]').forEach(e=>e.removeAttribute('title'));
 v.controls=false;v.removeAttribute('controls');
 let dead=false,vt=0,curF=-1,cur=-1,sel=null,drag=null,loop=false,loopI=0,rev=0,revT=0,raf=0,pps=0,snapOn=true,userScroll=0,expectSL=0,toastT=0;
-const SN=[...new Set([...C.map(c=>c.f),...D.titles.map(x=>x.f),...D.titles.map(x=>x.f+x.nf),...D.sfx.map(x=>x.f)])].filter(f=>f<NF).sort((a,b)=>a-b);
+const SN=[...new Set([...C.map(c=>c.f),...D.titles.map(x=>x.f),...D.titles.map(x=>x.f+x.nf),...D.sfx.map(x=>x.f),...D.drops,...D.sections.map(x=>x.f)])].filter(f=>f<NF).sort((a,b)=>a-b);
 const now=()=>dead?vt:v.currentTime,frame=()=>clamp(Math.floor(now()*FPS+1e-3),0,NF-1);
 const toast=s=>{const t=$('toast');t.textContent=s;t.hidden=false;clearTimeout(toastT);toastT=setTimeout(()=>t.hidden=true,5000)};
 
 /* inspector */
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const item=el=>{const k=el.dataset.k,i=+el.dataset.i;return{k,i,o:k==='c'?C[i]:k==='t'?D.titles[i]:k==='s'?D.sfx[i]:D.music||{}}};
+const item=el=>{const k=el.dataset.k,i=+el.dataset.i;return{k,i,o:k==='c'?C[i]:k==='t'?D.titles[i]:k==='s'?D.sfx[i]:k==='g'?D.sections[i]:D.music||{}}};
 function inspect(){const {k,i,o}=sel?item(sel):{k:'c',i:cur,o:C[cur]};let head,chip='',im,nl,note,rows;
  if(k==='c'){head=(o.gap?'Gap':'Cut')+' '+o.n+' of '+N;chip='<span class="chip'+(o.gap?' g':'')+'" style="background:'+esc(o.col)+'">'+esc(o.gap||o.kind)+'</span>';im=secs(o.nf)+' · '+tc(o.f);
   nl='Why this cut';note=o.why||'No note for this cut.';
-  rows=[['Starts',tc(o.f)],['Ends',tc(o.f+o.nf)],['Length',secs(o.nf)+' · '+o.nf+' frames'],!o.gap&&['Grade',o.kind],o.src&&['Used',(o.multi?o.label+'  ':'')+o.src],o.multi&&o.src&&['Source',o.label],o.fx&&['Effect',o.fx],o.speed!==1&&['Speed',Math.round(o.speed*100)+'%']]}
+  rows=[['Starts',tc(o.f)],['Ends',tc(o.f+o.nf)],['Length',secs(o.nf)+' · '+o.nf+' frames'],!o.gap&&['Grade',o.kind],o.src&&['Used',(o.multi?o.label+'  ':'')+o.src],o.multi&&o.src&&['Source',o.label],o.fx&&['Effect',o.fx],o.dev&&['Device',o.dev],o.speed!==1&&['Speed',Math.round(o.speed*100)+'%'],['Edit list','clips['+o.clip+']'],...o.rules.map(r=>[r.s,r.id+' '+r.t+(r.n?': '+r.n:'')])]}
+ else if(k==='g'){head='Song section';chip='<span class="chip g" style="background:'+esc(sel.style.backgroundColor||'#566072')+'">'+esc(o.label)+'</span>';im=secs(o.nf)+' · '+tc(o.f);nl='Shot length for this part of the song';note=o.band||'No band for this label.';
+  const dr=D.drops.filter(f=>f>=o.f&&f<o.f+o.nf).map(tc),nc=C.filter(c=>c.f>=o.f&&c.f<o.f+o.nf).length;rows=[['Starts',tc(o.f)],['Ends',tc(o.f+o.nf)],['Length',secs(o.nf)],o.energy!=null&&['Energy',Math.round(o.energy*100)+'%'],['Cuts in it',String(nc)],dr.length&&['Drop',dr.join(', ')]]}
  else if(k==='t'){head='Title';im=secs(o.nf)+' · '+tc(o.f);nl='Text on screen';note=o.parts.map(p=>p.txt).join('\n');
   rows=[['In',tc(o.f)],['Out',tc(o.f+o.nf)],['Length',secs(o.nf)],['Position',o.parts.map(p=>p.txt+': '+p.pos).join(', ')],D.font&&['Font',D.font],o.more.length&&['Also here',o.more.join(', ')]]}
  else if(k==='s'){head='Sound effect';im=o.len.toFixed(2)+'s · '+tc(o.f);nl='Sound';note=o.txt+(o.missing?' (file not found when this page was made; length guessed)':'');
   rows=[['File',o.file],['Starts',tc(o.f)],['Length',o.len.toFixed(2)+'s'],['Gain',Math.round(o.gain*100)+'%'],o.more.length&&['Also here',o.more.join(', ')]]}
- else{head=D.music?'Music':'Film audio';im=tc(NF);nl='Track';note=D.music?o.src:'Sound of the finished film';rows=D.music?[['Source',o.src],['Gain',Math.round(o.gain*100)+'%'],['From',(+o.start).toFixed(2)+'s into the track']]:[]}
+ else{const G=D.music&&D.music.guide;head=G?'Guide track (not in the film)':D.music?'Music':'Film audio';im=tc(NF);nl='Track';note=G?'Timing guide only: the cut follows '+o.src+', the film is delivered without it. What you hear and see on this track is speech and effects; the rest is silence until the real sound is added.':D.music?o.src:'Sound of the finished film';rows=D.music?[['Source',o.src],['Gain',Math.round(o.gain*100)+'%'],['From',(+o.start).toFixed(2)+'s into the track']]:[]}
  $('it').textContent=head;$('ic').innerHTML=chip;$('im').textContent=im;$('nl').textContent=nl;$('why').textContent=note;$('why').style.whiteSpace=k==='t'?'pre-line':'';
  $('kv').innerHTML=rows.filter(Boolean).map(r=>'<span>'+r[0]+'</span><span>'+esc(r[1])+'</span>').join('');
  $('gt').hidden=!sel||(k==='c'&&i===cur)||k==='m'}
+if($('tbr'))document.querySelectorAll('#pnr .ro').forEach(b=>b.addEventListener('click',()=>{if(!v.paused||rev)pause();seek(+b.dataset.f);const e=vclips[at(+b.dataset.f)];if(e)setSel(e)}));
 function setSel(el){if(sel===el)return;if(sel)sel.classList.remove('sel');sel=el;if(el)el.classList.add('sel');inspect()}
 function rowView(){const r=rows[cur],p=$('panes');if(!r||$('pnc').hidden)return;const a=r.offsetTop-p.offsetTop,b=a+r.offsetHeight;if(a<p.scrollTop)p.scrollTop=a;else if(b>p.scrollTop+p.clientHeight)p.scrollTop=b-p.clientHeight}
 function mark(){vclips.forEach((e,j)=>e.classList.toggle('cur',j===cur));rows.forEach((e,j)=>{e.classList.toggle('cur',j===cur);if(j===cur)e.setAttribute('aria-current','true');else e.removeAttribute('aria-current')});
@@ -535,7 +735,7 @@ inner.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.classList.cont
 let tipEl=null,tipT=0;
 function hideTip(){clearTimeout(tipT);tip.hidden=true;tipEl=null}
 const also=o=>o.more.length?'\nAlso here: '+o.more.join(', '):'';
-function tipText(el){const {k,o}=item(el);return k==='c'?(o.gap?'Gap ':'Cut ')+o.n+'  ·  '+tc(o.f)+'  ·  '+secs(o.nf)+'  ·  '+(o.gap||o.kind)+(o.why?'\n'+o.why:''):k==='t'?'Title: '+o.txt+'\n'+tc(o.f)+'  ·  '+secs(o.nf)+also(o):k==='s'?'SFX: '+o.txt+'\n'+tc(o.f)+'  ·  '+o.len.toFixed(2)+'s  ·  gain '+Math.round(o.gain*100)+'%'+also(o):(D.music?'Music: '+o.src+'\ngain '+Math.round(o.gain*100)+'%':'Film audio')}
+function tipText(el){const {k,o}=item(el);return k==='c'?(o.gap?'Gap ':'Cut ')+o.n+'  ·  '+tc(o.f)+'  ·  '+secs(o.nf)+'  ·  '+(o.gap||o.kind)+(o.why?'\n'+o.why:''):k==='t'?'Title: '+o.txt+'\n'+tc(o.f)+'  ·  '+secs(o.nf)+also(o):k==='s'?'SFX: '+o.txt+'\n'+tc(o.f)+'  ·  '+o.len.toFixed(2)+'s  ·  gain '+Math.round(o.gain*100)+'%'+also(o):k==='g'?'Song: '+o.label+'\n'+tc(o.f)+'  ·  '+secs(o.nf)+(o.band?'  ·  '+o.band:''):(D.music&&D.music.guide?'Guide track (not in the film): '+o.src:D.music?'Music: '+o.src+'\ngain '+Math.round(o.gain*100)+'%':'Film audio')}
 inner.addEventListener('pointermove',e=>{const el=e.pointerType==='mouse'&&!drag?e.target.closest('.clip'):null;if(!el){hideTip();return}
  const put=()=>{tip.style.left=clamp(e.clientX+12,4,innerWidth-tip.offsetWidth-4)+'px';const y=e.clientY-tip.offsetHeight-12;tip.style.top=(y<4?e.clientY+18:y)+'px'};
  if(el!==tipEl){hideTip();tipEl=el;tipT=setTimeout(()=>{tip.textContent=tipText(el);tip.hidden=false;put()},220)}else if(!tip.hidden)put()});
@@ -547,10 +747,10 @@ function syncMute(){$('mute').classList.toggle('alt',v.muted);$('mute').classLis
 function setLoop(){loop=!loop;loopI=at(curF);$('loop').classList.toggle('on',loop);$('loop').setAttribute('aria-pressed',loop);band()}
 function setSnap(){snapOn=!snapOn;$('snap').classList.toggle('on',snapOn);$('snap').setAttribute('aria-pressed',snapOn)}
 function full(){if(document.fullscreenElement)document.exitFullscreen();else if(vw.requestFullscreen)vw.requestFullscreen().catch(()=>toast('Full screen is not allowed in this panel.'))}
-function tab(n){[['i',$('tbi'),$('pni')],['c',$('tbc'),$('pnc')]].forEach(([k,b,p])=>{b.setAttribute('aria-selected',k===n);p.hidden=k!==n});$('panes').scrollTop=0;rowView()}
+function tab(n){[['i',$('tbi'),$('pni')],['c',$('tbc'),$('pnc')],['r',$('tbr'),$('pnr')]].forEach(([k,b,p])=>{if(!b)return;b.setAttribute('aria-selected',k===n);p.hidden=k!==n});$('panes').scrollTop=0;rowView()}
 on('play',toggle);on('bp',toggle);v.addEventListener('click',toggle);$('still').addEventListener('click',toggle);on('prev',prev);on('next',next);on('start',()=>seek(0));on('end',()=>seek(NF-1));
 on('loop',setLoop);on('snap',setSnap);on('mute',()=>{v.muted=!v.muted;syncMute()});on('fs',full);if(!document.fullscreenEnabled)$('fs').hidden=true;
-on('zi',()=>zoomBy(1.6));on('zo',()=>zoomBy(1/1.6));on('zf',()=>zoom(0));on('tbi',()=>tab('i'));on('tbc',()=>tab('c'));
+on('zi',()=>zoomBy(1.6));on('zo',()=>zoomBy(1/1.6));on('zf',()=>zoom(0));on('tbi',()=>tab('i'));on('tbc',()=>tab('c'));if($('tbr'))on('tbr',()=>tab('r'));
 on('gt',()=>{if(sel)jump(sel)});rows.forEach(r=>r.addEventListener('click',()=>{if(!v.paused||rev)pause();seek(C[+r.dataset.i].f)}));
 
 /* type a timecode */

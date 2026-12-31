@@ -297,6 +297,9 @@ def main():
     print(f"cuts: {len(rows)}; median offset {med(before) * 1000:.0f} ms, {within} within 40 ms"
           + (f"; after snapping {changed}: median {med(after) * 1000:.0f} ms, {sum(1 for x in after if x <= 0.04)} within 40 ms"
              if changed else ""))
+    print("note: the drop cut (and the impact on it) follows the drop time from sections.py, not this grid. The two "
+          "are measured in different ways and were seen 40 ms apart on one track: an offset of a frame or two on "
+          "that row is expected. Leave the drop cut where sections.py puts it and do not mark it \"snap\"")
     if look:
         print("moved cuts: look at the frames each one newly shows before keeping the edit")
         for x in look:

@@ -5,8 +5,16 @@ Normally render.py calls this itself (EDL "captions": {"words": {"clip.mov": "cl
 from source time to the timeline through each clip's in / speed, grouped into short phrases, and the word being
 spoken is drawn in the title colour. Only clips with nat > 0 are captioned: no sound, no caption.
 
-words.json: AssemblyAI transcript JSON ({"words": [{"text", "start", "end"}]}, times in milliseconds) or a bare list.
-Times in seconds are accepted too: the unit is read from the file (see load_words).
+words.json, any of:
+  {"words": [{"text": "hello", "start": 1200, "end": 1480}, ...]}   AssemblyAI transcript, times in milliseconds
+  {"utterances": [{"words": [...]}, ...]}                           AssemblyAI with speaker_labels (flattened here)
+  [{"text": "hello", "start": 1.2, "end": 1.48}, ...]               typed by hand, times in SECONDS of the source
+Phrases: up to max_words words; a new phrase starts after a pause of more than 0.3 s, after . ! or ?, when the
+speaker changes (a "speaker" on the words, as AssemblyAI gives with speaker_labels, or typed by hand:
+{"text": "yeah", "start": 14.2, "end": 14.5, "speaker": "B"}), and at any word marked "break": true (use it in a
+hand-typed file to force a new line, for example at an answer that follows without a pause).
+Times are source-file time. The unit is read from the file (see load_words): keep hand-made files in seconds with
+decimals. For one short line, type the list yourself from the waveform or by ear; no service is needed.
 """
 import json, re, sys
 
@@ -16,7 +24,19 @@ def load_words(j, dur=None):
     Read as milliseconds when the file says so (AssemblyAI's "audio_duration" is in seconds and the words run past
     it), when the words run past the clip (dur, seconds), when every time is a whole number, or when the last
     word ends after 1000. Words already loaded are passed through."""
-    ws = j.get("words", []) if isinstance(j, dict) else j
+    ws = j.get("words") if isinstance(j, dict) else j
+    if isinstance(j, dict) and not ws:
+        # speaker_labels transcripts can carry the words per utterance only
+        ut = j.get("utterances")
+        if isinstance(ut, list) and any(isinstance(u, dict) and u.get("words") for u in ut):
+            ws = [dict(w, speaker=w.get("speaker", u.get("speaker"))) if isinstance(w, dict) else w
+                  for u in ut if isinstance(u, dict) for w in (u.get("words") or [])]
+        elif "words" not in j:
+            raise ValueError("no \"words\" list and no \"utterances\" with words in the file (keys: "
+                             + ", ".join(sorted(map(str, j))[:8]) + "). Expected {\"words\": [{\"text\", \"start\", "
+                             "\"end\"}]} or a bare list of such words")
+        else:
+            ws = []
     if not isinstance(ws, list):
         raise ValueError("\"words\" must be a list of {\"text\", \"start\", \"end\"}")
     if ws and isinstance(ws[0], dict) and ws[0].get("_s"):
@@ -26,7 +46,8 @@ def load_words(j, dur=None):
         if not isinstance(w, dict) or "start" not in w or "end" not in w:
             raise ValueError(f"a word without \"start\"/\"end\": {json.dumps(w)[:60]}")
         if str(w.get("text", "")).strip():
-            out.append({"text": str(w["text"]).strip(), "start": float(w["start"]), "end": float(w["end"]), "_s": True})
+            out.append({"text": str(w["text"]).strip(), "start": float(w["start"]), "end": float(w["end"]), "_s": True,
+                        "speaker": w.get("speaker"), "break": bool(w.get("break"))})
     if out:
         last = max(w["end"] for w in out)
         limit = j.get("audio_duration") if isinstance(j, dict) else None
@@ -39,20 +60,24 @@ def load_words(j, dur=None):
     return out
 
 
-def phrases(words_by_src, segs, max_words=3, gap=0.6):
-    """[(start, end, [(word, t0, t1)])] on the timeline."""
+def phrases(words_by_src, segs, max_words=3, gap=0.3):
+    """[(start, end, [(word, t0, t1)])] on the timeline. A phrase never runs across a pause longer than `gap`
+    seconds, a change of speaker, the end of a sentence or a word marked "break"."""
     out = []
     for s in segs:
-        cur = []
+        cur, who = [], None
         for w in words_by_src.get(s["src"], []):
             mid = (w["start"] + w["end"]) / 2
             if not s["in"] <= mid < s["out"]:
                 continue
             t0 = max(s["start"] + (w["start"] - s["in"]) / s["speed"], s["start"])
             t1 = min(s["start"] + (w["end"] - s["in"]) / s["speed"], s["end"])
-            if cur and (len(cur) >= max_words or t0 - cur[-1][2] > gap or re.search(r"[.!?]$", cur[-1][0])):
+            sp = w.get("speaker")
+            if cur and (len(cur) >= max_words or t0 - cur[-1][2] > gap or re.search(r"[.!?]$", cur[-1][0])
+                        or w.get("break") or sp != who):   # labelling only the reply is enough
                 out.append(cur)
                 cur = []
+            who = sp
             cur.append((w["text"], t0, max(t1, t0 + 0.05)))
         if cur:
             out.append(cur)
@@ -104,8 +129,11 @@ def build_ass(words_by_src, segs, w, h, family, size, y, hi_rgb, max_words=3, me
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or sys.argv[1] in ("-h", "--help"):
-        sys.exit(__doc__)
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print(__doc__)
+        sys.exit(0)
+    if len(sys.argv) < 3:
+        sys.exit(__doc__.split("\n\n")[0])
     import os
     try:
         edl = json.load(open(sys.argv[1]))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""qc.py <film.mp4> [--lufs -14] [--tp -1] [--draft] : delivery checks on the ENCODED file, before Joe sees it.
+"""qc.py <film.mp4> [--lufs -14] [--tp -1] [--draft] [--guide] : delivery checks on the ENCODED file, before Joe sees it.
 
 One line per check, PASS / FAIL / NOTE, exit 1 on any FAIL. Checks what a file can show:
   loudness     integrated loudness within 0.5 LU of the target (ebur128)
@@ -12,6 +12,12 @@ One line per check, PASS / FAIL / NOTE, exit 1 on any FAIL. Checks what a file c
 NOT checked here (look at the contact sheet and listen): faces readable at phone size, titles inside the safe
 area, captions not clipped, speech clear over the music, effects landing where they were meant.
 --draft skips the resolution check (a draft is half size and never delivered).
+  silence      stretches of 1 s or more with nothing to hear (under -60 dB), with their times
+--guide is for a film cut to a guide track and handed over without it ("guide": true in the edit list's "music").
+Such a file is a PICTURE LOCK for Joe to add sound to, not a finished film, and the silence line says so. What
+does sound (speech, effects) is judged on its own: within 1 LU of the target, measured with silence gated out;
+a film with no sound at all gets a NOTE. Every other check stands.
+Without --guide a silent or near-silent film FAILS the loudness check and silence is a NOTE to explain.
 """
 import json, re, subprocess, sys
 
@@ -20,7 +26,19 @@ def run(cmd):
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
+def need_ffmpeg(tool):
+    """Stop with one plain line when ffmpeg or ffprobe is not installed."""
+    import shutil
+    miss = [x for x in ("ffmpeg", "ffprobe") if not shutil.which(x)]
+    if miss:
+        sys.exit(f"qc.py: {' and '.join(miss)} not found on PATH. Install ffmpeg (apt-get install ffmpeg, or "
+                 "brew install ffmpeg); every script in this skill needs it")
+
 def main():
+    if any(x in ("-h", "--help") for x in sys.argv[1:]):
+        print(__doc__)
+        return 0
+    need_ffmpeg("qc.py")
     a = [x for x in sys.argv[1:] if not x.startswith("--")]
     def opt(n, d):
         return float(sys.argv[sys.argv.index(n) + 1]) if n in sys.argv else d
@@ -66,7 +84,27 @@ def main():
         I = float(re.search(r"I:\s+(-?[\d.]+) LUFS", tail).group(1))
         tp = float(re.search(r"Peak:\s+(-?[\d.]+|-inf) dBFS", tail).group(1).replace("-inf", "-99"))
         lra = float(re.search(r"LRA:\s+(-?[\d.]+) LU", tail).group(1))
-        say(abs(I - target) <= 0.5, "loudness", f"{I:.1f} LUFS (target {target:g} +-0.5), range {lra:.1f} LU")
+        sd = run(["ffmpeg", "-hide_banner", "-nostdin", "-i", f, "-vn", "-af", "silencedetect=noise=-60dB:d=1", "-f",
+                  "null", "-"]).stderr
+        st = [float(x) for x in re.findall(r"silence_start: (-?[\d.]+)", sd)]
+        en = [float(x) for x in re.findall(r"silence_end: (-?[\d.]+)", sd)] + [vd]
+        sil = [(max(a_, 0), b_) for a_, b_ in zip(st, en) if b_ - max(a_, 0) >= 1]
+        tot = sum(b_ - a_ for a_, b_ in sil)
+        spans = ", ".join(f"{a_:.1f}-{b_:.1f}" for a_, b_ in sil[:6]) + (" ..." if len(sil) > 6 else "")
+        if "--guide" in sys.argv:
+            if I > -69:
+                say(abs(I - target) <= 1.0, "loudness", f"{I:.1f} LUFS for what sounds (speech and effects; silence is "
+                    f"gated out; target {target:g} +-1)")
+            else:
+                say(None, "loudness", "silent: nothing to level")
+            say(None, "silence", f"{tot:.1f} s of {vd:.1f} s" + (f" ({spans})" if sil else "") + ": guide track left "
+                "out. This is a PICTURE LOCK for Joe to add sound to, not a finished film: say so when you send it")
+        else:
+            if tot >= 1:
+                say(None, "silence", f"{tot:.1f} s of {vd:.1f} s ({spans}): meant? A film cut to a guide track is "
+                    "checked with --guide")
+            say(abs(I - target) <= 0.5, "loudness", f"{I:.1f} LUFS (target {target:g} +-0.5), range {lra:.1f} LU"
+                + (". Silent on purpose (guide track left out)? Run with --guide" if I < -40 else ""))
         say(tp <= ceil + 0.05, "true peak", f"{tp:.1f} dBTP (ceiling {ceil:g})")
         pk = run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time,duration_time",
                   "-of", "csv=p=0", f]).stdout.split()

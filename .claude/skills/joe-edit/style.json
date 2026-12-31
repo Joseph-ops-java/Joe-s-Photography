@@ -22,10 +22,6 @@
       "note": "fixed 1920x1080, frame rate of the footage"
     },
     "lufs": -14,
-    "length_s": [
-      30,
-      75
-    ],
     "native": {
       "fps": "source",
       "crf": 16,
@@ -135,7 +131,13 @@
       "denoise": "4:4:6:6",
       "sharpen": 0,
       "deband": true,
-      "face_target": 112,
+      "face_target": 128,
+      "halation": {
+        "threshold": 0.55,
+        "opacity": 0.4
+      },
+      "grain": 4,
+      "vignette": 0.2,
       "for": "dark venue, coloured practical light"
     },
     "room": {
@@ -147,6 +149,12 @@
       "sharpen": 0.35,
       "deband": false,
       "face_target": 120,
+      "halation": {
+        "threshold": 0.8,
+        "opacity": 0.2
+      },
+      "grain": 4,
+      "vignette": 0.2,
       "for": "lit interiors, pre-drinks, games night"
     },
     "street": {
@@ -157,15 +165,26 @@
       "denoise": "2:2:4:4",
       "sharpen": 0.35,
       "deband": false,
-      "face_target": 115,
+      "face_target": 132,
+      "halation": {
+        "threshold": 0.7,
+        "opacity": 0.28
+      },
+      "grain": 4,
+      "vignette": 0.2,
       "for": "night exteriors under sodium/LED"
     },
     "none": {}
   },
-  "looks_note": "Order in render.py: source -> BT.709 -> denoise -> black point -> face lift (hue-preserving mid-tone curve, black pinned) -> LUT -> black trim + soft highlight ceiling (245/255) -> saturation -> sharpen (clean clips only) -> deband. \"strength\" is the share of the LUT in the mix (0.5 = half LUT, half ungraded). The Neon and Night folders of the pack map the bottom 6% of the range to black and darken dark skin; these three were picked from all 2,278 for keeping faces up without adding crush. Strengths were chosen on Joe's finished exports, not camera originals: judge them again on the first raw shoot. Alternatives that tested close: club 'Retro Tone LUTs/Retro 80s/Retro 80s 16 - Purple Retro.cube', room 'Luxury Lifestyle LUTs/Luxury Life/Luxury Life 04 - Modern Luxury.cube'.",
+  "looks_note": "Order in render.py: source -> BT.709 -> denoise -> black point -> face lift (hue-preserving mid-tone curve, black pinned) -> LUT -> halation -> black trim + soft highlight ceiling (245/255) -> saturation -> sharpen (clean clips only) -> deband -> grain -> vignette. \"strength\" is the share of the LUT in the mix (0.5 = half LUT, half ungraded). \"halation\" {threshold, opacity; optional sigma, tint}: a warm glow screened over what is brighter than the threshold (0-1, per channel); opacity 0 switches it off. Keep the room values on lit interiors or white walls glow orange. \"grain\": luma noise strength 0-6, new on every frame (4 is about 1.2 levels; 6 raises the bitrate by two thirds). \"vignette\": lens angle in radians, 0 = off (0.2 darkens the corners by about 8%; 0.314 was tried and cost off-centre faces 5-8 levels and dulled lights near the edge; split and grid cells get none). The Neon and Night folders of the pack map the bottom 6% of the range to black and darken dark skin; these three were picked from all 2,278 for keeping faces up without adding crush. Strengths were chosen on Joe's finished exports, not camera originals: judge them again on the first raw shoot. Alternatives that tested close: club 'Retro Tone LUTs/Retro 80s/Retro 80s 16 - Purple Retro.cube', room 'Luxury Lifestyle LUTs/Luxury Life/Luxury Life 04 - Modern Luxury.cube'.",
   "looks_provisional": "PROVISIONAL until checked on a real raw shoot. Every LUT, strength and face_target here was tuned on film/*.mp4, which are Joe's finished exports: they already carry his matte grade (darkest 1% of luma at 26-29 on aftrs, 36-39 on the bus-station film, where a camera original sits near 0-16) and burned-in titles. The per-clip black point and face exposure run before the LUT so the look sees a similar input from any source, but that has only been simulated. On the first raw shoot, before trusting a look: take about 10 clips per scene type (club, room, street), give each a face box (scripts/selects.py prints one), render them with the look and with \"look\": \"none\", and compare face brightness, the black level and the share of clipped pixels; then set strength and face_target here and delete this note. Tell Joe the first raw grade is a first pass.",
   "grade": {
     "noisy_above": 1.0,
-    "note": "Per clip: sources are converted to BT.709 first. Black point: the darkest 0.5% of the picture is pulled toward 10/255 (by at most 16%, never raised). With a \"face\" box the clip gets a mid-tone lift so the face (brightest channel, measured on the frame of five where the box is brightest, so a face that drifts out of the box does not over-lift the shot) reaches the look's face_target; the lift is a curve that leaves the bottom 2% untouched, blends in up to 12%, and scales R, G and B together (hue and saturation kept, no saturation compensation needed); applied at 75%, equivalent gamma range 0.625-1, it only brightens. After the LUT a final step trims black again (the LUT and the lift can raise it: the trim is measured by running the clip's sampled pixels through the same LUT, at most 12%) and rolls highlights off from 80% to a ceiling of 245/255. Clips sharing a \"scene\" share one lift: use it for shots in the same room and light, not for a whole venue. Without a face box only the black point and the ceiling act, which makes a matte export darker. Clips measured noisy (flat-area residual above noisy_above) or lifted below gamma 0.75 get the strong denoise, no sharpen and deband. After every render the film is read back: darkest 1%, brightest 1% and face median per clip, with warnings above 20 (milky), above 250 (clipped) and for faces under 40 or within 8 of black."
+    "note": "Per clip: sources are converted to BT.709 first. Black point: the darkest 0.5% of the picture is pulled toward black_target (8/255) (by at most 16%, never raised). With a \"face\" box the clip gets a mid-tone lift so the face (brightest channel, measured on the frame of five where the box is brightest, so a face that drifts out of the box does not over-lift the shot) reaches the look's face_target; the lift is a curve that leaves the bottom 2% untouched, blends in up to 12%, and scales R, G and B together (hue and saturation kept, no saturation compensation needed); applied at 75%, equivalent gamma range 0.625-1, it only brightens. The target applies in full to a face at or under lift_full_below (source luma 60); from there it fades, and a face at lift_none_above (75) or more is only brought back to its source level after the black point (reaching for the target from a face at 77 washed out a night street shot). After the LUT and the halation a final step trims black again (the LUT and the lift can raise it: the trim is measured by running the clip's sampled pixels through the same LUT, at most 12%) and rolls highlights off from 80% to a ceiling of 245/255. Clips sharing a \"scene\" share one lift: use it for shots in the same room and light, not for a whole venue. The size of a scene's lift comes from the median face of its clips' boxes, so one clip's box changes its own picture only through that median. Two things are the clip's own: (1) when its face is darker than a frame that is already bright (frame median over 90 and 15 above the face) the lift is applied through a soft window on its face box and at a quarter strength elsewhere, so a lit room is not washed out; (2) when its face sits so close to the frame's black that the black point takes more than the lift returns, the black point and trim are eased until the face is no darker than in the source, or no darker than face_keep (50) when the source face was brighter than that (the render warns: that shot's black stays raised). Without a face box only the black point and the ceiling act, which makes a matte export darker. Clips measured noisy (flat-area residual above noisy_above) or lifted below gamma 0.75 get the strong denoise, no sharpen and deband. After every render the film is read back: darkest 1%, brightest 1% and face median per clip, with warnings above 20 (milky), above 250 (clipped) and for faces under 40 or within 8 of black.",
+    "black_target": 8,
+    "lift_full_below": 60,
+    "lift_none_above": 75,
+    "face_keep": 50,
+    "compared": "Measured on 16 stills from film/*.mp4 (9 club, 5 room, 2 street; finished exports, so indicative). Mean darkest 1% / face median, club: old engine 13/66, hand recipe (fixed curves, no face box) 16/70, this grade 9/70. Room: 22/60, 15/48, 18/57. Street: 16/67, 30/80, 12/69. Faces under 40: 5 of 16 in all three (they start at 9-28). Taken from the recipe: halation, grain, a lighter vignette, a lower black target, higher club and street face targets. Left out: its fixed tone curve (blacks of a matte source stayed at 22-30, a hooded face in a lit room stayed at 40 where the face lift gives 74) and its red/blue split of 2-3 levels (no visible or measured change: the grade keeps the venue's two hues, it does not make them). Known cost of the face lift: a dark face in a bright room lifts dark clothes with it (darkest 1% at 54 on one still, where burned-in black title text also hid the real black point). The vignette costs an off-centre face 3-4 levels. Grain of 4 survives the master encode at about 0.4 levels on a flat area and not at all in a draft."
   }
 }

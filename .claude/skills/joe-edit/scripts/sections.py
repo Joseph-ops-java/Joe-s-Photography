@@ -78,7 +78,10 @@ import math
 import subprocess
 import sys
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    sys.exit("sections.py: needs numpy (python3 -m pip install numpy)")
 
 SR, HOP, WIN = 22050, 512, 2048
 FPS = SR / HOP
@@ -701,11 +704,20 @@ def text_plot(res, width=100):
     return "\n".join(rows)
 
 
+def need_ffmpeg(tool):
+    """Stop with one plain line when ffmpeg or ffprobe is not installed."""
+    import shutil
+    miss = [x for x in ("ffmpeg", "ffprobe") if not shutil.which(x)]
+    if miss:
+        sys.exit(f"{tool}: {' and '.join(miss)} not found on PATH. Install ffmpeg (apt-get install ffmpeg, or "
+                 "brew install ffmpeg); every script in this skill needs it")
+
 def main(argv):
     args = argv[1:]
     if not args or args[0] in ("-h", "--help"):
         sys.stderr.write(__doc__)
         sys.exit(0 if args else 2)
+    need_ffmpeg("sections.py")
     src, out_path, drop_bars, plot = None, None, 2, False
     i = 0
     while i < len(args):

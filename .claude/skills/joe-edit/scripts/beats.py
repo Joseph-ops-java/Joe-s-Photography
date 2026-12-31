@@ -24,7 +24,10 @@ This script owns tempo and the beat grid (snap.py and the EDL "beat" read it). S
 from sections.py, whose own bpm is coarse and can read at 2/3: on Joe's four films this grid passes within 10 ms of
 the sections.py drop on two, 52 ms on one, and exactly half a beat off on the fourth (a drop on the off-beat)."""
 import json, subprocess, sys
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    sys.exit("beats.py: needs numpy (python3 -m pip install numpy)")
 
 SR, HOP, WIN = 22050, 256, 1024
 FPS = SR / HOP
@@ -95,6 +98,14 @@ def fail(msg):
     sys.exit(2)
 
 
+def need_ffmpeg(tool):
+    """Stop with one plain line when ffmpeg or ffprobe is not installed."""
+    import shutil
+    miss = [x for x in ("ffmpeg", "ffprobe") if not shutil.which(x)]
+    if miss:
+        sys.exit(f"beats.py: {' and '.join(miss)} not found on PATH. Install ffmpeg (apt-get install ffmpeg, or "
+                 "brew install ffmpeg); every script in this skill needs it")
+
 def main():
     import argparse
     ap = argparse.ArgumentParser(
@@ -106,6 +117,7 @@ def main():
     ap.add_argument("--dur", type=float, default=None, metavar="D", help="analyse only D seconds (default: to the end)")
     ap.add_argument("--json", metavar="FILE", help="write the JSON to FILE and print a one-line summary instead")
     a = ap.parse_args()
+    need_ffmpeg("beats.py")
     src, start, dur = a.src, a.start, a.dur
     if start < 0 or (dur is not None and dur <= 0):
         fail("--start must be 0 or more and --dur above 0")

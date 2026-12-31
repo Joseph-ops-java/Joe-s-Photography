@@ -6,11 +6,33 @@
   2. sync    a flash frame with a click, played at 1x, 0.5x and 2x with its own sound: the click must sit on
              the flash (the time-stretch once made the sound lead by 50-170 ms)
   3. length  picture and sound of each test film are the same length
+  4. grade   the look's texture keys act and stay inside the limits: grain still moves a flat area in the master,
+             the vignette darkens the corners, halation brightens the surround of a light, nothing passes 250, and
+             all three switch off through an edit's "looks" override (rendered without a LUT)
+  5. plan    a burst, a black-frame strobe run and the sign-off card get exactly the frames the edit list names
+  6. flashes flashes.py finds the one blown-out frame of the sync source
+  7. review  review.py builds its page from that edit with and without --sections / --rules (rules_check.py --json)
+  8. faces   a dark face in a bright room is lifted around the face only (a dark patch far from it rises less),
+             and a face a few levels above a matte black does not come out darker than it went in
+  9. cuts    cuts.py finds two hard cuts between dark shots; selects.py --cuts stores them
+ 10. rules   a slowed 2-6 s clip counts as the slow passage; a "hole:" black before the drop passes
+ 11. paths   a relative "out" and "sfx_dir" resolve beside the edit list from another working directory;
+             misspelt look keys are refused; nat on a ramped clip warns at --check
+ 12. sound   "guide": true leaves the music out (qc.py --guide passes, plain qc.py fails on loudness);
+             captions read an utterances-only transcript and a hand-typed word list
+ 13. fixes   a guide film with a spoken clip is levelled to -14 on its own and called a picture lock; a draft is
+             written as <name>.draft.mp4 (checked on every draft above); a face already bright is not lifted to
+             the target; caption phrases break at a pause, a new speaker and "break"; probe.sh --dense tiles
+             show the frame at their label; cuts.py --plan matches a film to its edit list; title "y",
+             "face": false, "subs_in_picture" and the mixed 50/60 fps advice pass --check
 
-Run it after any change to render.py: `python3 scripts/selftest.py`. Exit 0 = all passed. Takes about a minute.
+Run it after any change to a script: `python3 scripts/selftest.py`. Exit 0 = all passed. Takes under a minute.
 --keep leaves the work folder (printed) for inspection."""
-import json, os, shutil, subprocess, sys, tempfile
-import numpy as np
+import json, os, re, shutil, subprocess, sys, tempfile
+try:
+    import numpy as np
+except ImportError:
+    sys.exit("selftest.py: needs numpy (python3 -m pip install numpy)")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 R = os.path.join(HERE, "render.py")
@@ -54,12 +76,55 @@ def make_sync(path, at=2.0, dur=5.0):
     os.remove(wav)
 
 
-def render(edl, name, work, env):
+def make_texture(path, dur=1.0):
+    """Mid-grey picture with a black block bottom left and a white block in the centre (a 'light')."""
+    f = np.full((H, W), 90, np.uint8)
+    f[H - 120:, :160] = 16
+    f[H // 2 - 60:H // 2 + 60, W // 2 - 60:W // 2 + 60] = 235
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{W}x{H}", "-r", str(FPS),
+                          "-i", "-", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-shortest", "-c:v", "libx264",
+                          "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", path],
+                         stdin=subprocess.PIPE)
+    for _ in range(int(dur * FPS)):
+        p.stdin.write(f.tobytes())
+    p.stdin.close()
+    p.wait()
+
+
+def make_frames(path, frames):
+    """A clip from a list of grey frames (H x W uint8, limited-range luma), with silent sound."""
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{W}x{H}", "-r", str(FPS),
+                          "-i", "-", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-shortest", "-c:v", "libx264",
+                          "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", path],
+                         stdin=subprocess.PIPE)
+    for f in frames:
+        p.stdin.write(f.tobytes())
+    p.stdin.close()
+    p.wait()
+
+
+def read_full(film, lo=5, hi=25):
+    """Frames lo..hi of a film as full-range luma (0-255), averaged."""
+    raw = run(["ffmpeg", "-v", "error", "-i", film, "-vf", "scale=in_range=tv:out_range=pc,format=gray", "-f", "rawvideo", "-"]).stdout
+    h = len(raw) // (W * H)
+    return np.frombuffer(raw[:h * W * H], np.uint8).reshape(h, H, W).astype(float)[lo:hi].mean(0) if h else None
+
+
+LOG = {}                 # name -> what render.py printed
+
+
+def render(edl, name, work, env, flags=("--draft",)):
     path = os.path.join(work, name + ".json")
     json.dump(edl, open(path, "w"))
-    r = run([sys.executable, R, path, "--draft", "--no-cache"], text=True, env=env)
+    r = run([sys.executable, R, path, "--no-cache", *flags], text=True, env=env)
+    if "--draft" in flags:                               # a draft is written as <name>.draft.mp4, never as "out"
+        d = os.path.splitext(edl["out"])[0] + ".draft.mp4"
+        if r.returncode or not os.path.exists(d) or os.path.exists(edl["out"]):
+            return None, "no <name>.draft.mp4, or a draft under the deliverable's name: " + (r.stderr or r.stdout)[-500:]
+        os.replace(d, edl["out"])
     if r.returncode or not os.path.exists(edl["out"]):
         return None, (r.stderr or r.stdout)[-600:]
+    LOG[name] = r.stdout
     return path, ""
 
 
@@ -71,11 +136,20 @@ def lengths(film):
     return out
 
 
+def need_ffmpeg(tool):
+    """Stop with one plain line when ffmpeg or ffprobe is not installed."""
+    import shutil
+    miss = [x for x in ("ffmpeg", "ffprobe") if not shutil.which(x)]
+    if miss:
+        sys.exit(f"{tool}: {' and '.join(miss)} not found on PATH. Install ffmpeg (apt-get install ffmpeg, or "
+                 "brew install ffmpeg); every script in this skill needs it")
+
 def main():
     keep = "--keep" in sys.argv
     if any(a in ("-h", "--help") for a in sys.argv[1:]):
         print(__doc__)
         return 0
+    need_ffmpeg("selftest.py")
     work = tempfile.mkdtemp(prefix="joe-selftest-")
     env = dict(os.environ, JOE_CACHE=os.path.join(work, "cache"), TMPDIR=work)
     fails = []
@@ -141,6 +215,313 @@ def main():
             check(abs(ta - want) <= lim, f"sync {s_}x: click on the flash (limit {lim * 1000:.0f} ms)", f"{(ta - want) * 1000:+.1f} ms")
         ln = lengths(edl["out"])
         check(abs(ln["v"] - ln["a"]) <= 0.5 / FPS + 0.022, "sync: picture and sound the same length", f"{ln['v']:.3f} / {ln['a']:.3f} s")
+
+    # ---- 4. grade texture. A full render, because the draft encode smooths the grain away; --no-luts so that no
+    #         LUT pack is needed
+    tex = os.path.join(work, "tex50.mov")
+    make_texture(tex)
+    off = {"club": {"grain": 0, "vignette": 0, "halation": {"opacity": 0}}}
+    got = {}
+    for name, looks in (("tex_on", {}), ("tex_off", off)):
+        edl = {"out": os.path.join(work, name + ".mp4"), "look": "club", "looks": looks, "fps": FPS, "size": [W, H],
+               "clips": [{"src": tex, "in": 0, "out": 0.6}]}
+        path, err = render(edl, name, work, env, flags=("--no-luts",))
+        if not path:
+            check(False, f"grade: {name} renders", err)
+            continue
+        raw = run(["ffmpeg", "-v", "error", "-i", edl["out"], "-vf", "scale=in_range=tv:out_range=pc,format=gray", "-f", "rawvideo", "-"]).stdout
+        got[name] = np.frombuffer(raw, np.uint8).reshape(-1, H, W).astype(float)[5:25]
+    if len(got) == 2:
+        on, of = got["tex_on"], got["tex_off"]
+        hh, ww = on.shape[1:]
+        flat = (slice(None), slice(hh // 2 - 40, hh // 2 + 40), slice(ww // 8, ww // 8 + 80))      # background, far from the light
+        g_on, g_of = float(on[flat].std(0).mean()), float(of[flat].std(0).mean())
+        check(g_on > g_of + 0.15, "grade: grain survives the master encode on a flat area, and switches off", f"frame-to-frame {g_on:.2f} against {g_of:.2f} levels")
+        corner = (slice(None), slice(8, 48), slice(8, 88))
+        v_on, v_of = float(on[corner].mean() / on[flat].mean()), float(of[corner].mean() / of[flat].mean())
+        check(v_on < v_of - 0.02, "grade: the vignette darkens the corners, and switches off", f"corner/middle {v_on:.3f} against {v_of:.3f}")
+        near = (slice(None), slice(hh // 2 - 20, hh // 2 + 20), slice(ww // 2 + 63, ww // 2 + 73))  # just outside the light
+        h_on, h_of = float(on[near].mean()), float(of[near].mean())
+        check(h_on > h_of + 2, "grade: halation glows around a light, and switches off", f"{h_on:.1f} against {h_of:.1f}")
+        check(on.max() <= 250 and of.max() <= 250, "grade: nothing above 250", f"max {on.max():.0f} / {of.max():.0f}")
+
+    # ---- 5. burst, strobe run and sign-off in the plan
+    edl = {"out": os.path.join(work, "dev.mp4"), "look": "none", "fps": FPS, "size": [W, H], "clips": [
+        {"src": cnt, "in": 0.0, "out": 0.4},
+        {"burst": [{"src": cnt, "in": 0.5}, {"src": cnt, "in": 1.0}, {"src": cnt, "in": 1.5}], "frames": 4, "why": "burst: test"},
+        {"src": cnt, "in": 0.6, "out": 0.76, "why": "strobe: picture"}, {"black": 0.06, "why": "strobe: black"},
+        {"src": cnt, "in": 0.8, "out": 0.96, "why": "strobe: picture"}, {"black": 0.06, "why": "strobe: black"},
+        {"src": cnt, "in": 1.0, "out": 2.0, "why": "after"},
+        {"black": 1.0, "signoff": "JOE SAW THIS", "why": "endcard: sign-off"}]}
+    dev = os.path.join(work, "dev.json")
+    json.dump(edl, open(dev, "w"))
+    r = run([sys.executable, R, dev, "--plan"], text=True, env=env)
+    try:
+        segs = json.loads(r.stdout)["segments"]
+        fr_ = [s_["frames"] for s_ in segs]
+        check(fr_ == [20, 4, 4, 4, 8, 3, 8, 3, 50, 50], "plan: burst, strobe and sign-off frames", str(fr_))
+    except (ValueError, KeyError):
+        check(False, "plan: burst, strobe and sign-off frames", (r.stderr or r.stdout)[-300:])
+        segs = None
+
+    # ---- 6. flashes.py
+    fj = os.path.join(work, "flashes.json")
+    r = run([sys.executable, os.path.join(HERE, "flashes.py"), syn, "--json", fj], text=True)
+    try:
+        fl = json.load(open(fj))
+        check(r.returncode == 0 and len(fl) == 1 and abs(fl[0]["in"] - 2.0) < 0.011 and fl[0]["edl"]["look"] == "none",
+              "flashes: the blown-out frame is found", f"{len(fl)} run(s)" + (f", first at {fl[0]['in']} s" if fl else ""))
+    except (OSError, ValueError):
+        check(False, "flashes: the blown-out frame is found", (r.stderr or r.stdout)[-300:])
+
+    # ---- 7. review page with and without sections and rules
+    path, err = render(edl, "dev", work, env)
+    if not path:
+        check(False, "review: test film renders", err)
+    else:
+        sec = os.path.join(work, "sec.json")
+        json.dump({"sections": [{"start": 0, "end": 0.4, "label": "build", "energy": 0.4, "shot_s": [1, 2]},
+                                {"start": 0.4, "end": 3.0, "label": "groove", "energy": 0.9, "shot_s": [0.5, 1.5]}],
+                   "drops": [0.4]}, open(sec, "w"))
+        rj = os.path.join(work, "rules.json")
+        r = run([sys.executable, os.path.join(HERE, "rules_check.py"), dev, "--sections", sec, "--json"], text=True)
+        open(rj, "w").write(r.stdout)
+        check(r.returncode in (0, 1) and r.stdout.startswith("{"), "review: rules_check.py --json runs", (r.stderr or "")[-200:])
+        full, plain = os.path.join(work, "full.html"), os.path.join(work, "plain.html")
+        a = run([sys.executable, os.path.join(HERE, "review.py"), dev, edl["out"], full, "--sections", sec, "--rules", rj], text=True)
+        b = run([sys.executable, os.path.join(HERE, "review.py"), dev, edl["out"], plain], text=True)
+        hf = open(full, encoding="utf-8").read() if os.path.exists(full) else ""
+        hp = open(plain, encoding="utf-8").read() if os.path.exists(plain) else ""
+        check(a.returncode == 0 and 'id="tbr"' in hf and 'class="clip sg"' in hf and 'class="dp"' in hf and hf.count('data-k="c"') == 10,
+              "review: page with --sections and --rules (10 cuts, song track, drop marker, rules tab)", (a.stderr or "")[-300:])
+        check(b.returncode == 0 and 'id="tbr"' not in hp and 'class="clip sg"' not in hp and hp.count('data-k="c"') == 10,
+              "review: page without them", (b.stderr or "")[-300:])
+
+    # ---- 8. face exposure. No grain, vignette or halation, so the patches can be compared; --no-luts
+    plain = {"club": {"grain": 0, "vignette": 0, "halation": {"opacity": 0}, "denoise": "", "deband": False}}
+    full = lambda v: (v - 16) * 255 / 219                       # limited-range luma -> 0-255
+    room = np.full((H, W), 170, np.uint8)                       # a lit room
+    room[150:330, 200:320] = 60                                 # a dark face ...
+    room[150:330, 760:880] = 60                                 # ... and a jacket just as dark, far from it
+    room[H - 60:, :120] = 16
+    face_box = [200 / W, 150 / H, 320 / W, 330 / H]
+    src8 = os.path.join(work, "room50.mov")
+    make_frames(src8, [room] * 40)
+    edl8 = {"out": os.path.join(work, "room.mp4"), "look": "club", "looks": plain, "fps": FPS, "size": [W, H],
+            "clips": [{"src": src8, "in": 0, "out": 0.6, "face": face_box}]}
+    path, err = render(edl8, "room", work, env, flags=("--no-luts",))
+    y = read_full(edl8["out"]) if path else None
+    if y is None:
+        check(False, "faces: lit-room clip renders", err)
+    else:
+        fa, ja, wall = y[200:280, 230:290].mean(), y[200:280, 790:850].mean(), y[40:100, 500:600].mean()
+        check(fa > full(60) + 8, "faces: a dark face in a lit room is lifted", f"{full(60):.0f} -> {fa:.0f}")
+        check(fa - ja > 6 and wall < full(170) + 12, "faces: the lift stays around the face (jacket and wall rise less)",
+              f"face {fa:.0f}, jacket {ja:.0f} (both {full(60):.0f} in the source), wall {full(170):.0f} -> {wall:.0f}")
+    dark = np.full((H, W), 40, np.uint8)                        # a matte export: black at 28 of 255 ...
+    dark[150:330, 200:320] = 46                                 # ... and a face only 7 levels above it
+    dark[40:140, 600:800] = 200
+    src8b = os.path.join(work, "matte50.mov")
+    make_frames(src8b, [dark] * 40)
+    edl8b = {"out": os.path.join(work, "matte.mp4"), "look": "club", "looks": plain, "fps": FPS, "size": [W, H],
+             "clips": [{"src": src8b, "in": 0, "out": 0.6, "face": face_box}]}
+    path, err = render(edl8b, "matte", work, env, flags=("--no-luts",))
+    y = read_full(edl8b["out"]) if path else None
+    if y is None:
+        check(False, "faces: matte clip renders", err)
+    else:
+        fa = y[200:280, 230:290].mean()
+        check(fa >= full(46) - 2, "faces: a face close to black is not handed back darker", f"{full(46):.0f} -> {fa:.0f}")
+
+    # ---- 9. cuts.py on dark shots (ffmpeg's scene detector at 0.3 finds neither cut)
+    shots = []
+    for k, (x0, lv) in enumerate(((100, 52), (420, 48), (700, 56))):
+        for j in range(30):
+            f = np.full((H, W), 34, np.uint8)
+            f[120:420, x0:x0 + 220] = lv
+            f[440:460, 8 * j:8 * j + 40] = 60                   # something always moves a little
+            shots.append(f)
+    src9 = os.path.join(work, "darkcut50.mov")
+    make_frames(src9, shots)
+    cj = os.path.join(work, "cuts.json")
+    r = run([sys.executable, os.path.join(HERE, "cuts.py"), src9, "--json", cj], text=True)
+    try:
+        ct = json.load(open(cj))["cuts"]
+        check(r.returncode == 0 and len(ct) == 2 and abs(ct[0] - 0.6) < 0.011 and abs(ct[1] - 1.2) < 0.011,
+              "cuts: two hard cuts between dark shots are found", str(ct))
+    except (OSError, ValueError, KeyError):
+        check(False, "cuts: two hard cuts between dark shots are found", (r.stderr or r.stdout)[-300:])
+    sd = os.path.join(work, "sel")
+    r = run([sys.executable, os.path.join(HERE, "selects.py"), src9, "--cuts", "--no-faces", "--out", sd], text=True)
+    try:
+        sj = json.load(open(os.path.join(sd, "selects.json")))
+        cs = sj["clips"][0].get("cuts", [])
+        cross = [m for m in sj["moments"] if any(m["in"] + 0.021 < t < m["out"] - 0.021 for t in cs)]
+        check(len(cs) == 2 and not cross and "cuts in" in r.stdout, "cuts: selects.py --cuts stores and prints them; no moment crosses one",
+              f"cuts {cs}, {len(cross)} moment(s) crossing")
+    except (OSError, ValueError, KeyError, IndexError):
+        check(False, "cuts: selects.py --cuts stores and prints them; no moment crosses one", (r.stderr or r.stdout)[-300:])
+
+    # ---- 10. rules_check: a slowed clip as the slow passage, and a pre-drop hole
+    sub = os.path.join(work, "edl dir")
+    os.makedirs(os.path.join(sub, "kit"), exist_ok=True)
+    edl10 = {"out": "rules out.mp4", "look": "none", "fps": FPS, "size": [W, H], "sfx_dir": "kit", "clips": [
+        {"src": cnt, "in": 0.0, "out": 1.2, "why": "setup"}, {"src": cnt, "in": 0.2, "out": 1.4, "why": "setup"},
+        {"src": cnt, "in": 0.1, "out": 0.9, "why": "setup"}, {"black": 0.2, "why": "hole: silence before the drop"},
+        {"src": cnt, "in": 0.0, "out": 1.0, "why": "drop image"}, {"src": cnt, "in": 0.5, "out": 1.4},
+        {"src": cnt, "in": 0.3, "out": 1.1}, {"src": cnt, "in": 0.2, "out": 1.4, "speed": 0.5, "why": "slow: the quiet beat"},
+        {"black": 1.0, "signoff": "JOE SAW THIS", "why": "endcard: sign-off"}]}
+    p10 = os.path.join(sub, "edl ten.json")
+    json.dump(edl10, open(p10, "w"))
+    sec10 = os.path.join(work, "sec10.json")
+    json.dump({"sections": [{"start": 0, "end": 3.4, "label": "build", "energy": 0.4, "shot_s": [1, 2]},
+                            {"start": 3.4, "end": 20, "label": "groove", "energy": 0.9, "shot_s": [0.5, 1.5]}],
+               "drops": [3.4]}, open(sec10, "w"))
+    r = run([sys.executable, os.path.join(HERE, "rules_check.py"), p10, "--sections", sec10, "--json"], text=True, cwd=work)
+    try:
+        ck = {c_["id"]: c_ for c_ in json.loads(r.stdout)["checks"]}
+        sp, sb = ck["1.slow-passage"], ck["3.strobe"]
+        check(sp["status"] == "PASS" and "slowed clip" in sp["detail"], "rules: a slowed 2-6 s clip is the slow passage",
+              sp["status"] + ": " + sp["detail"][:120])
+        check(sb["status"] == "PASS" and sb["numbers"].get("holes") == 1, "rules: a \"hole:\" black ending on the drop passes",
+              sb["status"] + ": " + sb["detail"][:120] + " " + "; ".join(o.get("note", "") for o in sb["offenders"])[:200])
+    except (ValueError, KeyError):
+        check(False, "rules: slow passage and hole", (r.stderr or r.stdout)[-300:])
+
+    # ---- 11. paths and key checks, run from a different working directory
+    open(os.path.join(sub, "kit", "impact.wav"), "wb").write(
+        run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=f=80:d=0.3", "-ar", "48000", "-ac", "2", "-f", "wav", "-"]).stdout)
+    r = run([sys.executable, R, p10, "--plan"], text=True, env=env, cwd=work)
+    try:
+        pl = json.loads(r.stdout)
+        check(os.path.normpath(pl["out"]) == os.path.join(sub, "rules out.mp4") and not any("impact" in w_ for w_ in pl["warnings"]),
+              "paths: relative \"out\" and \"sfx_dir\" are found beside the edit list", pl["out"] + " " + str(pl["warnings"])[:200])
+    except (ValueError, KeyError):
+        check(False, "paths: relative \"out\" and \"sfx_dir\" are found beside the edit list", (r.stderr or r.stdout)[-300:])
+    for nm, looks, want in (("typo key", {"club": {"strenght": 0.2}}, "strenght"), ("typo look", {"clubb": {"strength": 0.2}}, "clubb"),
+                            ("typo halation", {"club": {"halation": {"opacty": 0}}}, "opacty")):
+        pb = os.path.join(work, "bad.json")
+        json.dump({"out": "bad.mp4", "looks": looks, "clips": [{"src": cnt, "in": 0, "out": 1}]}, open(pb, "w"))
+        r = run([sys.executable, R, pb, "--check"], text=True, env=env)
+        check(r.returncode != 0 and want in (r.stderr + r.stdout), f"keys: a look override with a {nm} is refused", (r.stderr or r.stdout)[-160:])
+    pb = os.path.join(work, "natramp.json")
+    json.dump({"out": "n.mp4", "look": "none", "clips": [{"src": cnt, "in": 0, "out": 2, "nat": 1, "ramp": [[0, 2], [0.5, 1]]},
+                                                         {"burst": [{"src": cnt, "in": 0.2, "nat": 1, "out": 2}], "frames": 3}]}, open(pb, "w"))
+    r = run([sys.executable, R, pb, "--check"], text=True, env=env)
+    check(r.returncode == 0 and "natural sound is left out" in r.stdout and "nat, out ignored" in r.stdout,
+          "keys: --check warns about nat on a ramp and unused keys in a burst entry", (r.stderr or r.stdout)[-300:])
+
+    # ---- 12. guide track left out; caption word files
+    tone = os.path.join(work, "tone.wav")
+    run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=220:d=4", "-ar", "48000", "-ac", "2", tone])
+    edl12 = {"out": os.path.join(work, "guide.mp4"), "look": "none", "fps": FPS, "size": [W, H],
+             "music": {"src": tone, "guide": True}, "clips": [{"src": cnt, "in": 0, "out": 2}]}
+    path, err = render(edl12, "guide", work, env)
+    if not path:
+        check(False, "sound: guide film renders", err)
+    else:
+        qc = os.path.join(HERE, "qc.py")
+        a = run([sys.executable, qc, edl12["out"], "--draft", "--guide"], text=True)
+        b = run([sys.executable, qc, edl12["out"], "--draft"], text=True)
+        check(a.returncode == 0 and "guide track left out" in a.stdout and b.returncode == 1 and "FAIL  loudness" in b.stdout,
+              "sound: \"guide\": true leaves the music out; qc.py --guide passes, plain qc.py fails", (a.stdout + b.stdout)[-300:])
+    sys.path.insert(0, HERE)
+    import captions as cp
+    try:
+        u = cp.load_words({"utterances": [{"words": [{"text": "hi", "start": 1200, "end": 1500}, {"text": "you", "start": 1600, "end": 1900}]}],
+                           "audio_duration": 4})
+        h_ = cp.load_words([{"text": "hi", "start": 1.2, "end": 1.5}])
+        ok = len(u) == 2 and abs(u[0]["start"] - 1.2) < 1e-6 and abs(h_[0]["start"] - 1.2) < 1e-6
+        try:
+            cp.load_words({"text": "x"})
+            ok = False
+        except ValueError:
+            pass
+        check(ok, "captions: utterances-only and hand-typed word files are read; a file without words is refused")
+    except (ValueError, KeyError, TypeError) as ex:
+        check(False, "captions: utterances-only and hand-typed word files are read", str(ex))
+
+    # ---- 13. round-2 fixes: picture lock sound, draft name, bright faces, phrases, sheet labels, plan check
+    spk = os.path.join(work, "speech50.mov")
+    run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c=gray:s={W}x{H}:r={FPS}:d=2", "-f", "lavfi", "-i",
+         "sine=f=300:d=2,volume=0.05", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le",
+         "-ar", "48000", "-ac", "2", spk])
+    edl13 = {"out": os.path.join(work, "lock.mp4"), "look": "none", "fps": FPS, "size": [W, H],
+             "music": {"src": tone, "guide": True},
+             "clips": [{"src": spk, "in": 0, "out": 1.6, "nat": 1}, {"src": cnt, "in": 0, "out": 2.4}]}
+    path, err = render(edl13, "lock", work, env)
+    if not path:
+        check(False, "sound: picture lock with a spoken clip renders", err)
+    else:
+        a = run([sys.executable, os.path.join(HERE, "qc.py"), edl13["out"], "--draft", "--guide"], text=True)
+        m = re.search(r"loudness\s+(-?[\d.]+) LUFS", a.stdout)
+        check(a.returncode == 0 and m and abs(float(m.group(1)) + 14) <= 1.0 and "PICTURE LOCK" in a.stdout
+              and "picture lock" in LOG.get("lock", "") and "music ducked" not in LOG.get("lock", ""),
+              "sound: with the guide left out, speech is levelled on its own to -14 and the file is called a picture lock",
+              (a.stdout[-400:] + " | " + LOG.get("lock", "")[:300]))
+    lit = np.full((H, W), 40, np.uint8)
+    lit[150:330, 200:320] = 120                                 # a face that is already bright in the source
+    lit[H - 60:, :120] = 16
+    src13 = os.path.join(work, "litface50.mov")
+    make_frames(src13, [lit] * 40)
+    edl13b = {"out": os.path.join(work, "litface.mp4"), "look": "club", "looks": plain, "fps": FPS, "size": [W, H],
+              "clips": [{"src": src13, "in": 0, "out": 0.6, "face": face_box}]}
+    path, err = render(edl13b, "litface", work, env, flags=("--no-luts",))
+    y = read_full(edl13b["out"]) if path else None
+    if y is None:
+        check(False, "faces: bright-face clip renders", err)
+    else:
+        fa = y[200:280, 230:290].mean()
+        check(abs(fa - full(120)) <= 8, "faces: a face already bright in the source is not pushed to the look's target",
+              f"{full(120):.0f} -> {fa:.0f}")
+    wl = [{"text": "one", "start": 0.1, "end": 0.3}, {"text": "two", "start": 0.3, "end": 0.5},
+          {"text": "late", "start": 0.9, "end": 1.1}, {"text": "reply", "start": 1.1, "end": 1.3, "speaker": "B"},
+          {"text": "new", "start": 1.3, "end": 1.5, "speaker": "B", "break": True}]
+    ph = cp.phrases({"x": cp.load_words(wl)}, [{"src": "x", "in": 0, "out": 2, "speed": 1, "start": 0, "end": 2}], 3)
+    got = [[x[0] for x in p_[2]] for p_ in ph]
+    check(got == [["one", "two"], ["late"], ["reply"], ["new"]],
+          "captions: a phrase breaks at a pause over 0.3 s, at a new speaker and at \"break\": true", str(got))
+    pdir = os.path.join(work, "probe")
+    r = run(["bash", os.path.join(HERE, "probe.sh"), cnt, pdir, "--dense", "5", "--from", "0.5", "--to", "1.5"], text=True)
+    sheet = os.path.join(pdir, "count50-dense-0.5-1.5-01.jpg")
+    raw = run(["ffmpeg", "-v", "error", "-i", sheet, "-vf", "format=gray", "-f", "rawvideo", "-"]).stdout if os.path.exists(sheet) else b""
+    if len(raw) < 1920 * 180:
+        check(False, "probe: --dense --from/--to writes a sheet", (r.stderr or r.stdout)[-300:])
+    else:
+        img = np.frombuffer(raw, np.uint8).reshape(-1, 1920).astype(float)
+        bad = []
+        for k in range(5):                                      # tile k must show source frame 25 + 10k (0.5 s + k / 5)
+            row = np.maximum(img[120:170, k * 320:(k + 1) * 320].mean(0) - 60, 0)
+            got = round(((row * np.arange(320)).sum() / max(row.sum(), 1e-9) * 3 - (BAR - 1) / 2) / BAR)
+            if got != 25 + 10 * k:
+                bad.append((k, 25 + 10 * k, got))
+        check(not bad, "probe: each --dense tile is the frame at its labelled time", "(tile, expected frame, got) " + str(bad) if bad else "")
+    edl13c = {"out": os.path.join(work, "plan.mp4"), "look": "none", "fps": FPS, "size": [W, H],
+              "clips": [{"src": src9, "in": 0.1, "out": 0.5}, {"src": src9, "in": 0.7, "out": 1.1}, {"src": src9, "in": 1.3, "out": 1.7}]}
+    path, err = render(edl13c, "plan", work, env)
+    r = run([sys.executable, os.path.join(HERE, "cuts.py"), edl13c["out"], "--plan", path], text=True, env=env) if path else None
+    check(bool(r) and r.returncode == 0 and "2 planned cuts, 2 seen" in r.stdout and "away from any planned cut: 0" in r.stdout,
+          "cuts: --plan finds every planned cut in the film and reports nothing else", err or (r.stdout + r.stderr)[-300:])
+    f60 = os.path.join(work, "sixty.mov")
+    run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc=s={W}x{H}:r=60:d=3", "-c:v", "libx264", "-preset",
+         "ultrafast", "-pix_fmt", "yuv420p", f60])
+    pc = os.path.join(work, "keys13.json")
+    json.dump({"out": "k.mp4", "look": "none", "titles": [{"text": "A", "start": 0, "end": 1, "pos": "left", "y": 0.14}],
+               "captions": {"words": {spk: os.path.join(work, "w13.json")}},
+               "clips": [{"src": f60, "in": 0, "out": 2.5, "face": False},
+                         {"src": spk, "in": 0, "out": 1, "nat": 1, "subs_in_picture": True}, {"src": cnt, "in": 0, "out": 1}]},
+              open(pc, "w"))
+    json.dump([{"text": "hi", "start": 0.2, "end": 0.5}], open(os.path.join(work, "w13.json"), "w"))
+    r = run([sys.executable, R, pc, "--check"], text=True, env=env)
+    rc = run([sys.executable, os.path.join(HERE, "rules_check.py"), pc, "--json"], text=True, env=env)
+    try:
+        sub = {c_["id"]: c_ for c_ in json.loads(rc.stdout)["checks"]}["5.subtitles"]["status"]
+    except (ValueError, KeyError):
+        sub = "?"
+    check(r.returncode == 0 and "mixed frame rates" in r.stdout and "\"fps\": 50" in r.stdout
+          and "subs_in_picture" in r.stdout and sub == "PASS",
+          "keys: title \"y\", \"face\": false and \"subs_in_picture\" are accepted; mixed 50/60 fps advice is printed",
+          f"5.subtitles {sub} " + (r.stderr or r.stdout)[-300:])
 
     if keep or fails:
         print("work folder kept: " + work)

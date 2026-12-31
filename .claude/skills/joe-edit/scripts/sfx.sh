@@ -5,6 +5,7 @@
 # riser and swell end dead on their last sample: place them at hit time minus their length.
 # Built and judged by measurement (levels, spectra), not by ear. Prefer a real SFX pack when Joe supplies one.
 set -euo pipefail
+case "${1:-}" in -h|--help|"") sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0"; echo "usage: sfx.sh <outdir>"; [ -n "${1:-}" ] && exit 0 || exit 2;; esac
 o="${1:?usage: sfx.sh <outdir>}"; mkdir -p "$o"; t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 ff(){ ffmpeg -v error -y "$@"; }
 fin(){ # fin <in> <name>: to 48k stereo first (the mono upmix costs 3 dB), then peak-normalise to -3 dBFS

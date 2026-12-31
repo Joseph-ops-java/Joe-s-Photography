@@ -1,4 +1,4 @@
 yunet.onnx is the YuNet face detector (face_detection_yunet, 640x640 input) from the OpenCV Model Zoo,
 https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet, MIT licence, (c) 2020 Shiqi Yu.
-Used only by scripts/selects.py to find faces when ranking footage. 232,589 bytes,
-sha256 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4. selects.py runs without it (no face data).
+Used by scripts/selects.py (faces when ranking footage) and scripts/faces.py (face boxes for an edit list). 232,589 bytes,
+sha256 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4. selects.py runs without it (no face data); faces.py stops with a clear line.

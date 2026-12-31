@@ -40,8 +40,11 @@ def q(s):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] in ("-h", "--help"):
-        die("usage: to_resolve_lua.py <edl.json> <out.lua>")
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print(__doc__)
+        return
+    if len(sys.argv) != 3:
+        die("usage: to_resolve_lua.py <edl.json> <out.lua>   (-h for help)")
     tool = "to_resolve_lua.py"
     edl, plan, fps = load(sys.argv[1], tool)
     name = os.path.splitext(os.path.basename(str(plan.get("out") or edl.get("out") or "film")))[0]

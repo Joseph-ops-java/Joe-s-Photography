@@ -94,8 +94,11 @@ def retime_notes(c, s):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] in ("-h", "--help"):
-        die("usage: to_resolve.py <edl.json> <out.edl>")
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print(__doc__)
+        return
+    if len(sys.argv) != 3:
+        die("usage: to_resolve.py <edl.json> <out.edl>   (-h for help)")
     edl, plan, fps = load(sys.argv[1], "to_resolve.py")
     title = os.path.splitext(os.path.basename(str(plan.get("out") or edl.get("out") or "film")))[0]
     out = ["TITLE: " + title, "FCM: NON-DROP FRAME", ""]

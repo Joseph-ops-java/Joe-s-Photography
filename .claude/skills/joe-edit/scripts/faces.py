@@ -11,17 +11,26 @@ and the frame's black, and a flag:
   face-dark        face under 40/255: needs the box (the renderer then exposes the clip for it)
   face-silhouette  face within 8 levels of the frame's black: no grade recovers it, use another take
   no face found    nothing the detector trusts: a back, a crowd, a wide. Look at the frame yourself
+  small            under 12% of the frame's height: a background face, or the subject in a wide. NOT written
+A silhouette or small box is printed but never added to the edit list: the detector is often wrong there (a box
+in a dark corner, a passer-by behind dancing feet), and a wrong box exposes the whole clip for the wrong thing.
+Look at the frame: paste the printed box if it is the person the shot is about, otherwise set "face": false on
+the clip, which means "looked at, no face to expose for" (this script and render.py --check then leave it alone).
 
-  --write FILE  write the edit list with the boxes added (never overwrites the input unless you name it)
+  --write FILE  write the edit list with the trusted boxes added (never overwrites the input unless you name it)
   --all         also re-check clips that already have a box, and report where the detector disagrees
 Exit 0 always when the edit list could be read; 2 on bad input or when the detector is unavailable.
 """
 import json, os, subprocess, sys
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    sys.exit("faces.py: needs numpy (python3 -m pip install numpy)")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 S = 640
+MIN_H = 0.12      # a box shorter than this share of the frame height is not written: look yourself
 
 
 class Detector:
@@ -92,15 +101,25 @@ def find(det, src, t_in, t_out):
         if hit and (best is None or hit[1] > best[1] + 0.05):
             luma, blk = measure(fr, hit[0])
             best = ({"face": hit[0], "t": round(t, 2), "luma": round(luma), "black": round(blk),
-                     "flag": "face-silhouette" if luma < blk + 8 else "face-dark" if luma < 40 else ""}, hit[1])
+                     "flag": "face-silhouette" if luma < blk + 8 else "face-dark" if luma < 40 else "",
+                     "small": hit[0][3] - hit[0][1] < MIN_H}, hit[1])
     return best[0] if best else None
 
+
+def need_ffmpeg(tool):
+    """Stop with one plain line when ffmpeg or ffprobe is not installed."""
+    import shutil
+    miss = [x for x in ("ffmpeg", "ffprobe") if not shutil.which(x)]
+    if miss:
+        sys.exit(f"faces.py: {' and '.join(miss)} not found on PATH. Install ffmpeg (apt-get install ffmpeg, or "
+                 "brew install ffmpeg); every script in this skill needs it")
 
 def main():
     a = sys.argv[1:]
     if "-h" in a or "--help" in a:
         print(__doc__)
         return
+    need_ffmpeg("faces.py")
     out = a[a.index("--write") + 1] if "--write" in a and a.index("--write") + 1 < len(a) else None
     if "--write" in a and not out:
         sys.exit("faces.py: --write needs a file name")
@@ -136,9 +155,12 @@ def main():
                 if isinstance(s, dict) and "src" in s and "in" in s:
                     todo.append((f"clips[{i}].{kind}[{j}]", s, float(s["in"]),
                                  float(s["in"]) + float(c.get("dur", 1)) * float(s.get("speed", 1))))
-    added = n_dark = 0
+    added = n_dark = n_off = n_look = 0
     for where, c, t0, t1 in todo:
         had = c.get("face")
+        if had is False:                                    # looked at by the editor: no face to expose for
+            n_off += 1
+            continue
         if had and "--all" not in a:
             continue
         src = path(c["src"])
@@ -157,11 +179,16 @@ def main():
             cx, cy = (hit["face"][0] + hit["face"][2]) / 2, (hit["face"][1] + hit["face"][3]) / 2
             inside = had[0] <= cx <= had[2] and had[1] <= cy <= had[3]
             line += "  (agrees with the clip's box)" if inside else f"  (the clip's box {json.dumps(had)} is somewhere else)"
+        elif hit["flag"] == "face-silhouette" or hit["small"]:
+            n_look += 1
+            line += ("  [small]" if hit["small"] else "") + "  NOT ADDED: look at the frame; paste it or set \"face\": false"
         else:
             c["face"] = hit["face"]
             added += 1
         print(line)
-    print(f"{added} box(es) found for clips without one" + (f"; {n_dark} dark or silhouette face(s): read the flags" if n_dark else ""))
+    print(f"{added} box(es) found for clips without one" + (f"; {n_dark} dark or silhouette face(s): read the flags" if n_dark else "")
+          + (f"; {n_look} silhouette or small box(es) left out: look yourself" if n_look else "")
+          + (f"; {n_off} clip(s) marked \"face\": false skipped" if n_off else ""))
     if out:
         json.dump(edl, open(out, "w"), indent=1)
         print(f"wrote {out}")

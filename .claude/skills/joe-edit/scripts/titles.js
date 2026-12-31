@@ -1,16 +1,21 @@
 #!/usr/bin/env node
 // titles.js <spec.json> | --check : animated title as transparent PNG frames (the intro only; render.py holds the
 // last frame and fades it out). Needs Node + Playwright with Chromium; render.py falls back to drawtext without it.
-// spec: {template: "stagger"|"wipe"|"lowerthird", text, sub, pos: left|right|center|sub, size (px), color, accent,
+// spec: {template: "stagger"|"wipe"|"lowerthird", text, sub, pos: left|right|center|sub, y (0..1, optional), size (px), color, accent,
 //        font (ttf path), w, h, fps, out (folder)}
 // Templates are deliberately restrained (rules.md rule 5): one move, under half a second, no bounce.
+// Playwright is looked for as the module 'playwright', then at $JOE_PLAYWRIGHT (path to the module folder).
 const fs = require('fs');
 function pw() {
-  for (const m of ['playwright', process.env.JOE_PLAYWRIGHT || '', '/opt/node22/lib/node_modules/playwright']) {
+  for (const m of ['playwright', process.env.JOE_PLAYWRIGHT || '', '/opt/node22/lib/node_modules/playwright', '/usr/lib/node_modules/playwright', '/usr/local/lib/node_modules/playwright']) {
     if (!m) continue;
     try { return require(m); } catch (e) { /* next */ }
   }
   return null;
+}
+if (process.argv.length < 3 || process.argv[2] === '-h' || process.argv[2] === '--help') {
+  console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(1, 7).map(l => l.replace(/^\/\/ ?/, '')).join('\n'));
+  process.exit(process.argv.length < 3 ? 2 : 0);
 }
 const lib = pw();
 if (process.argv[2] === '--check') process.exit(lib ? 0 : 1);
@@ -26,6 +31,11 @@ else if (s.pos === 'left') box = `left:${W * 0.025}px;top:50%;transform:translat
 else if (s.pos === 'right') box = `right:${W * 0.025}px;top:50%;transform:translateY(-50%);text-align:right`;
 else if (s.pos === 'sub') box = `left:0;width:${W}px;top:${H * (port ? 0.70 : 0.80)}px;text-align:center`;
 else box = `left:0;width:${W}px;top:50%;transform:translateY(-50%);text-align:center`;
+if (typeof s.y === 'number' && s.template !== 'lowerthird') {   // "y": the block's vertical centre, 0..1 of the frame
+  if (port && s.pos !== 'sub') box = box.replace(/top:[^;]+/, `top:${H * s.y - size / 2 + (s.pos === 'right' ? size * 0.95 : 0)}px`);
+  else if (s.pos === 'sub') box = box.replace(/top:[^;]+/, `top:${H * s.y}px`);
+  else box = box.replace('top:50%', `top:${s.y * 100}%`);
+}
 let body, dur;
 const br = t => esc(t).replace(/\r?\n/g, '<br>');       // a line break in the text is a line break on screen
 if (s.template === 'stagger') {

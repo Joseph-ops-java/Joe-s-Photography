@@ -7,16 +7,20 @@ DIR/selects-01.jpg ... (12 moments a page, three frames each: start, best second
 numpy + ffmpeg; faces need onnxruntime and the YuNet model (models/yunet.onnx in the skill, or $JOE_FACE_MODEL).
 Without either it still runs and says so: every "faces" field is then null and the ranking ignores faces.
 
-  --top N      how many moments to keep (default 40); the best moment of every clip is added if it is not among them
+  --top N      how many moments to keep (default 40). Every clip is owed a share of them: half of its share of
+               the scored footage, and at least its best moment (so the list can run past N on a big shoot)
   --fps F      frames analysed per second (default 4; faces are looked for on about 2 of them)
   --max-len S  longest moment in seconds (default 8); a hold can be extended by hand from "in"/"out"
-  --cuts       the input is an edited film: split at its cuts so no moment crosses one (camera files have none;
-               without it a strobe cannot be mistaken for a cut)
+  --cuts       the input is an edited film (an export being recut): find its cuts with scripts/cuts.py, split at
+               them so no moment crosses one, print the cut list and store it per clip in selects.json ("cuts",
+               "flashes"). Camera files have none; without it a strobe cannot be mistaken for a cut. Dissolves and
+               fades are not found: check a moment's first and last frames on the sheet
   --fast       key frames only (10-40x realtime, but as few as one frame per 1-2 s: sharpness and faces get coarse)
   --no-faces   skip face detection
 
 selects.json:
-  clips    [{src, dur, size, fps, seconds_scored, rejected: {black, blown, soft, whip}}]
+  clips    [{src, dur, size, fps, seconds_scored, rejected: {black, blown, soft, whip}, cuts, flashes (--cuts only;
+           "rejected" then also counts "flash": stretches that lie inside a flash event)}]
   moments  ranked best first: {rank, src, in, out, peak (best second), score, sharp, motion, audio_db, luma,
            faces (most seen at once), face_h (largest face height, share of frame height), focus (x-centre of
            the main face, 0..1: paste as the clip's "focus" for a 9:16 crop), face (box [x0,y0,x1,y1] at face_t:
@@ -24,7 +28,12 @@ selects.json:
            box, 0-255), flags}
   flags    "face-dark" = face below 40/255 (rules.md rule 4: needs the "face" box, or another take);
            "face-silhouette" = face within 8 levels of the frame's black (unusable); "quiet" / "loud" = sound in
-           the bottom / top sixth of the shoot; "short" = under 1.5 s
+           the bottom / top sixth of the shoot; "short" = under 1.5 s (not with --cuts: an export's shots are all
+           short); "quiet-passage" = inside one of the quiet passages below
+  quiet_passages  [{src, in, out, db_below_clip}]: 2 s or more where the sound sits 6 dB or more under the clip's
+           own median level. In an edited film that is where the music makes room for a spoken line; in a camera
+           file it is a lull. The script cannot tell speech from silence: listen. The best second of each is kept
+           as a moment whatever its score
 
 What it measures, per analysed frame at 640 px: edge strength relative to contrast (sharpness), change against
 the frame before (motion), luma percentiles, blown share; per second: 8 kHz RMS. A second is rejected when it is
@@ -36,7 +45,10 @@ candidates, it does not choose the film. Reactions, a joke and who matters to Jo
 and the transcript. Log/HDR footage is scored as recorded (flat), which is fine for ranking but not for face_luma.
 """
 import concurrent.futures as cf, json, os, subprocess, sys, tempfile
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    sys.exit("selects.py: needs numpy (python3 -m pip install numpy)")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.dirname(HERE)
@@ -189,20 +201,24 @@ def analyse(src, fps, faces, fast, cuts):
     raw = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", src, "-vn", "-ac", "1", "-ar", "8000", "-f",
                           "s16le", "-"], capture_output=True).stdout
     aud = np.frombuffer(raw[:len(raw) // 2 * 2], np.int16).astype(np.float32) / 32768 if raw else None
-    # shots: only when asked (an edited film). ffmpeg's scene detector at the full frame rate, as probe.sh uses it;
+    # shots: only when asked (an edited film). scripts/cuts.py reads every frame and uses a threshold relative to
+    # the footage around it (ffmpeg's scene detector at a fixed 0.3 missed 15 of 33 boundaries in a dark club film);
     # at 4 frames a second a cut cannot be told from a fast pan.
     ct = []
     if cuts:
-        import re
-        r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-i", src, "-an", "-vf",
-                            "scale=320:-2,select='gt(scene,0.3)',showinfo", "-f", "null", "-"], capture_output=True, text=True)
-        ct = [float(x) for x in re.findall(r"pts_time:([0-9.]+)", r.stderr)]
+        sys.path.insert(0, HERE)
+        from cuts import find_cuts
+        cinfo = find_cuts(src)
+        ct = cinfo["cuts"]
+        p["cuts"], p["flashes"] = ct, cinfo["flashes"]
     shot = [sum(1 for c in ct if c <= r["t"] + 1e-3) for r in rows]
     # windows of about 1 s inside each shot
     wins = []
     j = 0
     while j < len(rows):
         t0, s0 = rows[j]["t"], shot[j]
+        if s0 and (j == 0 or shot[j - 1] != s0):       # first window of a shot starts on the cut, not on the first
+            t0 = min(t0, ct[s0 - 1])                    # analysed frame after it
         e = j
         while e < len(rows) and shot[e] == s0 and rows[e]["t"] < t0 + 1.0 - 1e-6:
             e += 1
@@ -217,7 +233,8 @@ def analyse(src, fps, faces, fast, cuts):
                 if main is None or f["box"][3] - f["box"][1] > main["box"][3] - main["box"][1]:
                     main = dict(f, t=r["t"])
         seg = aud[int(t0 * 8000):int(t1 * 8000)] if aud is not None else None
-        wins.append({"t0": round(t0, 3), "t1": round(min(t1, t0 + 1.0), 3), "shot": s0,
+        cut_end = bool(nxt) and e < len(rows) and shot[e] != s0
+        wins.append({"t0": round(t0, 3), "t1": round(t1 if cut_end else min(t1, t0 + 1.0), 3), "shot": s0,
                      "sharp": float(np.mean([r["sharp"] for r in rs])), "motion": float(np.mean([r["motion"] for r in rs])),
                      "mean": float(np.mean([r["mean"] for r in rs])), "p2": float(np.mean([r["p2"] for r in rs])),
                      "p99": float(np.mean([r["p99"] for r in rs])), "blown": float(np.mean([r["blown"] for r in rs])),
@@ -294,7 +311,19 @@ def sheets(moments, clipinfo, outdir):
     return paths
 
 
+def need_ffmpeg(tool):
+    """Stop with one plain line when ffmpeg or ffprobe is not installed."""
+    import shutil
+    miss = [x for x in ("ffmpeg", "ffprobe") if not shutil.which(x)]
+    if miss:
+        sys.exit(f"selects.py: {' and '.join(miss)} not found on PATH. Install ffmpeg (apt-get install ffmpeg, or "
+                 "brew install ffmpeg); every script in this skill needs it")
+
 def main():
+    if any(x in ("-h", "--help") for x in sys.argv[1:]):
+        print(__doc__)
+        return 0
+    need_ffmpeg("selects.py")
     valued = {"--out", "--top", "--fps", "--max-len"}
     srcs, a = [], sys.argv[1:]
     k = 0
@@ -322,9 +351,12 @@ def main():
         info[src] = p
         for w in wins:
             w["src"] = src
+            w["inflash"] = any(a - 1e-3 <= w["t0"] and w["t1"] <= b + 1e-3 for a, b in p.get("flashes", []))
         W += wins
         clips.append({"src": src, "dur": round(p["dur"], 2), "size": [p["w"], p["h"]], "fps": p["fps"],
                       "seconds_scored": len(wins), "audio": bool(has_audio)})
+        if "cuts" in p:
+            clips[-1].update(cuts=p["cuts"], flashes=p["flashes"])
         print(f"scored {os.path.basename(src)}: {len(wins)} windows", file=sys.stderr)
     if not W:
         sys.exit("selects.py: nothing could be decoded")
@@ -342,7 +374,7 @@ def main():
     qlo, qhi = (np.nanpercentile(dbs, [100 / 6, 500 / 6]) if np.isfinite(dbs).any() else (None, None))
     whip = max(float(np.percentile(mot, 98)), 4 * mmed)
     for i, w in enumerate(W):
-        rej = ("black" if w["p99"] < 40 or w["mean"] < 10 else "blown" if w["blown"] > 0.2 else
+        rej = ("flash" if w.get("inflash") else "black" if w["p99"] < 40 or w["mean"] < 10 else "blown" if w["blown"] > 0.2 else
                "soft" if w["sharp"] < 0.7 * smed else "whip" if w["motion"] > whip and len(W) > 20 else None)
         fh = (w["main"]["box"][3] - w["main"]["box"][1]) if w["main"] else 0.0
         face = w["fshare"] * (0.5 + 0.5 * min(1.0, fh / 0.30)) if w["main"] else 0.0
@@ -350,7 +382,7 @@ def main():
         w.update(rej=rej, fh=fh, score=float(0.5 * zs[i] + 0.3 * zm[i] + 0.3 * za[i] + 1.2 * face + expo))
     for c in clips:
         c["rejected"] = {r: sum(1 for w in W if w["src"] == c["src"] and w["rej"] == r)
-                         for r in ("black", "blown", "soft", "whip")}
+                         for r in ("black", "blown", "soft", "whip") + (("flash",) if "cuts" in c else ())}
     # moments: best window first, grown to its neighbours in the same shot while they hold up
     order = sorted((n for n, w in enumerate(W) if not w["rej"]), key=lambda n: -W[n]["score"])
     floor = float(np.median([W[n]["score"] for n in order])) if order else 0.0
@@ -373,15 +405,48 @@ def main():
                 lo, hi, grew = min(lo, m), max(hi, m), True
         return lo, hi
 
-    have = set()
-    picks = []
-    for n in order:                                      # the best `top`, then the best of every clip not yet in
-        if n in used or (len(picks) >= top and W[n]["src"] in have):
+    # Passages where the sound drops well under the clip's own level for 2 s or more: in an edited film that is
+    # where the music makes room for a spoken line or venue sound. Nothing here can tell speech from silence, so
+    # they are listed for the editor to listen to, and the best second of each is kept as a moment.
+    quiet = []
+    for c in clips:
+        ws = [n for n, w in enumerate(W) if w["src"] == c["src"] and w["db"] is not None]
+        if len(ws) < 6:
             continue
+        med = float(np.median([W[n]["db"] for n in ws]))
+        run = []
+        for n in ws + [None]:
+            if n is not None and W[n]["db"] < med - 6 and (not run or W[n]["t0"] - W[run[-1]]["t1"] < 0.3):
+                run.append(n)
+                continue
+            if run and W[run[-1]]["t1"] - W[run[0]]["t0"] >= 2.0:
+                quiet.append({"src": c["src"], "in": round(W[run[0]]["t0"], 2), "out": round(W[run[-1]]["t1"], 2),
+                              "db_below_clip": round(med - float(np.mean([W[m]["db"] for m in run])), 1), "_n": run})
+            run = [n] if n is not None and W[n]["db"] < med - 6 else []
+    inquiet = {m for q in quiet for m in q["_n"]}
+    # every clip is owed a share of the list, half of its share of the scored footage and at least its best
+    # moment: with two films of one night, the ranking alone gave one of them 5 of 40 places
+    owed = {c["src"]: max(1, int(round(top * c["seconds_scored"] / max(len(W), 1) / 2))) for c in clips}
+    got = {c["src"]: 0 for c in clips}
+    picks = []
+
+    def take(n):
         lo, hi = grow(n)
         used.update(range(lo, hi + 1))
-        have.add(W[n]["src"])
+        got[W[n]["src"]] += 1
         picks.append((n, lo, hi))
+    for q in quiet:                                      # the best second of each quiet passage
+        cand = [m for m in q["_n"] if not W[m]["rej"]]
+        if cand:
+            take(max(cand, key=lambda m: W[m]["score"]))
+    for n in order:                                      # what each clip is owed
+        if n not in used and got[W[n]["src"]] < owed[W[n]["src"]]:
+            take(n)
+    for n in order:                                      # then the best of what is left, up to `top`
+        if len(picks) >= top:
+            break
+        if n not in used:
+            take(n)
     for n, lo, hi in picks:
         seed = W[n]
         ws = W[lo:hi + 1]
@@ -395,8 +460,10 @@ def main():
                 flags.append("face-dark")
         if seed["db"] is not None and qlo is not None:
             flags += ["quiet"] if seed["db"] <= qlo else ["loud"] if seed["db"] >= qhi else []
-        if ws[-1]["t1"] - ws[0]["t0"] < 1.5:
+        if ws[-1]["t1"] - ws[0]["t0"] < 1.5 and "--cuts" not in sys.argv:    # an export's shots are all short
             flags.append("short")
+        if n in inquiet:
+            flags.append("quiet-passage")
         nf = [w["nface"] for w in ws if w["nface"] is not None]
         moments.append({
             "src": seed["src"], "in": ws[0]["t0"], "out": ws[-1]["t1"], "peak": seed["t0"],
@@ -414,7 +481,13 @@ def main():
         m["rank"] = r
     pages = sheets(moments, info, outdir) if moments else []
     notes.append("Weights are unvalidated: use the ranking to find candidates, then judge the frames and the transcript.")
-    res = {"clips": clips, "moments": moments, "sheets": pages, "notes": notes,
+    for q in quiet:
+        q.pop("_n")
+    if quiet:
+        notes.append("Quiet passages (the sound drops 6 dB or more under the clip's own level for 2 s or more: a "
+                     "spoken line, venue sound or a pause in the music; listen to each): "
+                     + "; ".join(f"{os.path.basename(q['src'])} {q['in']:g}-{q['out']:g}" for q in quiet))
+    res = {"clips": clips, "moments": moments, "sheets": pages, "notes": notes, "quiet_passages": quiet,
            "faces_model": bool(faces.sess is not None)}
     json.dump(res, open(os.path.join(outdir, "selects.json"), "w"), indent=1)
     print(f"{len(moments)} moments from {len(W)} scored seconds of {len(clips)} clip(s) -> {outdir}/selects.json")
@@ -423,6 +496,10 @@ def main():
               f"  sharp {m['sharp']:.2f} motion {m['motion']:.2f}"
               + (f"  faces {m['faces']} h {m['face_h']:.2f} luma {m['face_luma']:.0f} focus {m['focus']:.2f}" if m["faces"] else
                  "  no face" if m["faces"] == 0 else "") + ("  [" + ", ".join(m["flags"]) + "]" if m["flags"] else ""))
+    for c in clips:
+        if "cuts" in c:
+            print(f"cuts in {os.path.basename(c['src'])} ({len(c['cuts'])}; no moment crosses one; flash events "
+                  f"{', '.join(f'{a:g}-{b:g}' for a, b in c['flashes']) or 'none'}): " + " ".join(f"{t:g}" for t in c["cuts"]))
     for p_ in pages:
         print("sheet: " + p_)
     for n_ in notes:

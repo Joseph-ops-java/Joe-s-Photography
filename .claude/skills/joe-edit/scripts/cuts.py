@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""cuts.py <video> [--json out.json] [--abs 4] [--rel 4] [--plan edl.json] : find the cuts in an EDITED film (an export, a draft).
+
+Camera files have no cuts: run this only on something already cut. It reads every frame at 96x54 in grey and
+measures the change from each frame to the next. A frame change counts when it is over --abs levels (of 255) AND
+over --rel times the median change of the 25 frames around it, so the threshold follows the footage: a hard cut
+between two dark club shots (a change of 5-20 levels on a still background) is found, a fast pan is not.
+ffmpeg's scene detector with a fixed threshold misses most cuts in dark footage, which is why this exists.
+
+Changes closer than 0.13 s to each other are one event:
+  cut     a single change: one shot ends, the next starts at that time
+  flash   two or more changes in a row (a strobe, a white pop, inverted frames, a burst of 1-6 frame shots):
+          listed with its start and end; both are shot boundaries
+Printed: one line per event, then "cut_times:" with every boundary in seconds (the time of the first frame of
+the new shot). --json writes {"fps", "dur", "cuts": [...], "flashes": [[start, end], ...]}.
+
+--plan <edl.json> checks a film you rendered against its edit list instead of printing the raw list: it lists
+only (1) planned cuts with no picture change within 2 frames, and (2) picture changes more than 2 frames from any
+planned cut, with the clip they fall in. Read it like this: a planned cut "not seen" between two similar frames
+of one take is normal (look at the two frames); a change inside a shot is a fast pan, a strobe, a flash or
+repeated frames from a mixed frame rate, and only matters when you did not expect it. The raw cut count of a
+rendered film never equals the plan's segment count: use this.
+
+Not found: dissolves and fades (no single frame changes enough), and a cut between two near-identical frames.
+A strobe-lit dance floor gives flash events that are not edits. Check the times on probe.sh --dense sheets
+when one matters. Other scripts import find_cuts() from here (selects.py --cuts, probe.sh).
+"""
+import json, os, subprocess, sys
+
+W, H = 96, 54
+
+
+def find_cuts(src, abs_th=4.0, rel_th=4.0):
+    """-> {"fps", "dur", "cuts": [t, ...], "flashes": [[a, b], ...], "events": [(kind, a, b, strength)]}"""
+    import numpy as np
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                        "stream=r_frame_rate,avg_frame_rate:format=duration", "-of", "json", src],
+                       capture_output=True, text=True)
+    try:
+        j = json.loads(r.stdout or "{}")
+        st = j["streams"][0]
+        num, den = (st.get("avg_frame_rate") or st["r_frame_rate"]).split("/")
+        fps = float(num) / float(den) if float(den) else 0.0
+        if not 1 <= fps <= 240:
+            num, den = st["r_frame_rate"].split("/")
+            fps = float(num) / float(den)
+        dur = float(j.get("format", {}).get("duration") or 0)
+    except (KeyError, IndexError, ValueError, ZeroDivisionError):
+        raise RuntimeError(f"no readable video in {src}")
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", src, "-an", "-vf",
+                          f"fps={fps:.6f},scale={W}:{H}:flags=area,format=gray", "-f", "rawvideo", "-"],
+                         capture_output=True).stdout
+    n = len(raw) // (W * H)
+    out = {"fps": round(fps, 4), "dur": round(dur, 3), "cuts": [], "flashes": [], "events": []}
+    if n < 3:
+        return out
+    a = np.frombuffer(raw[:n * W * H], np.uint8).reshape(n, H, W).astype(np.float32)
+    d = np.abs(np.diff(a, axis=0)).mean(axis=(1, 2))          # d[i]: change from frame i to frame i + 1
+    hits = []
+    for i in range(len(d)):
+        med = float(np.median(d[max(0, i - 12):i + 13]))
+        if d[i] > abs_th and d[i] > rel_th * med:
+            hits.append(i)
+    groups, cur = [], []
+    for i in hits:
+        if cur and (i - cur[-1]) / fps > 0.13:
+            groups.append(cur)
+            cur = []
+        cur.append(i)
+    if cur:
+        groups.append(cur)
+    out["_d"], out["_hits"] = d, hits
+    for g in groups:
+        t0, t1 = (g[0] + 1) / fps, (g[-1] + 1) / fps
+        strength = float(max(d[i] for i in g))
+        if len(g) == 1:
+            out["cuts"].append(round(t0, 3))
+            out["events"].append(("cut", round(t0, 3), round(t0, 3), round(strength, 1)))
+        else:
+            out["cuts"] += [round(t0, 3), round(t1, 3)]
+            out["flashes"].append([round(t0, 3), round(t1, 3)])
+            out["events"].append(("flash", round(t0, 3), round(t1, 3), round(strength, 1), len(g)))
+    return out
+
+
+def against_plan(film, edl_path):
+    """Print the planned cuts the picture does not show and the picture changes the plan does not explain."""
+    import numpy as np
+    here = os.path.dirname(os.path.abspath(__file__))
+    r = subprocess.run([sys.executable, os.path.join(here, "render.py"), edl_path, "--plan"], capture_output=True, text=True)
+    try:
+        plan = json.loads(r.stdout)
+        clips = json.load(open(edl_path))["clips"]
+    except (ValueError, KeyError, OSError):
+        sys.exit("cuts.py: render.py --plan failed for " + edl_path + ":\n" + (r.stderr or r.stdout)[-600:])
+    res = find_cuts(film)
+    fps, d, hits = res["fps"], res.get("_d"), set(res.get("_hits", []))
+    if d is None:
+        sys.exit(f"cuts.py: {film} is too short to read")
+    num, den = (plan["fps"].split("/") + ["1"])[:2]
+    pf = float(num) / float(den)
+    if abs(pf - fps) > 0.01 * pf or abs(plan["total"] - len(d) / fps) > 0.25:
+        print(f"note: the film is {fps:g} fps and {(len(d) + 1) / fps:.2f} s, the plan {pf:g} fps and {plan['total']:.2f} s: "
+              "is this the film of this edit list?")
+    segs = plan["segments"]
+
+    def what(sg):
+        c = clips[sg["clip"]] if sg["clip"] < len(clips) else {}
+        if "src" in sg:
+            fx = c.get("fx") or []
+            fx = [fx] if isinstance(fx, str) else fx
+            return (f"clips[{sg['clip']}] {os.path.basename(sg['src'])} {sg['in']:.2f}-{sg['out']:.2f}"
+                    + (" burst" if sg.get("burst") else "") + "".join(" fx " + x for x in fx))
+        return f"clips[{sg['clip']}] {sg['kind']}" + (" sign-off (its pop is a change)" if c.get("signoff") else "")
+    planned, missing = [], []
+    for a_, b_ in zip(segs, segs[1:]):
+        i = int(round(b_["start"] * fps)) - 1               # d[i]: change into the frame at b_["start"]
+        planned.append(i)
+        if a_["kind"] != "clip" and b_["kind"] != "clip" and a_["kind"] == b_["kind"]:
+            continue                                        # black into black
+        near = [k for k in range(i - 2, i + 3) if 0 <= k < len(d)]
+        if any(k in hits for k in near):
+            continue
+        c = clips[b_["clip"]] if b_["clip"] < len(clips) else {}
+        med = float(np.median(d[max(0, i - 12):i + 13]))
+        peak = max((float(d[k]) for k in near), default=0.0)
+        why = ("a " + c["trans"] + ": a transition is not a hard cut" if c.get("trans") else
+               "a small change is there: two similar frames, look at them" if peak > 1.5 * med and peak > 1 else
+               "NO change in the picture there: look at the frames either side")
+        missing.append(f"  {b_['start']:8.3f}  {what(a_)} -> {what(b_)}: {why}")
+    extra, last, meant = [], -99, 0
+    for k in sorted(hits):
+        if any(abs(k - i) <= 2 for i in planned) or k - last <= int(0.13 * fps):
+            last = k if k - last <= int(0.13 * fps) else last
+            continue
+        last = k
+        t = (k + 1) / fps
+        sg = next((x for x in segs if x["start"] <= t < x["start"] + x["dur"]), segs[-1])
+        c = clips[sg["clip"]] if sg["clip"] < len(clips) else {}
+        fx = c.get("fx") or []
+        if sg.get("burst") or c.get("signoff") or (("flash" in fx or "strobe" in fx) and ("strobe" in fx or t - sg["start"] < 0.2)):
+            meant += 1                                      # a burst, a white pop or a strobe the edit list asked for
+            continue
+        extra.append(f"  {t:8.3f}  inside {what(sg)}, {t - sg['start']:.2f} s in, change {d[k]:.0f} of 255")
+    print(f"{film}: {len(planned)} planned cuts, {len(planned) - len(missing)} seen in the picture within 2 frames "
+          "(or black into black)")
+    print(f"planned cuts not seen: {len(missing)}" + ("" if missing else " (none)"))
+    print("\n".join(missing) if missing else "", end="\n" if missing else "")
+    print(f"picture changes away from any planned cut: {len(extra)}"
+          + (f", plus {meant} inside a burst, a flash or the sign-off the edit list asks for" if meant else "") + (" (a fast pan, a strobe or flash in the shot, "
+          "a sign-off pop, or repeated frames from a mixed frame rate; a problem only where you did not expect one)"
+          if extra else " (none)"))
+    print("\n".join(extra) if extra else "", end="\n" if extra else "")
+    return 0
+
+
+def need_ffmpeg(tool):
+    """Stop with one plain line when ffmpeg or ffprobe is not installed."""
+    import shutil
+    miss = [x for x in ("ffmpeg", "ffprobe") if not shutil.which(x)]
+    if miss:
+        sys.exit(f"{tool}: {' and '.join(miss)} not found on PATH. Install ffmpeg (apt-get install ffmpeg, or "
+                 "brew install ffmpeg); every script in this skill needs it")
+
+def main():
+    a = sys.argv[1:]
+    if not a or any(x in ("-h", "--help") for x in a):
+        print(__doc__)
+        return 0 if a else 2
+
+    def opt(name, default, cast=float):
+        if name in a:
+            k = a.index(name)
+            v = cast(a[k + 1])
+            del a[k:k + 2]
+            return v
+        return default
+    try:
+        jpath, ab, rel, plan = opt("--json", None, str), opt("--abs", 4.0), opt("--rel", 4.0), opt("--plan", None, str)
+    except (IndexError, ValueError):
+        sys.exit(__doc__.split("\n\n")[0])
+    if len(a) != 1 or a[0].startswith("--"):
+        sys.exit(__doc__.split("\n\n")[0])
+    if not os.path.isfile(a[0]):
+        sys.exit(f"cuts.py: file not found: {a[0]}")
+    need_ffmpeg("cuts.py")
+    if plan:
+        try:
+            return against_plan(a[0], plan)
+        except ImportError:
+            sys.exit("cuts.py: needs numpy (pip install numpy)")
+        except (RuntimeError, OSError) as e:
+            sys.exit(f"cuts.py: {e}")
+    try:
+        r = find_cuts(a[0], ab, rel)
+    except ImportError:
+        sys.exit("cuts.py: needs numpy (pip install numpy)")
+    except (RuntimeError, OSError) as e:
+        sys.exit(f"cuts.py: {e}")
+    for kind, t0, t1, s, *k in r["events"]:
+        print(f"  {kind:5s} {t0:8.3f}" + (f" - {t1:.3f}" if kind == "flash" else " " * 10) + f"   change {s:.0f} of 255"
+              + (f"   {k[0]} frame changes (cuts inside it are not listed one by one)" if k else ""))
+    shots = len(r["cuts"]) + 1
+    print(f"{len(r['events']) - len(r['flashes'])} cut(s), {len(r['flashes'])} flash event(s), {shots} stretch(es) "
+          f"of picture, average {r['dur'] / shots:.2f} s. Dissolves and fades are not found.")
+    print("cut_times: " + " ".join(f"{t:g}" for t in r["cuts"]))
+    r.pop("_d", None), r.pop("_hits", None)
+    if jpath:
+        r.pop("events")
+        json.dump(r, open(jpath, "w"), indent=1)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
