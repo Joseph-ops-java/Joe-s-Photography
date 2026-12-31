@@ -64,8 +64,8 @@ root and work in the scratchpad. Only films he approves go in `film/`.
 
 Joe works in Claude Code and wants to watch the edit take shape there. Give every clip in the EDL a `"why"` (one
 line on the choice), then `scripts/review.py <edl.json> <film.mp4> <out.html> --stage "<name>"` and send the page
-with SendUserFile (`display: render`). It holds the film, a clickable timeline coloured by look, title and SFX
-markers, and the cut list with reasons. Send one at each stage, not only at the end: **Selects** (what was kept
+with SendUserFile (`display: render`). It is laid out like a video editor, which is what he is used to: viewer, inspector with the reason for
+the cut under the playhead, transport with timecode, and a timeline (titles, video with thumbnails, audio waveform, SFX). Send one at each stage, not only at the end: **Selects** (what was kept
 from the footage), **Rough cut**, **Graded cut**, **Final**. Say in a line what changed since the last one.
 
 ## Showing the work in Resolve (only if he asks)
