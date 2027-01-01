@@ -300,4 +300,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:                                                 # "<script> -h | head": the reader left; no traceback
+        code = main()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        import os as _os
+        _os.dup2(_os.open(_os.devnull, _os.O_WRONLY), sys.stdout.fileno())
+        code = 0
+    sys.exit(code)

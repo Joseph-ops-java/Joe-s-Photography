@@ -163,6 +163,21 @@
       "kinetic_face": "bebas"
     }
   },
+  "packs": {
+    "_note": "Joe's asset packs (reference.md 17). grain / flash: a pack plate every film takes as its grain or its flash when the pack table is set, e.g. {\"name\": \"Grain Flat Grey\"}; null = the built-in ones. The caps are levels of 255 for the darkest 1% under a pack overlay or texture.",
+    "grain": null,
+    "flash": null,
+    "grain_levels": 1.35,
+    "black_lift_cap": 4.0,
+    "black_ceiling": 20.0,
+    "black_peak": 64.0,
+    "trans_reach": 0.45,
+    "flash_s": 0.4
+  },
+  "endcard": {
+    "_note": "The sign-off card's white pop (\"signoff_in\"). On \"auto\" the card pops only after a loud ending, when the film has no other flash (the pop counts as the one flash of rule 3) and when the last picture is not dark: pop_dark_below is the mean luma (0-255) of the last source frame under which the card fades up instead. One case (a white frame straight off a dark hug); nobody has watched either form.",
+    "pop_dark_below": 60
+  },
   "devices": [
     "split-screen of vertical phone clips on black",
     "2x2 grid",
@@ -185,6 +200,12 @@
     "speech_warn_gain_db": 15,
     "speech_max_gain_db": 26,
     "speech_note": "Every spoken clip is levelled to sit speech_under_lu under the music's loudness (2-4 LU under the film's target once the film is levelled), whatever level it was recorded at; \"nat\" trims it (1 = as levelled). A lift over speech_warn_gain_db is warned about (the noise comes up too) and speech_max_gain_db is the limit.",
+    "setup_filter_speech": {
+      "from_hz": 250,
+      "to_hz": 4000,
+      "db": -3,
+      "note": "music.filter with \"speech\": true, for a film whose spoken line is part of the music file (a recut of an export): the setup keeps the band the words need. Measured on AFTRS against no filter: over the held setup (the music's start to where the band begins to open) the default band leaves the line about -20 dB at 1.5-3 kHz with the drop about +6.8 dB above 500 Hz; this band about -3 dB with the drop about +5 dB (under the 6 dB warning: the price of the line). Nobody has listened to either."
+    },
     "setup_filter": {
       "type": "band",
       "from_hz": 250,

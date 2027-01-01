@@ -2,14 +2,17 @@
 """to_resolve_lua.py <edl.json> <out.lua> — write a script that rebuilds the cut inside DaVinci Resolve (free or Studio).
 Joe saves it in Resolve's Scripts/Utility folder, sets FOOTAGE at the top, and runs it from Workspace > Scripts.
 It imports the clips, builds the timeline cut by cut at the film's own times, applies the look's LUT if LUT_DIR is
-set, and drops markers where titles and sound effects go.
+set, and drops markers where titles, sound effects (with the part of the file each plays), the ambience bed, the
+music's filter, mutes and tape stop, transitions, clip effects, insets and pack items (by name) go. It prints, and
+writes as comments at the top of the script, what is NOT carried.
 
 The timeline comes from `render.py --plan` (the film's frame rate, whole-frame lengths, bursts shot by shot), so
 markers sit at film time. Each cut is placed at its film time; a gap (black, bars, split, grid) stays empty with a
 marker saying what belongs there. A clip with a speed, ramp, freeze or reverse is laid in at normal speed, cut to
 the room it has, with a marker saying how to retime it. A clip whose own sound is not in the film (`nat` 0 or
 absent) is laid in as picture only (`mediaType = 1`), so its camera sound does not land on A1. The music goes on
-audio track 1 and each sound effect on audio track 2 at their film times, when the files are in FOOTAGE too; each
+audio track 1, each sound effect on audio track 2 (its "in"/"out" of the file kept) and the ambience bed on
+track 3 at their film times, when the files are in FOOTAGE too (a pack sound has no file of its own: marker only); each
 is tried inside `pcall`, and one that fails is printed and left as its marker. The last line printed is a BUILD
 CHECK: how many clips sit on the frame the film has them on. Not run inside Resolve by the skill: untested there,
 so check the first timeline it builds against the rendered film."""
@@ -17,7 +20,7 @@ import json, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from to_resolve import die, load, src_info, seg_clip, retime_notes          # noqa: E402
+from to_resolve import die, load, src_info, seg_clip, retime_notes, extras, NOT_CARRIED          # noqa: E402
 
 STYLE = json.load(open(os.path.join(HERE, "..", "style.json")))
 
@@ -93,18 +96,32 @@ def main():
         if isinstance(x, dict) and "start" in x and "end" in x:
             marks.append((float(x["start"]), "Cyan", "TITLE", "%s (%s) until %.1fs" % (
                 x.get("text", ""), x.get("pos", "center"), float(x["end"]))))
-    for x in edl.get("sfx") or []:
-        if isinstance(x, dict) and "at" in x:
-            marks.append((float(x["at"]), "Green", "SFX", os.path.basename(str(x.get("src", "?")))))
+    # sound effects (with their in/out), ambience, the music's devices, transitions, clip effects, insets, pack items
+    marks += extras(edl, plan)
     # sound: music on A1, effects on A2, by frames of the file at the timeline rate (Resolve conforms audio to it)
     audio = []
     m_ = edl.get("music")
     if isinstance(m_, dict) and m_.get("src") and not m_.get("guide"):
         at, st = float(m_.get("at", 0) or 0), float(m_.get("start", 0) or 0)
         audio.append((os.path.basename(str(m_["src"])), round(st * fps), round((st + max(plan["total"] - at, 0)) * fps) - 1, round(at * fps), 1))
-    for x in edl.get("sfx") or []:
+    for x in edl.get("sfx") or []:                                 # a pack sound has no file here: it stays a marker
         if isinstance(x, dict) and "at" in x and x.get("src"):
-            audio.append((os.path.basename(str(x["src"])), 0, -1, round(float(x["at"]) * fps), 2))
+            a0 = round(float(x.get("in", 0) or 0) * fps)
+            b0 = round(float(x["out"]) * fps) - 1 if "out" in x else -1
+            if "in" in x and "out" not in x:                     # from "in" to the end of the file: its length is needed
+                try:
+                    import subprocess
+                    d_ = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(x["src"])],
+                                              capture_output=True, text=True).stdout.strip() or 0)
+                    b0 = round(d_ * fps) - 1 if d_ > 0 else -1
+                except (OSError, ValueError):
+                    b0 = -1
+            audio.append((os.path.basename(str(x["src"])), a0 if b0 >= 0 else 0, b0, round(float(x["at"]) * fps), 2))
+    ab_ = edl.get("ambience")
+    if isinstance(ab_, dict) and ab_.get("src"):                  # the venue bed on a track of its own
+        a_in, a_at = float(ab_.get("in", 0) or 0), float(ab_.get("at", 0) or 0)
+        a_out = float(ab_["out"]) if "out" in ab_ else a_in + max(plan["total"] - a_at, 0)
+        audio.append((os.path.basename(str(ab_["src"])), round(a_in * fps), round(a_out * fps) - 1, round(a_at * fps), 3))
     marks.sort(key=lambda m: m[0])
     seen, uniq = set(), []
     for m in marks:                                               # Resolve holds one marker per frame
@@ -119,7 +136,9 @@ def main():
            "local FPS = %s                -- the film's frame rate: set the project's timeline frame rate to this first" % ("%.3f" % fps).rstrip("0").rstrip("."),
            "local FILES = {" + ", ".join(q(f) for f in files) + "}",
            "local CUTS = {", *rows, "}",
-           "-- sound: the music (track 1) and effects (track 2). Put these files in FOOTAGE too, or they are skipped. b = -1 means the whole file",
+           "-- NOT carried by this script (redo in Resolve, or use the rendered film):",
+           *["--   " + x_ for x_ in NOT_CARRIED],
+           "-- sound: the music (track 1), effects (track 2) and the ambience bed (track 3). Put these files in FOOTAGE too, or they are skipped. b = -1 means the whole file; a and b are the part of the file the film plays",
            "local AUDIO = {", *["  {file=%s, a=%d, b=%d, rec=%d, track=%d}," % (q(a_[0]), a_[1], a_[2], a_[3], a_[4]) for a_ in audio], "}",
            "local MARKS = {", *["  {f=%d, color=%s, name=%s, note=%s}," % (m[0], q(m[1]), q(m[2]), q(m[3])) for m in uniq], "}",
            """
@@ -185,7 +204,21 @@ print("BUILD CHECK: " .. right .. " of " .. #CUTS .. " clips start on their film
     except OSError as ex:
         die(f"{tool}: cannot write {sys.argv[2]}: {ex}")
     print("%s: %d cuts, %d markers at %s fps, %.3f s" % (sys.argv[2], len(rows), len(uniq), plan["fps"], plan["total"]))
+    kinds = {}
+    for m in uniq:
+        kinds[m[2]] = kinds.get(m[2], 0) + 1
+    print("markers: " + ", ".join("%d %s" % (v, k) for k, v in sorted(kinds.items())) + "; %d sound(s) placed on audio tracks" % len(audio))
+    print("NOT carried (nothing here was run inside Resolve):")
+    for x_ in NOT_CARRIED:
+        print("  - " + x_)
 
 
 if __name__ == "__main__":
-    main()
+    try:                                                 # "<script> -h | head": the reader left; no traceback
+        code = main()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        import os as _os
+        _os.dup2(_os.open(_os.devnull, _os.O_WRONLY), sys.stdout.fileno())
+        code = 0
+    sys.exit(code)

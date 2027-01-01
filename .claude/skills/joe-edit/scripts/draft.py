@@ -10,7 +10,8 @@ gate.py BLOCKS until each shot has been looked at on the sheet, kept or swapped,
 What it places, each time rounded to a frame once, from the drop's measured time (drop_details.raw_t):
   setup       whole bars before the first drop, 3-8 s, as near 6 s as the track allows; music.start follows
   hole        0.24-0.26 s of black ending on the drop frame, and the same span in music.mute
-  filter      music.filter_until = the drop
+  filter      music.filter = {"until": the drop} (the band filter; add "speech": true by hand when a spoken line is
+              part of the music file)
   drop image  2 beats, the biggest readable face left; a photo gets a punch on the second kick
   burst       2 beats of quarter-beat shots (frames = round(beat / 4 * fps)) straight after the drop image
   body        2 beats a shot, falling to 1.5 and 1 toward the end; a cut on every section start
@@ -462,7 +463,9 @@ def main(argv):
         end = ran_out
     clips.append({"black": card, "signoff": "JOE SAW THIS", "why": "endcard: the stand-in text card (ask Joe for his tag as a clip)"})
     film_end = fr(t_done) + card
-    music = {"src": os.path.abspath(track), "start": round(start, 3), "at": 0, "filter_until": drop,
+    # the setup filter in its full form (the band, held down, opening over the last beat): "filter_until" is the
+    # older low-pass, which rarely lets the drop jump 6 dB above 500 Hz
+    music = {"src": os.path.abspath(track), "start": round(start, 3), "at": 0, "filter": {"until": drop},
              "mute": [[round(drop - hole, 4), drop]]}
     if dur_tr - start > film_end + 0.2:
         music["fade_out"] = 1.6
@@ -492,10 +495,12 @@ def main(argv):
                   "note": "place it at the drop in place of one body shot and re-time the cuts after it (render.py --plan); "
                           "rule 3 allows 2 ramps, rule 7 only 50/60 fps footage"}
     dlist = []
-    for d_ in drops:
-        t_ = fr(float(d_) - start)
+    for n_, d_ in enumerate(drops):
+        # the first drop is the one the draft is built on: its measured time (drop_details.raw_t), so the brief's
+        # "drops"[0]["t"] is "drop_on_timeline" (sections.json's rounded "drops" entry gave a second, different figure)
+        t_ = drop if n_ == 0 else fr(float(d_) - start)
         if 0 < t_ < end:
-            dlist.append({"t": t_, "track_t": round(float(d_), 3),
+            dlist.append({"t": t_, "track_t": round(drop_tr if n_ == 0 else float(d_), 3),
                           "ramp_candidate": rc if rc else ("photos cannot ramp: the punch on the drop image is the photo film's hit" if photo
                                                            else "none: no steady 50/60 fps moment of 1.2 s or more"),
                           "whip_pair": ({"out_clip": {"src": pairs[0]["out"]["src"], "ends_at": pairs[0]["out"]["t"], "dir": pairs[0]["out"]["dir"]},
@@ -543,4 +548,10 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:                                                 # "<script> -h | head": the reader left; no traceback
+        code = main(sys.argv[1:])
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        code = 0
+    sys.exit(code)

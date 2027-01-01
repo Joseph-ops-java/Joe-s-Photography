@@ -349,7 +349,12 @@ def build_ass_joe(caps, w, h, family, em, y, rgb="FFFFFF", pitch=1.29, widths=No
 
 if __name__ == "__main__":
     if any(a in ("-h", "--help") for a in sys.argv[1:]):
-        print(__doc__)
+        try:
+            print(__doc__)
+            sys.stdout.flush()
+        except BrokenPipeError:                          # "captions.py -h | head": the reader left; no traceback
+            import os as _os
+            _os.dup2(_os.open(_os.devnull, _os.O_WRONLY), sys.stdout.fileno())
         sys.exit(0)
     if len(sys.argv) < 3:
         sys.exit(__doc__.split("\n\n")[0])

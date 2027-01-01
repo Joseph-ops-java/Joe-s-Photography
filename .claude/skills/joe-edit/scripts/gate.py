@@ -19,16 +19,21 @@ BLOCKING (the cut is not shown while one stands):
   a face the edit list names under 50      milky blacks, clipped highlights, black at a frame edge (levels / edges)
   a "why" still starting DRAFT: (draft.py's placeholder: nobody chose that shot)
   two halves of one continuous take joined with nothing changed (a cut nobody can see)
-  a face the detector finds under 40 that is at least half as big as the named face in the same frame
+  a face the detector finds under 40 that is at least half as TALL as the named face in the same frame (box
+    height, not area: half the height is a quarter of the area), or larger than it in area
 Faces, milky and clipped are read from the numbers of the levels table, whatever the look ("none" included; only
 milky and clipped are left alone on "bw", "cctv" and "camcorder" clips, which lift or crush on purpose).
-Warnings do not block; they are counted, and listed in gate.json.
+Warnings do not block; they are counted, and listed in gate.json. One of them: a clip that named fewer faces than
+in the last run ("face" or "faces" taken off). Only named faces are lifted and held to the floor, so un-naming a
+dim face passes the gate and leaves the person darker: the warning says which clip.
 
 THE STOP RULE. After each round: read EVERY page of the sheet, write three weaknesses with their clip indexes
 (--weak), revise the edit list, gate again. STOP and show Joe once when nothing blocks and the round changed no
 clip, or after 3 rounds (then say what still blocks). A ROUND is a run in which a film was judged: a run stopped
 by --check, by a failed render or by a DRAFT: why is not counted, and the draft and the --final gate count their
-rounds apart. Running the gate again on an unchanged, clean edit list answers STOP at once without rendering. Then build ONE alternative that differs in one named choice (the hook,
+rounds apart. Running the gate again on an unchanged, clean edit list answers STOP at once without rendering. The
+--final gate answers STOP in one run when nothing blocks and three weaknesses are given (--weak x3): the master of
+a gated edit list has nothing left to revise. Then build ONE alternative that differs in one named choice (the hook,
 the drop image or the track start), gate it into its own --out with --label, and keep the runner-up.
 
 Exit 0 = nothing blocks, 1 = something blocks, 2 = the gate could not run. The gate measures faults; it cannot say
@@ -64,15 +69,72 @@ def clip_hashes(edl):
             if isinstance(c, dict) else "?" for c in edl.get("clips", [])]
 
 
+def named_faces(edl):
+    """[{"where", "src", "in", "out", "n"}] for every clip, burst entry and split or grid cell: n = the face boxes the
+    edit list names there ("face" as a box counts one, each box in "faces" one). Kept in gate.json so the next
+    run can say where a face was un-named."""
+    out = []
+
+    def one(c, where, why=""):
+        if not isinstance(c, dict) or not isinstance(c.get("src"), str):
+            return
+        why = str(c.get("why") or "") + " " + why
+        n = (1 if isinstance(c.get("face"), list) else 0) + (len(c["faces"]) if isinstance(c.get("faces"), list) else 0)
+        try:
+            t0 = float(c.get("in", 0))
+            t1 = float(c.get("out", t0 + 0.08))
+        except (TypeError, ValueError):
+            return
+        out.append({"where": where, "src": os.path.basename(c["src"]), "in": round(t0, 3), "out": round(t1, 3), "n": n,
+                    **({"wrong": True} if re.search(r"box (was|is) wrong|wrong box", why, re.I) else {})})
+    for i, c in enumerate(edl.get("clips") or []):
+        if not isinstance(c, dict):
+            continue
+        one(c, f"clips[{i}]")
+        for kind in ("burst", "split", "grid"):
+            for j, e in enumerate(c.get(kind) or []):
+                one(e, f"clips[{i}].{kind}[{j}]", str(c.get("why") or ""))
+    return out
+
+
+LONE_FACE = 0.33                                           # of the frame's height: a found face this tall with no named face
+
+
+def lost_lifts(now, before):
+    """Warning lines for clips that name fewer faces than the same moment did in the last run: the same file with
+    an overlapping in/out (or the same in point, for a burst entry)."""
+    out = []
+    for c in now:
+        old = [b for b in before or [] if b.get("src") == c["src"]
+               and (abs(b["in"] - c["in"]) < 0.021 or (b["in"] < c["out"] - 0.02 and c["in"] < b["out"] - 0.02))]
+        if not old:
+            continue
+        # the most boxes this moment ever named: the warning stays on every later run, not only the next one, until
+        # the clip's why says the box was wrong
+        was = max(max(b["n"], b.get("was", 0)) for b in old)
+        if c.get("wrong"):
+            continue
+        c["was"] = max(was, c["n"])
+        if was > c["n"]:
+            out.append(f"faces: {c['where']} ({c['src']} {c['in']:g}-{c['out']:g}) named {was} face box(es) in an earlier run and "
+                       f"names {c['n']} now. A face that is not named is not lifted and not held to the floor of {FLOOR:.0f}: the gate "
+                       "passes and the person is darker than before. Keep the box if the shot is about that person (or use another "
+                       "take); un-name it only when the box was wrong, and say so in the clip's why with the words \"box was wrong\": "
+                       "this warning stays until then")
+    return out
+
+
 def level_blocks(rows, clips, have=()):
     """[(kind, clip index, text)] read from the NUMBERS of the levels table (render.py --levels --json "rows").
     render.py words its face and milky warnings only for a graded look, so a film with "look": "none" (or a bw
     clip) would pass on warning text alone. One block a kind and clip; `have` = the (kind, clip) pairs the warning
     text already blocked. Blocks: a named face (role face / faces) under the floor; a face the detector found under
-    40 that is at least half as big as the biggest named face of that frame; darkest 1% over 20; brightest 1% over
+    40 that is at least half as tall as the tallest named face of that frame (or larger than the biggest in
+    area); darkest 1% over 20; brightest 1% over
     250 (the last two not on clips with fx bw, cctv or camcorder, which lift or crush on purpose)."""
     have, out = set(have), []
     area = lambda f: max(f["box"][2] - f["box"][0], 0) * max(f["box"][3] - f["box"][1], 0) if len(f.get("box") or []) == 4 else 0.0
+    tall = lambda f: max(f["box"][3] - f["box"][1], 0) if len(f.get("box") or []) == 4 else 0.0
     num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
     for row in rows:
         ci = row.get("clip")
@@ -90,18 +152,42 @@ def level_blocks(rows, clips, have=()):
             if f["luma"] < FLOOR:
                 once("face", f"{where}: a named face is {f['luma']:.0f} of 255, under the floor of {FLOOR:.0f}")
         big = max((area(f) for f in named), default=0.0)
+        high = max((tall(f) for f in named), default=0.0)
         for f in row.get("faces") or []:
-            if f.get("role") == "found" and num(f.get("luma")) and f["luma"] < 40 and big > 0 and area(f) >= 0.5 * big \
-                    and top.get("faces") is not False:
+            # by HEIGHT: a face 0.59 of the named face's height is a second subject, and only 0.35 of its area
+            if f.get("role") == "found" and num(f.get("luma")) and f["luma"] < 40 and big > 0 \
+                    and (tall(f) >= 0.5 * high - 1e-6 or area(f) >= big) and top.get("faces") is not False:
                 once("face", f"{where}: a face the detector finds at {json.dumps(f.get('src_box'))} of the source is {f['luma']:.0f} "
-                             "of 255 and at least half as big as the named face: a second subject nobody can read. Add it to "
+                             f"of 255 and {tall(f) / max(high, 1e-6):.2f} of the named face's height (half or more blocks): a second subject nobody can read. Add it to "
                              "\"faces\", use another take, or set \"faces\": false if it is not a person the shot is about")
+            # no face named in the frame at all: a dark found face that is a third of the frame's height is the shot's
+            # subject, and nothing else in the gate would hold it to anything
+            elif f.get("role") == "found" and num(f.get("luma")) and f["luma"] < 40 and big <= 0 and tall(f) >= LONE_FACE \
+                    and top.get("faces") is not False and top.get("face") is not False:
+                once("face", f"{where}: a face the detector finds at {json.dumps(f.get('src_box'))} of the source is {f['luma']:.0f} "
+                             f"of 255 and {tall(f):.2f} of the frame's height, and the clip names no face: the shot's subject, and nobody can "
+                             "read it. Name it with \"face\" (it is then lifted), use another take, or set \"face\": false if it is not a person")
         if not any(x in fx for x in ("bw", "cctv", "camcorder")):
             if num(row.get("p1")) and row["p1"] > 20:
                 once("milky", f"{where}: darkest 1% is {row['p1']:.0f} of 255 (target 16 or lower): milky blacks")
             if num(row.get("p99")) and row["p99"] > 250:
                 once("clipped", f"{where}: brightest 1% is {row['p99']:.0f} of 255 (ceiling 250): clipped highlights")
     return out
+
+
+def verdict_of(nb, counted, rnd, unchanged_clean, final_judged, weak):
+    """The stop rule. nb = what blocks; counted = this run is a round; rnd = its number; unchanged_clean = no clip
+    changed since a last run that had nothing blocking; final_judged = this is the --final gate and a film was
+    judged; weak = weaknesses given with --weak."""
+    if nb and counted and rnd >= MAX_ROUNDS:
+        return "STOP-BLOCKED"
+    if nb:
+        return "BLOCKED"
+    if unchanged_clean or rnd >= MAX_ROUNDS:
+        return "STOP"
+    if final_judged and weak >= 3:
+        return "STOP"                                      # the master of a gated edit list, its three weaknesses written:
+    return "REVISE"                                        # nothing is left to revise, so no second identical run
 
 
 def main(argv):
@@ -164,6 +250,8 @@ def main(argv):
         print("VERDICT: STOP. Show Joe once (review.py), then gate one alternative that differs in one named choice.")
         return 0
     steps, blocking, warns = {}, [], []
+    named = named_faces(edl)
+    warns += lost_lifts(named, (prev or {}).get("named_faces"))
 
     def block(kind, text, clip=None):
         blocking.append({"kind": kind, "clip": clip, "text": text[:300]})
@@ -313,10 +401,12 @@ def main(argv):
                     warns.append(w)
             faces = [f["luma"] for row in lv.get("rows") or [] for f in row.get("faces") or []
                      if f.get("role") in ("face", "faces") and isinstance(f.get("luma"), (int, float))]
+            found_n = 0
             for kind, ci, text in level_blocks(lv.get("rows") or [], clips, {(b["kind"], b["clip"]) for b in blocking}):
                 n[kind] += 1
+                found_n += "the detector finds" in text
                 block(kind, text, ci)
-            steps["levels"] = {"ok": not any(n.values()), **n, "faces_read": len(faces), "darkest_face": min(faces) if faces else None, "s": dt}
+            steps["levels"] = {"ok": not any(n.values()), **n, "face_found": found_n, "faces_read": len(faces), "darkest_face": min(faces) if faces else None, "s": dt}
         except ValueError:
             steps["levels"] = {"ok": False, "s": dt}
             block("levels", "render.py --levels failed: " + (r.stderr.strip() or r.stdout.strip())[-200:])
@@ -338,22 +428,13 @@ def main(argv):
     not_counted = ("no film was judged" if not judged else
                    "the shots are still draft.py's placeholders" if any(b["kind"] == "draft-why" for b in blocking) else None)
     counted = not_counted is None
-    if nb and counted and rnd >= MAX_ROUNDS:
-        verdict = "STOP-BLOCKED"
-    elif nb:
-        verdict = "BLOCKED"
-    elif changed == [] and last and not last.get("blocking"):
-        verdict = "STOP"
-    elif rnd >= MAX_ROUNDS:
-        verdict = "STOP"
-    else:
-        verdict = "REVISE"
+    verdict = verdict_of(nb, counted, rnd, changed == [] and bool(last) and not last.get("blocking"), final and judged, len(weak))
     history.append({"run": run_no, "round": rnd, "counted": counted, "edl": whole, "clips": hashes, "blocking": nb,
                     "warnings": len(warns), "mode": mode, "changed": changed, "verdict": verdict})
     gate = {"edl": os.path.abspath(edl_path), "label": label, "film": film, "mode": mode, "run": run_no, "round": rnd,
             "counted": counted, "not_counted_because": not_counted, "max_rounds": MAX_ROUNDS,
             "verdict": verdict, "blocking": blocking, "warnings": warns, "steps": steps, "changed_clips": changed,
-            "weaknesses": weak, "sheet_pages": (sheet or {}).get("pages") or [], "history": history,
+            "weaknesses": weak, "named_faces": named, "sheet_pages": (sheet or {}).get("pages") or [], "history": history,
             "not_judged": "which hook, shot or cut is better; motion and sound were measured, not watched or heard"}
     json.dump(gate, open(gpath, "w", encoding="utf-8"), indent=1)
     # ---- the scorecard: 15 lines
@@ -372,7 +453,8 @@ def main(argv):
          f"{st('cuts')}  4 cuts     " + (f"{cu.get('unseen_hard', '?')} planned cut(s) with no change in the picture, {cu.get('unplanned_changes', '?')} change(s) away from a cut" if cu else "not run"),
          f"{st('qc')}  5 qc       " + (f"{qc_.get('fails', '?')} fail(s), {qc_.get('lufs', '?')} LUFS, {qc_.get('true_peak', '?')} dBTP" if qc_ else "not run"),
          f"{st('sound')}  6 sound    " + (f"{so.get('fails', '?')} FAIL, {so.get('warns', '?')} WARN" if so else "not run"),
-         f"{st('levels')}  7 levels   " + (f"named faces under 50: {le.get('face', '?')} (darkest {le.get('darkest_face', '?')} of {le.get('faces_read', '?')} read), "
+         f"{st('levels')}  7 levels   " + (f"faces blocking: {le.get('face', '?')} ({le.get('face', 0) - le.get('face_found', 0) if isinstance(le.get('face'), int) else '?'} named under 50, "
+                                           f"{le.get('face_found', 0)} found under 40; darkest named face {le.get('darkest_face', '?')} of {le.get('faces_read', '?')} read), "
                                            f"milky {le.get('milky', '?')}, clipped {le.get('clipped', '?')}, edges {le.get('edges', '?')}" if le else "not run"),
          f"{st('sheet')}  8 sheet    " + (f"{sh.get('with_tiles', '?')} of {sh.get('segments', '?')} segments on {len(sh.get('pages') or [])} page(s): {os.path.join(outdir, 'sheet')}" if sh else "not run"),
          f"blocking: {nb}" + ("" if not nb else "  (" + ", ".join(f"{v} {k}" for k, v in sorted(kinds.items())) + ")"),
@@ -382,14 +464,23 @@ def main(argv):
          {"BLOCKED": (f"VERDICT: BLOCKED. Fix what blocks, then gate again (round {rnd + 1} of {MAX_ROUNDS})." if counted else
                       f"VERDICT: BLOCKED. Fix what blocks, then gate again. This run is not a round ({not_counted}): the next is still round {rnd} of {MAX_ROUNDS}."),
           "STOP-BLOCKED": f"VERDICT: STOP after {MAX_ROUNDS} rounds with {nb} still blocking. Show Joe once and say plainly what still blocks.",
-          "STOP": "VERDICT: STOP. Nothing blocks" + (" and the round changed no clip" if changed == [] else f" after {MAX_ROUNDS} rounds")
+          "STOP": "VERDICT: STOP. Nothing blocks" + (" and the round changed no clip" if changed == [] and last and not last.get("blocking")
+                                                       else f" after {MAX_ROUNDS} rounds" if rnd >= MAX_ROUNDS
+                                                       else " on the master and the three weaknesses are written: say them to Joe")
                   + ". Show Joe once, then gate ONE alternative (other hook, drop image or track start).",
           "REVISE": "VERDICT: REVISE. Nothing blocks. Read EVERY sheet page, write three weaknesses with clip indexes (--weak), "
-                    "revise, gate again; an unchanged edit list then answers STOP."}[verdict],
+                    + ("and run this --final gate again with them: it then answers STOP (nothing is rendered again)." if final else
+                       "revise, gate again; an unchanged edit list then answers STOP.")}[verdict],
          f"gate.json: {gpath}   (faults measured; nothing was watched in motion or heard)"]
     print("\n".join(L))
     return 1 if nb else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:                                                 # "<script> -h | head": the reader left; no traceback
+        code = main(sys.argv[1:])
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        code = 0
+    sys.exit(code)

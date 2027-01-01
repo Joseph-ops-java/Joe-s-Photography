@@ -23,6 +23,8 @@ them too.
   --write FILE  write the edit list with the trusted boxes added (never overwrites the input unless you name it)
   --all         also re-check clips that already have a box, and report where the detector disagrees; and list
                 every OTHER face of each clip's middle frame with its box and luma, ready for "faces": [[...]]
+A ramped or reversed clip is looked at first on the frame the film shows at the clip's middle (through the ramp),
+which is the frame render.py's levels table reads: the printed "at Ns" is that source time.
 Exit 0 always when the edit list could be read; 2 on bad input or when the detector is unavailable.
 """
 import json, os, subprocess, sys
@@ -116,10 +118,33 @@ def measure(rgb, box):
     return float(np.median(y[r0:r1, c0:c1])), float(np.percentile(y, 2))
 
 
-def find(det, src, t_in, t_out):
-    """Best face over three frames of [t_in, t_out): {"face", "t", "luma", "black", "flag"} or None."""
+def shown_mid(c, t_in, t_out):
+    """Source time of the frame in the MIDDLE OF THE CLIP AS THE FILM SHOWS IT, when that is not the middle of the
+    source span: a ramped clip spends most of its screen time in its slow part, and a reversed one runs from its out
+    point. That frame is the one render.py's levels table reads, so the box found here is the box it checks. None
+    for a plain clip (the two middles are the same)."""
+    if not isinstance(c, dict) or not (c.get("ramp") or c.get("reverse")):
+        return None
+    try:
+        import render as R
+
+        class _Ramp:                                       # the renderer's own ramp arithmetic, without a render
+            ramp_points, ramp_out, ramp_src = R.Render.ramp_points, R.Render.ramp_out, R.Render.ramp_src
+        cc = dict(c, **{"in": float(t_in), "out": float(t_out)})
+        r = _Ramp()
+        t = r.ramp_src(cc, r.ramp_out(cc, t_out - t_in) / 2)
+        return t_out - t if c.get("reverse") else t_in + t
+    except Exception:
+        return None
+
+
+def find(det, src, t_in, t_out, first=None):
+    """Best face over three frames of [t_in, t_out): {"face", "t", "luma", "black", "flag"} or None. `first` = the
+    source time to look at first in place of the span's middle (shown_mid)."""
     span = max(t_out - t_in, 0.04)
     ts = [t_in + span * k for k in (0.5, 0.15, 0.85)] if span > 0.3 and not is_still(src) else [t_in + span / 2]
+    if first is not None and not is_still(src):
+        ts[0] = first
     best = None
     for t, fr in zip(ts, frames(src, ts)):
         hit = det.best(fr)
@@ -186,7 +211,7 @@ def main():
         if had is False:                                    # looked at by the editor: no face to expose for. Still
             n_off += 1                                      # read, so a person in silhouette is not invisible
             src = path(c["src"])
-            hit = find(det, src, t0, t1) if os.path.exists(src) else None
+            hit = find(det, src, t0, t1, shown_mid(c, t0, t1)) if os.path.exists(src) else None
             if hit and not hit["small"]:
                 n_seen += 1
                 print(f"{where} {os.path.basename(src)} {t0:.2f}-{t1:.2f}: marked \"face\": false, but a face is found at "
@@ -201,7 +226,8 @@ def main():
         if not os.path.exists(src):
             print(f"{name}: source not found")
             continue
-        hit = find(det, src, t0, t1)
+        mid_ = shown_mid(c, t0, t1)
+        hit = find(det, src, t0, t1, mid_)
         if not hit:
             print(f"{name}: no face found" + (" (the clip has a box: check it by eye)" if had else ""))
             continue
@@ -220,7 +246,7 @@ def main():
             added += 1
         print(line)
         if "--all" in a:                                    # every other face of the middle frame, to paste as "faces"
-            tm = t0 + max(t1 - t0, 0.04) / 2
+            tm = mid_ if mid_ is not None and not is_still(src) else t0 + max(t1 - t0, 0.04) / 2
             fr_ = frames(src, [tm])
             rest = []
             for b, sc in (det.all(fr_[0], 0.6) if fr_ else []):
@@ -246,4 +272,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:                                                 # "<script> -h | head": the reader left; no traceback
+        code = main()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        code = 0
+    sys.exit(code)

@@ -69,6 +69,9 @@ Needs ffmpeg and ffprobe on PATH and python3 with numpy. Optional: Node + Playwr
                                                # the setup held back until the drop: "band", "lp" (under to_hz) or
                                                # "hp" (over from_hz), "db" down, opening over the last open_s
                                                # seconds (default: one "beat"); only "until" is needed
+                                               # + "speech": true when a spoken line is PART OF THE MUSIC FILE (a
+                                               # recut of an export): the band is then 250-4000 Hz at -3 dB, which
+                                               # keeps the consonants (the default thins 1.5-3 kHz by about 20 dB)
             "filter_until": 6.0,               # shorthand, as before: low-passed until this time, opens over 0.15 s
             "filter_hz": 900,                  # how muffled: cutoff in Hz (default 900; under about 500 a phone
                                                # speaker plays almost nothing)
@@ -210,7 +213,10 @@ Needs ffmpeg and ffprobe on PATH and python3 with numpy. Optional: Node + Playwr
     {"black": 1.5, "signoff": "JOE SAW THIS",  # sign-off card. How it arrives follows the music: a white pop and
      "signoff_in": "auto"|"pop"|"fade",        # an impact (if a kit is found) only when the second before it is
      "signoff_out": 0.4,                       # within 6 dB of the film's loudest 3 s; after a quiet ending it
-     "signoff_clip": "tag.mov"},               # fades up from black over 0.5 s, no impact. It fades out over
+     "signoff_clip": "tag.mov"},               # fades up from black over 0.5 s, no impact. The pop is a white
+                                               # FLASH: on "auto" it is also left off when the film already has
+                                               # its one flash or the last picture is dark; "pop" forces it (and
+                                               # rules_check.py counts it in rule 3), "fade" is off. It fades out over
                                                # "signoff_out" seconds (default 0.4 or a quarter of the card if
                                                # shorter; an asked value 0-2, at most half the card;
                                                # 0 = hold). "signoff_clip": Joe's own tag as a video or an image
@@ -243,9 +249,27 @@ Needs ffmpeg and ffprobe on PATH and python3 with numpy. Optional: Node + Playwr
                                                # trims it by up to 6 dB either way around 0.7. Optional: "in",
                                                # "out" (seconds of the file), "fade_in", "fade_out", "pan" (-1..1),
                                                # "reverse": true
+  # Joe's asset packs by name (reference.md 17; $JOE_PACKS names the pack table, scripts/packs.py fetches one member
+  # at a time into a cache outside the repository; without the table these keys are left out with one note):
+  #   on a clip   "trans": {"pack": "transitions", "name": "Film Burn Orange Mid"} or "trans": "pack:<name>"
+  #               "overlay": {"name": "Light Leaks Side", "strength": 0.6, "at": 0.2}, "texture": {"name": ...}
+  #   top level   "overlays": [{"name", "at", "dur", "clip", "blend", "strength", "in", "loop", "fade", "cap"}],
+  #               "texture": {...}, "grain": {"name": "Grain Flat Grey"}, "flash": {"name": ...}
+  #               a transition also takes "peak" (seconds into the plate that land on the cut) and "dur"; a layer
+  #               "fit": "stretch" | "crop" (a 16:9 plate on a film of another shape) and "say_so": true (a plate
+  #               that carries someone else's text, used on Joe's word). Opaque plates, mattes and the Punch Hole
+  #               family are refused as transitions; a layer the black cap would turn under 0.25 is left out
+  #   in "sfx"    {"pack": "sfx", "name": "<words of its name>", "hit": 10.38}   ("hit" = where its peak lands;
+  #               also on a plain {"src", "hit"}); "ambience": {"pack": "sfx", "name": "<a crowd or room bed>"}
   "ambience": {"src": "room.wav", "in": 0, "gain": 0.25, "at": 0},   # a bed of venue sound under the film;
                                                # high-passed at 120 Hz, silent in a hole
+  "film": {"title": "Games Night", "date": "17.11", "year": "2026",   # what the film is called and when: nothing
+           "note": "one line about the night", "role": "Shot + Edit", "slug": "games-night"},   # is drawn from it;
+                                               # deliver.py names the delivery set and fills the site's film-list
+                                               # line from it (all optional)
   "titles": [ {"text": "AFTRS", "start": 0, "end": 12, "pos": "left"|"right"|"center"|"sub",
+               "inset": 0.05,                      # left / right: distance from that frame edge as a share of the
+                                               # width (default 0.05, title-safe; --check warns under it)
                "y": 0.12,                          # optional: the title's vertical centre, 0.04-0.96 of the frame
                                                # height (default: mid-height; "sub" sits at 0.80). Use it to move a
                                                # title off a face or onto a dark part of the picture (sky, floor)
@@ -381,14 +405,17 @@ SOUND_KEYS = {"top": {"ambience"},
 MOTION_KEYS = {"top": {"shutter", "letterbox"},
                "clip": {"shutter", "stabilise", "inset"},
                "sub": {"shutter"}}
-TEXT_KEYS = {"top": {"face"},
+TEXT_KEYS = {"top": {"face", "film"},
              "title": {"face", "exit"},
              "captions": {"style", "fix", "max_chars"}}
+PACK_KEYS = {"top": {"overlays", "texture", "grain", "flash"},       # Joe's asset packs by name: Render.pack_keys
+             "clip": {"overlay", "texture"},
+             "sfx": {"pack", "name", "hit"}}
 
 
 def new_keys(place):
     """The keys the three packages have added for one place of the edit list (see KEY_PLACES)."""
-    return set().union(*(set(t.get(place, ())) for t in (SOUND_KEYS, MOTION_KEYS, TEXT_KEYS)))
+    return set().union(*(set(t.get(place, ())) for t in (SOUND_KEYS, MOTION_KEYS, TEXT_KEYS, PACK_KEYS)))
 PHOTO_FPS = 25            # a film made only of photos: his Sony video is 25/50 fps, so photos and video cut together
                           # without a rate conversion; a slow move steps far less than a pixel per frame either way
 WARN = []
@@ -795,6 +822,7 @@ class Render:
         self._lut, self._meas, self._tw, self._flat, self._stretch, self._cube = {}, {}, {}, {}, {}, {}
         self._sfaces, self._sgeo, self.photo_note = {}, {}, None
         self._tracks, self._pg, self._left = {}, {}, set()
+        self._inset_said = set()
         self._used, self._aac, self.progress = set(), {}, None     # cache files of this run; encoded mixes; a say(text) hook
 
     # ------------------------------------------------------------ validation
@@ -1040,6 +1068,7 @@ class Render:
 
     def validate(self):
         e = self.edl
+        self.pack_keys()                                   # hook (packs): pack layers and sounds, before the checks
         self.check_keys(e, TOP_KEYS, "EDL", "top")
         self.check_pregrade(e, "EDL")
         if not isinstance(e.get("clips"), list) or not e["clips"]:
@@ -1227,8 +1256,9 @@ class Render:
             w = f"titles[{i}]"
             if not isinstance(t, dict):
                 raise EDLError(f"{w}: must be an object")
-            self.check_keys(t, {"text", "start", "end", "pos", "y", "anim", "size", "color", "sub"}, w, "title")
+            self.check_keys(t, {"text", "start", "end", "pos", "y", "anim", "size", "color", "sub", "inset"}, w, "title")
             self.num(t, "y", w, lo=0.04, hi=0.96)
+            self.num(t, "inset", w, lo=0, hi=0.3)
             if not isinstance(t.get("text"), (str, int, float)) or isinstance(t.get("text"), bool) or not str(t["text"]).strip():
                 raise EDLError(f"{w}: needs \"text\"")
             if t.get("pos", "center") not in ("left", "right", "center", "sub"):
@@ -1342,6 +1372,12 @@ class Render:
         if isinstance(e.get("music"), dict):
             reads.append((e["music"]["src"], "the music"))
         reads += [(x["src"], f"sfx[{i}]") for i, x in enumerate(e.get("sfx", []))]
+        if isinstance(e.get("ambience"), dict) and isinstance(e["ambience"].get("src"), str):
+            reads.append((self.path(e["ambience"]["src"]), "the ambience"))
+        for i, c in enumerate(e["clips"]):                 # a second picture on a clip: another file the render reads
+            io = c.get("inset") if isinstance(c, dict) else None
+            if isinstance(io, dict) and isinstance(io.get("src"), str) and io["src"] != "self":
+                reads.append((self.path(io["src"]), f"clips[{i}] \"inset\""))
         for k_, v_ in ((e.get("captions") or {}).get("words") or {}).items():
             reads += [(self.path(v_), "a captions word file"), (self.path(k_), "a captions source")]
         reads.append((self.font_src, "the font"))
@@ -1374,9 +1410,14 @@ class Render:
             f = m.get("filter")
             if f is not None:
                 shape = ("music: filter must be {\"until\": t} with optional \"type\" (\"band\", \"lp\" or \"hp\"), "
-                         "\"from_hz\", \"to_hz\", \"open_s\" and \"db\"")
-                if not isinstance(f, dict) or set(f) - {"type", "from_hz", "to_hz", "until", "open_s", "db"}:
+                         "\"from_hz\", \"to_hz\", \"open_s\", \"db\" and \"speech\"")
+                if not isinstance(f, dict) or set(f) - {"type", "from_hz", "to_hz", "until", "open_s", "db", "speech"}:
                     raise EDLError(shape)
+                if not isinstance(f.get("speech", False), bool):
+                    raise EDLError("music.filter: speech must be true or false (true = a spoken line is part of the music "
+                                   "file itself, so the setup keeps the band the words need)")
+                if f.get("speech") and f.get("type", "band") != "band":
+                    raise EDLError("music.filter: \"speech\": true belongs to the band filter (leave \"type\" out)")
                 if f.get("type", "band") not in ("band", "lp", "hp"):
                     raise EDLError(shape + f" (got type {json.dumps(f.get('type'))[:30]})")
                 self.num(f, "until", "music.filter", need=True)
@@ -1384,7 +1425,7 @@ class Render:
                 hi = self.num(f, "to_hz", "music.filter", lo=100, hi=20000)
                 self.num(f, "open_s", "music.filter", lo=0, hi=10)
                 self.num(f, "db", "music.filter", lo=-24, hi=0)
-                if f.get("type", "band") == "band" and (lo or 250) >= (hi or 1500):
+                if f.get("type", "band") == "band" and (lo or 250) >= (hi or (4000 if f.get("speech") else 1500)):
                     raise EDLError("music.filter: from_hz must be under to_hz (the band the setup keeps)")
                 if f["until"] <= float(m.get("at", 0)):
                     warn(f"music.filter: \"until\" ({f['until']}) is not after the music starts; nothing is filtered")
@@ -1618,6 +1659,15 @@ class Render:
             if not os.path.isfile(self.face_src(v)):
                 raise EDLError(f"{where}: the font for face \"{v}\" is missing from the skill ({self.face_src(v)})")
         face(e, "face")
+        fm = e.get("film")                                 # what the film is called and when: read by deliver.py only
+        if fm is not None:
+            keys = {"title", "date", "year", "note", "role", "slug"}
+            if not isinstance(fm, dict) or set(fm) - keys - META or not all(isinstance(v, str) and v.strip() for k, v in fm.items() if k in keys):
+                raise EDLError("film must be {\"title\": \"Games Night\", \"date\": \"17.11\", \"year\": \"2026\"} with optional "
+                               "\"note\" (one line about the night), \"role\" and \"slug\" (the file name on the site), each a "
+                               "text: deliver.py names the delivery set and fills the site's film-list line from it")
+            if "slug" in fm and not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", fm["slug"]):
+                raise EDLError("film: \"slug\" is the file name on the site: lower-case letters, digits and hyphens (\"games-night\")")
         if e.get("face") and e.get("font"):
             warn("face: both \"face\" and \"font\" are given; titles are set in the face, and \"font\" is only used by "
                  "kinetic captions")
@@ -2022,6 +2072,27 @@ class Render:
                 o += (t1 - t0) / (v1 - v0) * math.log((v0 + (v1 - v0) * a / (t1 - t0)) / v0)
         return o
 
+    def ramp_src(self, c, o):
+        """Source time (seconds after in) shown at output second o of the clip: ramp_out the other way round.
+        ramp_out rises with T, so the answer is found by halving."""
+        lo, hi = 0.0, max(float(c.get("out", c["in"])) - float(c["in"]), 0.0)
+        if o <= 0:
+            return 0.0
+        if self.ramp_out(c, hi) <= o:
+            return hi
+        for _ in range(40):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if self.ramp_out(c, mid) < o else (lo, mid)
+        return (lo + hi) / 2
+
+    def src_time(self, c, o):
+        """Source time (absolute seconds) of the frame shown o seconds into a clip's own stretch of the film:
+        through its speed or ramp, and from the out point backwards when it is reversed. A photo is always its in."""
+        if probe(c["src"]).get("still"):
+            return float(c["in"])
+        t = self.ramp_src(c, o)
+        return float(c["out"]) - t if c.get("reverse") else float(c["in"]) + t
+
     def ramp_expr(self, c, snap=None):
         """The setpts expression of the clip's speed or ramp. snap = (film fps, source fps) when the frames are
         to be averaged afterwards (the accumulated shutter): in a stretch at a constant speed that shows every source
@@ -2199,6 +2270,51 @@ class Render:
         self._mlev = out
         return out
 
+    def film_flash(self):
+        """What the film already uses as its one flash (rule 3), in words, or "": a flash or invert fx, a burst with
+        "flash": true, a flash clip (blown-out source under "look": "none" for 0.12 s or less, or a why starting
+        "flash:") or a pack flash plate. The end card's pop would be a second one."""
+        if self.edl.get("flash"):
+            return "a pack flash"
+        hf = 0.5 / self.fpsf
+        for it in self.items:
+            c = it["c"]
+            if it["kind"] != "clip":
+                continue
+            w = f"clips[{it['idx']}]"
+            fx = c.get("fx", [])
+            if set([fx] if isinstance(fx, str) else fx) & {"flash", "invert"}:
+                return f"fx on {w}"
+            if it.get("flash_next"):
+                return f"the burst at {w}"
+            if not it.get("burst") and (str(c.get("why", "")).strip().lower().startswith("flash:")
+                                        or (c.get("look") == "none" and it["nf"] / self.fpsf <= 0.12 + hf)):
+                return f"the flash clip {w}"
+        return ""
+
+    def dark_before(self, it):
+        """Mean full-range luma (0-255) of the source frame the last picture before a card ends on: None when that
+        is not a plain video clip or photo (a split, a gap, a burst) or cannot be read; a black gap reads 0."""
+        k = self.items.index(it)
+        if not k:
+            return None
+        pv = self.items[k - 1]
+        if pv["kind"] == "black":
+            return 0.0
+        c = pv["c"]
+        if pv["kind"] != "clip" or "src" not in c:
+            return None
+        try:
+            p = probe(c["src"])
+            t = float(c["in"]) if p.get("still") or "out" not in c else self.src_time(c, max(pv["nf"] - 1, 0) / self.fpsf)
+            vf = "scale=64:36:flags=area:in_range=" + in_range(p) + ":out_range=pc,format=gray"
+            raw = subprocess.run(["ffmpeg", "-v", "error", "-nostdin"] + ([] if p.get("still") else ["-ss", f"{max(t - 0.02, 0):.4f}"])
+                                 + ["-i", c["src"], "-an", "-vf", vf, "-frames:v", "1", "-f", "rawvideo", "-"],
+                                 capture_output=True).stdout
+            return float(np.frombuffer(raw[:64 * 36], np.uint8).mean()) if len(raw) >= 64 * 36 else None
+        except (EDLError, OSError, KeyError, ValueError, TypeError):
+            return None
+
     def signoff_plan(self):
         """How each sign-off card opens. A white pop and an impact belong to a loud ending; after a quiet one they
         are a slap, so the card then fades up from black. "auto" measures the music: the last second before the
@@ -2228,6 +2344,18 @@ class Render:
                     mode = "pop" if rel >= -6 else "fade"
                     why = (f"the second before it is {'at' if rel > -0.5 else f'{-rel:.0f} dB under'} the film's loudest passage"
                            + (", a loud ending" if mode == "pop" else ", a quiet ending"))
+                    if mode == "pop":
+                        # the pop is a white flash. It counts against rule 3's one flash, and after a dark last
+                        # picture it is a slap in the face: left on "auto" the card then fades up instead
+                        fl, dk = self.film_flash(), self.dark_before(it)
+                        lim = float((STYLE.get("endcard") or {}).get("pop_dark_below", 60))
+                        if fl:
+                            mode, why = "fade", why + f", but the film already has its one flash ({fl}; rule 3)"
+                        elif dk is not None and dk < lim:
+                            mode, why = "fade", why + (f", but the last picture is dark (mean {dk:.0f} of 255 in the source, "
+                                                       f"under {lim:.0f}): a white frame straight off it is a slap")
+                        else:
+                            why += ", and the pop is the film's one flash (rule 3)"
             fo = c.get("signoff_out")
             fo = min(0.4, d / 4) if fo is None else min(float(fo), d / 2)
             tag = c.get("signoff_clip", self.edl.get("signoff_clip"))
@@ -4061,6 +4189,8 @@ class Render:
         for x in c.get("fx", []):
             if x == "bw":
                 f.append("hue=s=0,eq=contrast=1.15")
+            elif x == "flash" and getattr(self, "_pack_flash", False):
+                pass                                       # the flash is a pack plate, laid on in encode() (pack_plan)
             elif x == "flash":
                 f.append(self.flash_lines(tw, th, f"exp(-max(T-{t0:.4f},0)/{dec})", f"between(t,{t0 - 0.5 / fps:.4f},{t0 + span:.4f})"))
             elif x == "strobe":
@@ -4548,6 +4678,17 @@ class Render:
         cs = np.concatenate([[0.0], np.cumsum(p)])
         return 10 * math.log10(max(float((cs[k:] - cs[:-k]).max()) / k, 1e-14))
 
+    @staticmethod
+    def band_db(x, lo, hi):
+        """Level in dB of a mono or stereo array between lo and hi Hz (its mean power there). For differences only."""
+        v = np.asarray(x, np.float64)
+        v = v.mean(1) if v.ndim == 2 else v
+        if len(v) < 64:
+            return -140.0
+        pw = np.abs(np.fft.rfft(v)) ** 2
+        fr = np.fft.rfftfreq(len(v), 1 / SR)
+        return 10 * math.log10(max(float(pw[(fr >= lo) & (fr < hi)].sum()) / len(v) ** 2, 1e-20))
+
     def filter_spec(self):
         """The setup filter of the music as (type, from_hz, to_hz, until, open_s, db), or None. "filter" is the full
         form; "filter_until" alone is the old low-pass (at "filter_hz", opening over 0.15 s) and stays as it was."""
@@ -4556,6 +4697,8 @@ class Render:
         if not isinstance(f, dict):
             return None
         sd = STYLE["sound"].get("setup_filter", {})
+        if f.get("speech"):                                # the line is in the music file: the band the words need
+            sd = dict(sd, **{"from_hz": 250, "to_hz": 4000, "db": -3, **STYLE["sound"].get("setup_filter_speech", {})})
         kind = f.get("type", sd.get("type", "band"))
         bt = self.edl.get("beat")
         beat = float(bt.get("period", 0) if isinstance(bt, dict) else bt or 0)
@@ -4723,6 +4866,12 @@ class Render:
         pk = float(env.max())
         on = int(np.argmax(env > 0.5 * pk))
         hit = on < int(0.15 * SR)
+        if hit and len(y) > 2 * SR:
+            # a long sound that starts at full level and keeps going (an atmosphere, a crowd cut in mid-roar) is not a
+            # hit: a hit has spent half its energy a second after its attack
+            ce_ = np.cumsum(np.square(env, dtype=np.float64))
+            if ce_[min(on + SR, len(ce_) - 1)] - ce_[on] < 0.5 * ce_[-1]:
+                hit = False
         short = False
         if hit:
             w0, w1 = on, min(on + int(0.15 * SR), len(y))
@@ -4769,6 +4918,57 @@ class Render:
             g = top - 20 * math.log10(pk)
             why += f", held to {top:g} dBFS peak" if short else ", at full scale"
         return g, hit, why
+
+    def level_sustain(self, y, a0, g, why, music, drops):
+        """A sound that is not a hit (a riser, a swell, an atmosphere) is held under what is playing for its whole
+        length, not only in its loudest half second. Above 400 Hz (what a phone plays), half second by half second:
+        a sound of 5 s or more (a bed) stays `sfx_rise_db` under the music as it plays there; a shorter one at most
+        6 dB over it. And in the 2 s before a drop it stays `drop_jump_db` + 2 under the music's level in the 2 s after
+        it, so the sound that builds the drop cannot take the drop's jump away. Returns (gain dB, text)."""
+        sd = STYLE["sound"]
+        N, n = len(music), len(y)
+        if n < SR // 2:
+            return g, why
+        y_hi, m_hi = self.band(y, 400), self.band(music[max(a0, 0):min(a0 + n, N)], 400)
+        k, over = SR // 2, (float(sd.get("sfx_rise_db", -3)) if n >= 5 * SR else 6.0)
+        worst = 0.0
+        for i in range(0, min(n, len(m_hi)) - k + 1, k):
+            b_ = self.lev(m_hi[i:i + k])
+            if b_ > -55:                                   # where the music plays at all (a hole is not a reference)
+                worst = max(worst, self.lev(y_hi[i:i + k]) + g - (b_ + over))
+        if worst > 0.5:
+            g -= worst
+            why += f", held {worst:.0f} dB more to stay " + (f"{-over:g} dB under" if over < 0 else f"within {over:g} dB of") + " the music as it plays"
+        jump = float(sd.get("drop_jump_db", 6)) + 2
+        for d in drops:
+            i0, i1 = int((d - 2.5) * SR) - a0, int((d - 0.1) * SR) - a0
+            j0, j1 = int(d * SR), min(int((d + 2) * SR), N)
+            if i1 - max(i0, 0) < SR // 4 or i0 >= n or j1 - j0 < SR // 2:
+                continue
+            pre = self.lev(y_hi[max(i0, 0):min(i1, n)]) + g
+            post = self.lev(self.band(music[j0:j1], 400))
+            if post > -55 and pre > post - jump:
+                g -= pre - (post - jump)
+                why += f", held {pre - (post - jump):.0f} dB more so the drop at {d:g} s keeps its jump"
+        return g, why
+
+    def level_bass(self, y, a0, why, music):
+        """No more bass from a sustained sound than the music plays above 400 Hz where it sounds: its part under
+        150 Hz is turned down until, in every half second, it is 6 dB under the music as it plays there (a
+        filtered setup has no bass of its own, and a deep atmosphere under it was +49 dB in the 40-120 Hz band)."""
+        N, n = len(music), len(y)
+        if n < SR // 2:
+            return y, why
+        low, m_hi = self.band(y, None, 150), self.band(music[max(a0, 0):min(a0 + n, N)], 400)
+        k, worst = SR // 2, 0.0
+        for i in range(0, min(n, len(m_hi)) - k + 1, k):
+            b_ = self.lev(m_hi[i:i + k])
+            if b_ > -55:
+                worst = max(worst, self.lev(low[i:i + k]) - (b_ - 6.0))
+        if worst > 0.5:
+            y = y - low * (1 - 10 ** (-worst / 20))
+            why += f", its bass under 150 Hz held {worst:.0f} dB, to 6 dB under the music's level there"
+        return y, why
 
     def build_audio(self):
         e, fps = self.edl, self.fpsf
@@ -4885,10 +5085,11 @@ class Render:
                 y[-f_:] *= np.linspace(1, 0, f_, dtype=np.float32)[:, None]
             abed = np.zeros((N, 2), np.float32)
             self.place(abed, self.band(y, lo=hp) if hp > 0 and len(y) > 64 else y, int(round(a_at * SR)))
-            if len(y) < (self.total - a_at - 0.5) * SR and "out" not in ab:
+            if len(y) < (self.total - a_at - 0.5) * SR and self.mode != "render":     # a render has said it in its check
                 warn(f"ambience: {os.path.basename(ab['src'])} ends {self.total - a_at - len(y) / SR:.1f} s before the film does")
         track = None                                       # the music as the track has it (gain and fades only)
         mute_eff = []
+        hole_g, holes = None, []                           # the holes' gain (0 inside, 5 ms ramps): effects that run into one take it too
         if m:
             at = float(m.get("at", 0))
             need = self.total - at + 0.5
@@ -4901,9 +5102,23 @@ class Render:
             spec = self.filter_spec()
             if spec and spec[3] > at:
                 x = self.sweep_filter(x, at, spec)
-                notes.append("setup filter: %s%s until %g s, opening over %.2f s" % (
+                # what the filter costs where consonants sit (1.5-3 kHz), against the track as the file has it, over
+                # the held part of the setup (before the band opens): a spoken line inside the music file pays this
+                fq = m.get("filter") or {}
+                n1 = min(int(round((spec[3] - spec[4] - at) * SR)), len(x), len(xt))
+                cost = self.band_db(x[:n1], 1500, 3000) - self.band_db(xt[:n1], 1500, 3000) if n1 > SR // 4 else None
+                own = [k_ for k_ in ("from_hz", "to_hz", "db") if k_ in fq]
+                which = ("the speech-safe band (\"speech\": true: a spoken line is in the music file)" if fq.get("speech") else
+                         "the default band") + (", with your own " + ", ".join(own) if own else "") if spec[0] == "band" else f"type {spec[0]}"
+                self.stems["setup_filter"] = {"kind": spec[0], "from_hz": spec[1], "to_hz": spec[2], "db": spec[5], "until": spec[3],
+                                              "open_s": spec[4], "speech": bool(fq.get("speech")),
+                                              "consonant_db": None if cost is None else round(cost, 1)}
+                notes.append("setup filter: %s%s until %g s, opening over %.2f s; %s" % (
                     f"{spec[1]:g}-{spec[2]:g} Hz" if spec[0] == "band" else f"under {spec[2]:g} Hz" if spec[0] == "lp" else f"over {spec[1]:g} Hz",
-                    f" at {spec[5]:+g} dB" if spec[5] else "", spec[3], spec[4]))
+                    f" at {spec[5]:+g} dB" if spec[5] else "", spec[3], spec[4], which)
+                    + ("" if cost is None else f". At 1.5-3 kHz, where consonants sit, the setup is {cost:+.1f} dB against the unfiltered track"
+                       + ("" if fq.get("speech") or cost > -4 else ": if a spoken line is part of the music file it is thinned by that "
+                          "much; \"filter\": {\"until\": t, \"speech\": true} keeps the band the words need (the drop then jumps less)")))
             elif m.get("filter_until") and m["filter_until"] > at:
                 lp = self.decode(m["src"], float(m.get("start", 0)), need, "lowpass=f=%d,lowpass=f=%d,volume=0.8" % (int(m.get("filter_hz", 900)), int(m.get("filter_hz", 900))))
                 lp, _ = self.dc_block(lp)
@@ -4997,6 +5212,8 @@ class Render:
                 g[up0:up1] = np.linspace(0, 1, r, dtype=np.float32)[:up1 - up0]
                 g[up1:min(up1 + r, N)] = 1
                 music *= g[:, None]
+                hole_g = g if hole_g is None else hole_g * g
+                holes.append((max(i0, 0), min(i1, N)))
                 if abed is not None:
                     abed *= g[:, None]                     # the hole is silence: the room tone stops with the music
             if mute_eff:
@@ -5049,6 +5266,9 @@ class Render:
             refs = {"full": self.loudest(track, 3.0), "hi": self.loudest(self.band(track, 400), 3.0),
                     "sub": self.loudest(self.band(track, None, 120), 1.0)}
         hp_sfx = float(sd.get("sfx_highpass_hz", 35))
+        spec_ = self.filter_spec() if m else None
+        drops_at = sorted({float(b) for _, b in (m.get("mute", []) if m else [])}
+                          | ({float(spec_[3])} if spec_ else {float(m["filter_until"])} if m and m.get("filter_until") else set()))
         for x in e.get("sfx", []):
             if x["at"] >= self.total:
                 warn(f"sfx at {x['at']}s is after the end of the film ({self.total:.2f}s)")
@@ -5070,20 +5290,47 @@ class Render:
                 y = y * np.array([math.cos(th), math.sin(th)], np.float32) * math.sqrt(2)
             a0 = int(round(x["at"] * SR))
             name = os.path.basename(x["src"])
+            if len(y) > N - a0 > 0 and (len(y) > 5 * SR or "_pack" in x) and "fade_out" not in x:
+                # a long sound the film ends inside (an atmosphere, a crowd): it fades over the film's last second
+                # instead of being cut dead on the last sample
+                y = y[:N - a0].copy()
+                k = min(int(1.0 * SR), len(y) // 2)
+                if k > 1:
+                    y[-k:] *= np.linspace(1, 0, k, dtype=np.float32)[:, None]
+                notes.append(f"{name} runs past the end of the film: faded out over its last {k / SR:.1f} s")
             pk0 = float(np.abs(y).max()) if len(y) else 0.0
             if refs and pk0 > 1e-4 and len(y) > 256 and m.get("sfx_level", sd.get("sfx_level", True)):
                 if hp_sfx > 0:
                     y = self.band(y, lo=hp_sfx)            # under 35 Hz nothing plays it and the limiter still pays for it
                 g, hit, why = self.level_effect(y, x, a0, track, music, refs)
+                sustained = not hit and ("_pack" in x or len(y) >= 5 * SR)      # the kit's own short swell and riser stay as they were
+                if sustained:
+                    g, why = self.level_sustain(y, a0, g, why, music, drops_at)
                 y = y * 10 ** (g / 20)
                 sub = self.band(y, None, 120)
                 e_sub = self.loudest(sub, min(0.5, len(y) / SR))
                 if e_sub > refs["sub"] + 0.5:               # no more bass than the track's own loudest second
                     y = y - sub * (1 - 10 ** ((refs["sub"] - e_sub) / 20))
                     why += f", sub held {e_sub - refs['sub']:.0f} dB"
+                if sustained:
+                    y, why = self.level_bass(y, a0, why, music)
+                if "mostly bass" in why and hit and "_pack" in x:
+                    warn(f"sfx {name} at {x['at']:g} s is mostly bass (above 400 Hz it is more than 10 dB under its whole level): "
+                         "a phone plays almost none of it, and it adds nothing to the drop there. packs.py kit picks an impact "
+                         "by the share of its attack above 400 Hz: take that one, or keep this for big speakers only")
                 lev_notes.append(f"{name} at {x['at']:g} s {20 * math.log10(max(float(np.abs(y).max()), 1e-6) / pk0):+.1f} dB ({why})")
             else:
                 y = y * float(x.get("gain", 1))
+            if hole_g is not None and len(y):
+                # the hole is silence for everything that was already playing when it began (a long sound, a tail):
+                # it takes the hole's gain as the music does. What starts in the hole or on the drop is left alone
+                for h0, h1 in holes:
+                    if a0 < h0 - int(0.05 * SR) and a0 + len(y) > h0:
+                        k0, k1 = h0 - int(0.01 * SR) - a0, min(h1 + int(0.01 * SR) - a0, len(y))
+                        if float(np.abs(y[max(h0 - a0, 0):min(h1 - a0, len(y))]).max(initial=0)) > 10 ** (-70 / 20):
+                            y = y.copy()
+                            y[k0:k1] *= hole_g[a0 + k0:a0 + k1, None]
+                            notes.append(f"{name} silenced in the hole at {h0 / SR:.2f} s")
             self.place(sfxb, y, a0)
             self.stems["sfx_each"].append((x["src"], float(x["at"]), y))
             # The music makes room for the ATTACK of a hit only: a short, shallow dip. An effect's tail does not hold
@@ -5251,7 +5498,20 @@ class Render:
                         bed_hi = self.band(bed, lo=500)
                     src, src_hi, what = bed, bed_hi, "the music and effects"
                 full, top = self.lev(src[j0:j1]) - self.lev(src[i0:i1]), self.lev(src_hi[j0:j1]) - self.lev(src_hi[i0:i1])
-                out.append(f"drop at {d:g} s: {top:+.1f} dB above 500 Hz, {full:+.1f} dB full range against the 2 s before"
+                fxn = ""
+                sfx_ = self.stems.get("sfx")
+                if sfx_ is not None and self.stems.get("music") is not None and float(np.abs(sfx_[i0:j1]).max(initial=0)) > 1e-4:
+                    # the same jump with the effects taken out (on the stems, before the master gain): what they cost or add
+                    wo = self.stems["music"] + (0 if said else self.stems["speech"]) + self.stems["amb"]
+                    wi_hi, wo_hi = self.band(wo + sfx_, lo=500), self.band(wo, lo=500)
+                    t_wi = self.lev(wi_hi[j0:j1]) - self.lev(wi_hi[i0:i1])
+                    t_wo = self.lev(wo_hi[j0:j1]) - self.lev(wo_hi[i0:i1])
+                    fxn = f" (before the master gain and limiter: {t_wi:+.1f} dB with the effects, {t_wo:+.1f} dB without the effects)"
+                    if t_wi < t_wo - 2.0:
+                        warn(f"drop at {d:g} s: the effects take {t_wo - t_wi:.1f} dB off its jump above 500 Hz ({t_wo:+.1f} dB without "
+                             f"them, {t_wi:+.1f} dB with): what plays in the 2 s before the drop is too loud for it. Lower the "
+                             "\"gain\" of the riser, swell or atmosphere there, or end it earlier")
+                out.append(f"drop at {d:g} s: {top:+.1f} dB above 500 Hz, {full:+.1f} dB full range against the 2 s before" + fxn
                            + (f" (music and effects alone: clips[{said[0]['idx']}] speaks in the setup)" if said else ""))
                 least = float(STYLE["sound"].get("drop_jump_db", 6))
                 if top < least and said:
@@ -5494,12 +5754,17 @@ class Render:
     def title_name(L):
         return (f"titles[{L['t']['_i']}]" if "_i" in L["t"] else "the sign-off") + f" \"{L['text'][:20]}\""
 
+    TITLE_INSET = 0.05        # a left or right title's distance from its frame edge, and the title-safe margin --check warns under
+
     def title_one(self, ti, t, titles, kin_ok):
         """Where and how one title is drawn: its lines, font(s), size, position and box. None when there is
         nothing to draw."""
         w, h = self.w, self.h
         col = STYLE["titles"]["main"]["color"]
-        pos = {"left": ("w*0.025", "(h-th)/2", h / 9.5), "right": ("w*0.975-tw", "(h-th)/2", h / 9.5),
+        # a left or right title stands "inset" of the frame width in from its edge: 5% (title-safe) unless asked.
+        # It was 2.5%, which a 3:4 or 4:5 crop of the film cuts into
+        ins = float(t.get("inset", self.TITLE_INSET))
+        pos = {"left": (f"w*{ins:.4f}", "(h-th)/2", h / 9.5), "right": (f"w*{1 - ins:.4f}-tw", "(h-th)/2", h / 9.5),
                "center": ("(w-tw)/2", "(h-th)/2", h / 9), "sub": ("(w-tw)/2", "h*0.80", max(w, h) / 36)}
         if h > w:   # 9:16: stack name/date in the safe middle band
             s9 = w / 5
@@ -5523,7 +5788,8 @@ class Render:
             return None
         clash = any(o is not t and o.get("pos") in ("left", "right") and o.get("pos") != p
                     and o["start"] < t["end"] and t["start"] < o["end"] for o in titles)
-        maxw = (0.455 if (p in ("left", "right") and clash and w >= h) else 0.90 if p in ("sub", "center") else 0.95) * w
+        maxw = ((0.48 - ins) if (p in ("left", "right") and clash and w >= h) else 0.90 if p in ("sub", "center")
+                else 1 - 2 * min(ins, self.TITLE_INSET) if p in ("left", "right") else 0.95) * w
         safe = self.reel_safe()
         if safe:
             maxw = min(maxw, safe[2] - safe[0])
@@ -5579,6 +5845,17 @@ class Render:
                 warn(f"reel: {self.title_name(L)} moved {abs(dy):.0f} px {'down' if dy > 0 else 'up'}"
                      + (f" and {abs(dx):.0f} px sideways" if abs(dx) >= 1 else "") + " to stay inside the part of a reel the "
                      f"app leaves clear (style.json delivery.reel.safe: {self.reel_safe_text()}; not checked on a phone)")
+        if "_i" in t and not (kin and anim == "lowerthird"):
+            # title-safe: 5% of the frame on every side (a crop to 3:4 or 4:5 and a TV's overscan both eat the edge)
+            near = [(e_, v_) for e_, v_ in (("left", bx / w), ("right", 1 - (bx + tw_) / w), ("top", by / h), ("bottom", 1 - (by + th_) / h))
+                    if v_ < self.TITLE_INSET - 0.002]
+            key = (t["_i"], tuple(e_ for e_, _ in near))
+            if near and key not in self._inset_said:
+                self._inset_said.add(key)
+                warn(f"titles: {self.title_name(L)} sits " + " and ".join(f"{max(v_, 0) * 100:.1f}% from the {e_} edge" for e_, v_ in near)
+                     + f" (title-safe is {self.TITLE_INSET * 100:g}% of the frame on every side; a 3:4 or 4:5 crop cuts into it). "
+                     + ("Raise its \"inset\" to 0.05 or leave it out" if t.get("inset") is not None and float(t["inset"]) < self.TITLE_INSET
+                        and any(e_ in ("left", "right") for e_, _ in near) else "Move it with \"y\" or make it smaller with \"size\""))
         L.update(anim=anim, kin=kin, lines=lines, fonts=fonts, size=size, widest=widest, box=(bx, by, bx + tw_, by + th_))
         return L
 
@@ -5669,6 +5946,7 @@ class Render:
         os.makedirs(d, exist_ok=True)
         fb = self.fallback_src()
         spec = {"template": t["anim"], "text": text, "sub": t.get("sub", ""), "pos": p, "size": size, "color": colr,
+                "inset": float(t.get("inset", self.TITLE_INSET)),
                 **({"y": float(t["y"])} if t.get("y") is not None else {}),
                 "font": self.font_file(L["font"]) if L else self.font, "w": self.w, "h": self.h, "fps": self.fpsf, "out": d,
                 **({"fallback": self.font_file(fb)} if fb else {}),
@@ -6031,6 +6309,7 @@ class Render:
                 raise EDLError(f"{out}: sound is {ad:.3f}s, planned {self.total:.3f}s")
             os.replace(part, out)
             self.grain_report(out, preset_name, cut)         # hook (motion and look): what grain the encode left
+            self.pack_report(out, preset_name, cut)          # hook (packs): blacks under each pack layer, measured
         finally:
             if os.path.exists(part):
                 try:
@@ -6040,6 +6319,871 @@ class Render:
         I, TP = self.loudness(["-i", out])
         return (f"{out}  {ow}x{oh} {self.fps_s} fps  {self.total:.2f}s  "
                 + (f"{I:.1f} LUFS, true peak {TP:.1f} dBTP" if I > -69 else "silent")), TP
+
+    # ---- packs: transitions, overlays, textures, grain and flash plates and sounds from Joe's licensed packs, by name.
+    # scripts/packs.py fetches one member at a time into a cache outside the repository. Every picture layer goes on
+    # in encode(), over the joined film: nothing here can change the film's length, a cut or the sound's sync.
+    PACK_LAYER = {"pack", "name", "blend", "strength", "at", "dur", "in", "loop", "fade", "clip", "cap", "fit", "say_so"}
+    PACK_TRANS = {"pack", "name", "blend", "strength", "dur", "peak", "fade", "fit", "say_so"}
+    PACK_BLENDS = ("screen", "multiply", "grain", "alpha", "key")
+    PACK_ALIAS = {"add": "screen", "lighten": "screen", "overlay": "grain", "softlight": "grain", "soft light": "grain",
+                  "matte": "multiply", "darken": "multiply"}
+    PACK_CONF = {"black_lift_cap": 4.0, "black_ceiling": 20.0, "black_peak": 64.0, "grain_levels": 1.35, "grain_strength": 0.5, "flash_s": 0.4, "trans_reach": 0.45,
+                 "grain": None, "flash": None,
+                 # a layer the caps turn under min_strength is left out (a veil, not a device); a frame that covers
+                 # over flash_cover of the picture is a flash; a multiplied plate may darken the middle of the
+                 # picture by multiply_fall at most; a transition under trans_min_frames film frames, or with under
+                 # trans_lead of its frames before the cut, is warned about
+                 "min_strength": 0.25, "flash_cover": 0.6, "multiply_fall": 0.15, "trans_min_frames": 6, "trans_lead": 0.25}
+
+    def pack_conf(self):
+        """style.json "packs" over the defaults. black_lift_cap: levels of 255 the darkest 1% of the MEDIAN frame
+        under an overlay or texture may rise; black_ceiling: where the darkest 1% may stand on the frames the
+        levels check reads (the middle of each clip; 20 is the gate's milky line); black_peak: where it may stand
+        on any other frame (a leak's brightest moment). A layer that would pass one of them is turned down."""
+        return dict(self.PACK_CONF, **{k: v for k, v in (STYLE.get("packs") or {}).items() if k in self.PACK_CONF})
+
+    def pack_mod(self):
+        if getattr(self, "_pk", None) is None:
+            import packs as pk_
+            self._pk = pk_
+        return self._pk
+
+    def pack_spec(self, v, where, allowed, pack):
+        """One pack layer as the edit list writes it -> a checked dict. A string is the member's name."""
+        if isinstance(v, str):
+            v = {"name": v[5:] if v.startswith("pack:") else v}
+        if not isinstance(v, dict) or not isinstance(v.get("name"), str) or not v["name"].strip():
+            raise EDLError(f"{where}: takes {{\"pack\": \"{pack}\", \"name\": \"<words of the member's name>\"}} (or the name "
+                           "alone); scripts/packs.py find <pack> <words> lists the members")
+        bad = sorted(k for k in v if k not in allowed and k not in META and not k.startswith("_"))
+        if bad:
+            raise EDLError(f"{where}: unknown key(s) {', '.join(bad)}. Allowed: {', '.join(sorted(allowed))}")
+        v = dict(v)
+        v.setdefault("pack", pack)
+        if not isinstance(v["pack"], str):
+            raise EDLError(f"{where}: \"pack\" is the pack's name in the pack table, e.g. \"{pack}\"")
+        if v.get("blend") is not None:
+            b = self.PACK_ALIAS.get(v["blend"], v["blend"]) if isinstance(v["blend"], str) else None
+            if b not in self.PACK_BLENDS:
+                raise EDLError(f"{where}: blend must be one of {', '.join(self.PACK_BLENDS)} (left out, it follows what "
+                               "the plate is: light on black is screened, dark on white multiplied, grey grain added)")
+            v["blend"] = b
+        self.num(v, "strength", where, lo=0, hi=1)
+        self.num(v, "dur", where, above=0)
+        for k_ in ("in", "at", "peak"):
+            self.num(v, k_, where, lo=0)
+        self.num(v, "fade", where, lo=0, hi=5)
+        for k_ in ("loop", "cap", "say_so"):
+            if k_ in v and not isinstance(v[k_], bool):
+                raise EDLError(f"{where}: {k_} must be true or false")
+        if "fit" in v and v["fit"] not in ("crop", "stretch"):
+            raise EDLError(f"{where}: fit is \"crop\" (fill the film's shape and cut what sticks out) or \"stretch\" (the whole "
+                           "plate, drawn to the film's shape)")
+        if "clip" in v and (isinstance(v["clip"], bool) or not isinstance(v["clip"], int)):
+            raise EDLError(f"{where}: \"clip\" is the index of the clip the layer lies over")
+        return v
+
+    def pack_keys(self):
+        """Called first by validate(): reads every pack key of the edit list (PACK_KEYS) into self._pack_specs,
+        turns a pack transition into a hard cut for the rest of the renderer (the plate is laid over that cut in
+        encode()), and gives each pack sound its file and start time. With no pack table ($JOE_PACKS) the pack
+        layers are left out and said once; a pack sound falls back to its own "src" when it has one."""
+        e = self.edl
+        self.pack_notes, self._pack_specs, self.pack_layers, self._pack_flash = [], [], [], False
+        pk = self.pack_mod()
+        specs, conf = [], self.pack_conf()
+        clips = e.get("clips") if isinstance(e.get("clips"), list) else []
+        for i, c in enumerate(clips):
+            if not isinstance(c, dict):
+                continue
+            t = c.get("trans")
+            if isinstance(t, dict) or (isinstance(t, str) and t.startswith("pack:")):
+                if "src" not in c:
+                    raise EDLError(f"clips[{i}]: a pack transition goes on a clip with a picture (\"src\")")
+                s = self.pack_spec(t, f"clips[{i}] \"trans\"", self.PACK_TRANS, "transitions")
+                if not any(isinstance(c_, dict) and ("src" in c_ or "burst" in c_ or "split" in c_ or "grid" in c_) for c_ in clips[:i]):
+                    raise EDLError(f"clips[{i}] \"trans\": a pack transition is laid over the cut INTO its clip, and no picture "
+                                   "comes before this one: put it on the second clip of the pair")
+                if "trans_dur" in c:
+                    s.setdefault("dur", c.pop("trans_dur"))
+                del c["trans"]
+                c["_pack_trans"] = s["name"]
+                specs.append(("trans", i, s))
+            for key, pack in (("overlay", "overlays"), ("texture", "textures")):
+                v = c.get(key)
+                if v is None:
+                    continue
+                for j, one in enumerate(v if isinstance(v, list) else [v]):
+                    s = self.pack_spec(one, f"clips[{i}] \"{key}\"" + (f"[{j}]" if isinstance(v, list) else ""),
+                                       self.PACK_LAYER - {"clip"}, pack)
+                    specs.append((key, i, s))
+        top = e.get("overlays")
+        if top is not None:
+            if not isinstance(top, list):
+                raise EDLError("overlays must be a list of {\"pack\": \"overlays\", \"name\": ..., \"at\": seconds, \"dur\": seconds}")
+            for j, one in enumerate(top):
+                s = self.pack_spec(one, f"overlays[{j}]", self.PACK_LAYER, "overlays")
+                if "clip" not in s and "at" not in s:
+                    raise EDLError(f"overlays[{j}]: give \"at\" (film seconds) or \"clip\" (the index of the clip it lies over)")
+                if "clip" in s and not (0 <= s["clip"] < len(clips) and isinstance(clips[s["clip"]], dict) and "black" not in clips[s["clip"]]):
+                    raise EDLError(f"overlays[{j}]: \"clip\": {s['clip']} is not a clip with a picture (the film has clips[0] to "
+                                   f"clips[{len(clips) - 1}])")
+                specs.append(("overlay", None, s))
+        if e.get("texture") is not None:
+            specs.append(("texture", None, self.pack_spec(e["texture"], "texture", self.PACK_LAYER, "textures")))
+        for key in ("grain", "flash"):
+            v = e.get(key, conf.get(key) if pk.available() else None)
+            if v is None or v is False:
+                continue
+            specs.append((key, None, self.pack_spec(v, key, {"pack", "name", "blend", "strength", "dur", "in"}, "overlays")))
+        sounds, kept, fell, dropped = [x for x in (e.get("sfx") or []) if isinstance(x, dict) and ("pack" in x or "name" in x)], [], 0, 0
+        ab = e.get("ambience")                             # a crowd or room bed from the pack, by name
+        ab_pack = isinstance(ab, dict) and ("pack" in ab or "name" in ab)
+        have = False
+        if specs or sounds or ab_pack:
+            try:
+                have = bool(pk.table())
+            except pk.PackError as ex:
+                raise EDLError(f"packs: {ex}")
+        if ab_pack:
+            if not isinstance(ab.get("name"), str) or not isinstance(ab.get("pack", "sfx"), str):
+                raise EDLError("ambience: a pack bed is {\"pack\": \"sfx\", \"name\": \"<words of its name>\", \"gain\": 0.25}")
+            if have:
+                try:
+                    ab["src"] = pk.get(ab.pop("pack", "sfx"), ab.pop("name"), kinds=("audio",))
+                except pk.PackError as ex:
+                    raise EDLError(f"ambience: {ex}")
+                self.pack_notes.append(f"ambience: {os.path.basename(ab['src'])} from the pack, {pk.probe(ab['src']).get('duration', 0):.1f}s")
+            else:
+                ab.pop("pack", None)
+                ab.pop("name", None)
+                if not isinstance(ab.get("src"), str):
+                    del e["ambience"]
+                    dropped += 1
+                else:
+                    fell += 1
+        for i, x in enumerate(e.get("sfx") if isinstance(e.get("sfx"), list) else []):
+            is_pack = isinstance(x, dict) and ("pack" in x or "name" in x)
+            if not is_pack and not (isinstance(x, dict) and "hit" in x and isinstance(x.get("src"), str)):
+                kept.append(x)
+                continue
+            w = f"sfx[{i}]"
+            if is_pack and (not isinstance(x.get("name"), str) or not isinstance(x.get("pack", "sfx"), str)):
+                raise EDLError(f"{w}: a pack sound is {{\"pack\": \"sfx\", \"name\": \"<words of its name>\", \"at\" or \"hit\": seconds}}")
+            if ("hit" in x) == ("at" in x):
+                raise EDLError(f"{w}: give \"at\" (where the file starts) or \"hit\" (where its peak lands), one of them")
+            p = None
+            if not is_pack:                                # a file of his own placed by its peak: "hit" works the same
+                if os.path.isfile(self.path(x["src"])):
+                    try:
+                        p = pk.probe_sound(self.path(x["src"]))
+                    except pk.PackError:
+                        p = None
+            elif have:
+                try:
+                    x["src"] = pk.get(x.get("pack", "sfx"), x["name"], kinds=("audio",))
+                    p = pk.probe(x["src"])
+                except pk.PackError as ex:
+                    raise EDLError(f"{w}: {ex}")
+                x["_pack"] = round(float(p.get("duration") or 0), 3)
+            elif isinstance(x.get("src"), str):
+                fell += 1
+                if "hit" in x and os.path.isfile(self.path(x["src"])):
+                    try:
+                        p = pk.probe_sound(self.path(x["src"]))
+                    except pk.PackError:
+                        p = None
+            else:
+                dropped += 1
+                continue
+            if "hit" in x:
+                hit = self.num(x, "hit", w, lo=0, need=True)
+                x["_hit"] = hit
+                lead, holed = 0.0, None
+                if p and p.get("class") not in ("hit", "silent"):
+                    # A build into a drop that has a hole before it ends where the hole begins: the hole is silence
+                    mu = (e.get("music") or {}).get("mute") if isinstance(e.get("music"), dict) else None
+                    for sp_ in (mu if isinstance(mu, list) else []):
+                        if isinstance(sp_, (list, tuple)) and len(sp_) == 2 and all(isinstance(v_, (int, float)) for v_ in sp_) \
+                                and sp_[0] < hit <= sp_[1] + 0.05:
+                            holed, hit = hit, float(sp_[0])
+                            x["out"] = round(min(float(x.get("out", 1e9)), float(p["peak"])), 4)
+                            x.setdefault("fade_out", 0.04)
+                            break
+                if p and p.get("class") != "silent":
+                    lead = max(float(p["half_peak_at"] if p["class"] == "hit" else p["peak"]) - float(x.get("in", 0) or 0), 0.0)
+                if lead > hit:                             # the film starts inside the sound: it is cut in later
+                    x["in"] = round(float(x.get("in", 0) or 0) + lead - hit, 4)
+                    lead = hit
+                x["at"] = round(hit - lead, 4)
+                if p:
+                    self.pack_notes.append(f"{w} {os.path.basename(x['src'])}: {p['class']}, {p['duration']:.2f}s, starts at "
+                                           f"{x['at']:.3f}s so its {'attack' if p['class'] == 'hit' else 'peak'} lands on {hit:.3f}s")
+                    if holed is not None:
+                        self.pack_notes[-1] += (f": the start of the hole before {holed:.3f}s, where it is cut (the hole stays silent)")
+            kept.append(x)
+        if sounds:
+            e["sfx"] = kept
+        if (specs or sounds or ab_pack) and not have:
+            n = len(specs)
+            self.pack_notes.append(
+                f"packs: ${pk.ENV_TABLE} is not set, so {n} pack picture layer(s) and {dropped} pack sound(s) this edit list names "
+                f"are left out" + (f", and {fell} pack sound(s) play their own \"src\" instead" if fell else "")
+                + ". The film renders as it does without packs (its own flash and grain, hard cuts where a pack "
+                "transition was asked for)")
+            specs = []
+        self._pack_specs = specs
+
+    def pack_blend(self, p, kind):
+        """The blend a plate asks for, from what packs.py measured on its frames."""
+        plate = p.get("plate")
+        if plate == "alpha":
+            return "alpha"
+        if plate == "green-key":
+            return "key"
+        if plate == "grey":
+            return "grain"
+        if plate in ("dark-on-white", "wipe"):
+            return "multiply"
+        if plate == "opaque" and kind == "texture":
+            return "multiply"
+        return "screen"
+
+    def pack_plan(self):
+        """Called by run() once the timeline stands: fetch each pack plate, measure it and place it on whole frames.
+        self.pack_layers = [{kind, file, p (its probe), blend, strength, f0, nf, in_s, loop, fade_in, fade_out,
+        spans, label}]. A transition is placed so that its peak frame is the first frame after the cut."""
+        specs = getattr(self, "_pack_specs", [])
+        self.pack_layers = []
+        self.pack_sounds()
+        if not specs:
+            return
+        pk, fps, conf = self.pack_mod(), self.fpsf, self.pack_conf()
+        span = {}
+        for it in self.items:
+            a = span.setdefault(it["idx"], [it["f0"], it["f0"]])
+            a[1] = it["f0"] + it["nf"]
+        pics = [(it["f0"], it["f0"] + it["nf"]) for it in self.items if it["kind"] in ("clip", "split", "grid")]
+        order = {"grain": 0, "texture": 1, "overlay": 2, "flash": 3, "trans": 4}
+        for kind, i, s in sorted(specs, key=lambda x: order[x[0]]):
+            where = {"trans": f"clips[{i}] \"trans\"", "grain": "grain", "flash": "flash"}.get(
+                kind, (f"clips[{i}] " if i is not None else "") + f"\"{kind}\"")
+            try:
+                f = pk.get(s["pack"], s["name"], height=self.h, kinds=("video", "image"))
+                p = pk.probe(f)
+            except pk.PackError as ex:
+                raise EDLError(f"{where}: {ex}")
+            still, D = p["kind"] == "image", float(p.get("duration") or 0)
+            blend = s.get("blend") or self.pack_blend(p, kind)
+            base = {"kind": kind, "file": f, "p": p, "blend": blend, "still": still, "where": where,
+                    "name": os.path.basename(f), "cap": s.get("cap", True) and kind in ("overlay", "texture"),
+                    "strength": float(s.get("strength", conf["grain_strength"] if blend == "grain" else 1.0)), "spans": None,
+                    "fit": s.get("fit") or ("stretch" if (still or blend in ("alpha", "multiply")) else "crop"),
+                    "fade_auto": "fade" not in s}
+            ends = p.get("ends") or [0.0, 0.0]
+            soft = blend in ("screen", "alpha", "key", "multiply")
+            copy = self.pack_copy(pk, s, f, p, kind, where, blend, base["fit"])      # which copy, its rate, its shape, its marks
+            if kind == "trans":
+                if i not in span or still:
+                    if still:
+                        raise EDLError(f"{where}: {base['name']} is a still image; a transition needs a clip")
+                    continue
+                # What cannot be a transition here. Every pack transition is a picture laid over a hard cut: a matte
+                # that should show the next shot through a moving shape (Punch Hole) blacks the picture out or leaves
+                # a veil, and a plate that is a picture of its own (opaque) veils both shots with its colour
+                if p.get("plate") in ("wipe", "green-key") or "punch hole" in f.lower():
+                    raise EDLError(f"{where}: {base['name']} is a matte for an A/B wipe (the next shot shown through a moving shape), "
+                                   "and that wipe is not built: laid over a cut it blacks the picture out or leaves a grey veil. "
+                                   "The whole Punch Hole family is refused; take a light-on-black transition (reference.md 17)")
+                if p.get("plate") == "opaque" and not s.get("blend"):
+                    raise EDLError(f"{where}: {base['name']} is an opaque plate (its median frame covers "
+                                   f"{p.get('cover_median', 0) * 100:.0f}% of the picture, its brightest {p.get('cover_max', 0) * 100:.0f}%): "
+                                   "screened over a cut it lays a coloured veil over both shots and flashes more than once. Take "
+                                   "another member, or write \"blend\": \"screen\" on it to have it anyway (Joe's say-so); the "
+                                   "black cap then turns it down or leaves it out")
+                fcut = span[i][0]
+                peak = min(float(s.get("peak", p.get("peak", D / 2))), D)
+                act = p.get("active") or [0.0, D]
+                a, b = min(act[0], peak), max(act[1], peak)
+                if "dur" in s:
+                    a, b = max(a, peak - s["dur"] / 2), min(b, peak + s["dur"] / 2)
+                else:                                      # not past the middle of either neighbour, where the levels are read
+                    prev = max((it for it in self.items if it["f0"] < fcut), key=lambda it: it["f0"], default=None)
+                    nxt = next((it for it in self.items if it["f0"] == fcut), None)
+                    ra = conf["trans_reach"] * (prev["nf"] if prev else 0) / fps
+                    rb = conf["trans_reach"] * (nxt["nf"] if nxt else 0) / fps
+                    a, b = max(a, peak - ra), min(b, peak + rb)
+                # The plate's frames are counted, not timed: film frame q after the cut (q < 0 before it) shows plate
+                # frame mp + floor(q / R), R = film frames per plate frame, so the peak frame mp is on the first frame
+                # after the cut whatever the two rates and the file's time base are. (Trimming by seconds lost a
+                # frame on files with a 1/25000 time base: the peak then came one frame BEFORE the cut.)
+                fp = float(p.get("fps") or fps)
+                nb = max(int(round(D * fp)), 1)
+                mp = min(max(int(math.floor(peak * fp + 1e-6)), 0), nb - 1)
+                R = fps / fp
+                a_f, b_f = min(max(int(math.floor(a * fp + 1e-6)), 0), mp), min(max(int(math.ceil(b * fp - 1e-6)), mp + 1), nb)
+
+                def back(q):                                  # plate frames before the peak, q film frames before the cut
+                    return max(1, int(math.floor(q / R + 0.5)))
+                pf = 0
+                while pf < fcut and mp - back(pf + 1) >= a_f:
+                    pf += 1
+                n = pf
+                while n - pf < self.nframes - fcut and mp + int(math.floor((n - pf) / R + 1e-9)) < b_f:
+                    n += 1
+                n, f0 = max(n, pf + 1), fcut - pf
+                tmap = [mp - back(-q) if q < 0 else min(mp + int(math.floor(q / R + 1e-9)), nb - 1) for q in range(-pf, n - pf)]
+                a = tmap[0] / fp
+                fd = float(s["fade"]) if "fade" in s else None
+                cut_a, cut_b = tmap[0] > int(math.floor(act[0] * fp + 1e-6)), tmap[-1] < int(math.ceil(act[1] * fp - 1e-6)) - 1
+                # A fade-in lies wholly before the peak (ffmpeg's fade shows nothing on its first frame): none when the
+                # plate peaks in its first frames, or the light at the cut would be faded away. The fade-out's default
+                # is set from the last frame actually used, when the black cap reads it (pack_cap)
+                fi = fd if fd is not None else (2 / fps if (pf >= 2 and (cut_a or ends[0] > 0.03)) else 0)
+                if fd is not None and int(round(fd * fps)) > pf:
+                    fi = pf / fps
+                    warn(f"{where}: \"fade\" {fd:g}s is longer than the {pf} frame(s) before its peak: the fade-in is cut to "
+                         f"{pf} frame(s) so the peak on the cut keeps its light")
+                fo = fd if fd is not None else (3 / fps if (cut_b or ends[1] > 0.03) else 0)
+                L = dict(base, f0=f0, nf=n, in_s=a, loop=False, cut=fcut, tmap=tmap, fade_in=fi if soft else 0, fade_out=min(fo, (n - pf - 1) / fps) if soft else 0)
+                over = sum(1 for it in self.items if f0 < it["f0"] < f0 + n and it["f0"] != fcut)
+                self.pack_layers.append(L)
+                flz = [r_ for r_ in (p.get("flashes") or []) if tmap[0] / fp <= r_[1] and r_[0] <= (tmap[-1] + 1) / fp] if blend == "screen" else []
+                L["flash_plan"] = len(flz)
+                self.pack_notes.append(
+                    f"pack transition: clips[{i}] {L['name']} ({p.get('plate')}, {blend}; {copy}) over the cut at {fcut / fps:.3f}s: "
+                    f"{n} frames ({n / fps:.2f}s of its {D:.2f}s), {pf} before the cut and {n - pf} after; its peak frame "
+                    f"(frame {mp} of the file) is planned on the first frame after the cut, and the render prints where it measured it"
+                    + (f"; it also lies over {over} other cut(s)" if over else "")
+                    + (f"; {len(flz)} run(s) of its frames cover over {conf['flash_cover'] * 100:.0f}% of the picture (up to "
+                       f"{max(r_[2] for r_ in flz) * 100:.0f}%): the picture is hidden there and it counts as the film's flash (rule 3)"
+                       if flz else ""))
+                if n < conf["trans_min_frames"]:
+                    warn(f"{where}: {L['name']} comes to {n} film frame(s) ({n / fps:.2f}s) at {fps:g} fps: under "
+                         f"{conf['trans_min_frames']:g} frames a transition reads as a blip or not at all. Take a longer member, "
+                         "or give \"dur\" when its lit part was measured too short")
+                if pf < conf["trans_lead"] * n and n >= 4:
+                    warn(f"{where}: {L['name']} peaks in its first frames: {pf} of its {n} frames lie before the cut, so it sits "
+                         f"on the incoming shot for {(n - pf) / fps:.2f}s and the outgoing shot gets {'nothing' if pf == 0 else 'almost nothing'}. "
+                         "That is an overlay on the new shot, not a transition: take a member that builds to its peak, or give "
+                         "\"peak\" (seconds into the file) to put a later frame on the cut")
+                if len(flz) > 1:
+                    warn(f"{where}: {L['name']} flashes {len(flz)} times (frames over {conf['flash_cover'] * 100:.0f}% of the picture at "
+                         + ", ".join(f"{r_[0]:.2f}s" for r_ in flz[:5]) + " of the file): rule 3 allows one flash a film. The black cap "
+                         "turns the plate down until the frames away from the cut stay under its peak limit, or leaves it out: "
+                         "read the render's warning, or take a member with one burst of light")
+                continue
+            if kind == "flash":
+                at = [it["f0"] for it in self.items if it["kind"] == "clip" and "flash" in (it["c"].get("fx") or [])]
+                if not at or still:
+                    continue
+                peak = min(float(s.get("in", p.get("peak", 0))), max(D - 2 / fps, 0))
+                n = max(int(round(min(float(s.get("dur", conf["flash_s"])), D - peak) * fps)), 2)
+                for f0 in at:
+                    k = max(min(n, self.nframes - f0), 1)
+                    self.pack_layers.append(dict(base, f0=f0, nf=k, in_s=peak, loop=False, fade_in=0, fade_out=k / fps))
+                self._pack_flash = True
+                self.pack_notes.append(f"pack flash: {base['name']} ({blend}) from its brightest frame on {len(at)} flash frame(s), "
+                                       f"{n / fps:.2f}s each; the built-in flash is left off")
+                continue
+            if kind == "grain":
+                if not pics:
+                    continue
+                if "strength" not in s and blend == "grain" and p.get("grain_levels"):
+                    # As much grain as this film's own would have been (the look's amount, the share an already
+                    # graded source takes, the preset's gain); style.json packs.grain_levels when the look has none.
+                    # The plates differ a lot (1.1 to 3.7 levels measured), so the plate's own amount is divided out
+                    want = float(conf["grain_levels"])
+                    try:
+                        gc, gs = self.grain_conf("master"), self.grain_plan()
+                        on = sum(n for _, n, v in gs if v > 0)
+                        own = sum(n * v for _, n, v in gs) / max(on, 1) * gc["gain"] * gc["fine_per_grain"]
+                        want = own if own > 0 else want
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        pass
+                    base["strength"] = round(min(max(want / float(p["grain_levels"]), 0.03), 1.0), 3)
+                    base["grain_want"] = round(want, 2)
+                L = dict(base, f0=0, nf=self.nframes, in_s=float(s.get("in", 0)), loop=True, fade_in=0, fade_out=0,
+                         spans=None if len(pics) == len(self.items) else pics)
+                self.pack_layers.append(L)
+                self.pack_notes.append(f"pack grain: {L['name']} ({p.get('plate')}, {blend}) at strength {L['strength']:g}"
+                                       + (f" of its own {p['grain_levels']:g} levels of fine detail" if p.get("grain_levels") else "")
+                                       + (f" (aim {L['grain_want']:g} levels, what the film's own grain would put in)" if "grain_want" in L else "")
+                                       + " over every picture of the film, looped; the look's own grain is left off")
+                continue
+            if i is not None:
+                if i not in span:
+                    continue
+                c0, c1 = span[i]
+            elif "clip" in s:
+                if s["clip"] not in span:
+                    raise EDLError(f"{where}: clip {s['clip']} is not in the film")
+                c0, c1 = span[s["clip"]]
+            else:
+                c0, c1 = 0, self.nframes
+            f0 = c0 + int(round(float(s.get("at", 0)) * fps)) if (i is not None or "clip" in s) else int(round(float(s.get("at", 0)) * fps))
+            if (i is not None or "clip" in s) and f0 >= c1 - 1:
+                raise EDLError(f"{where}: \"at\": {float(s.get('at', 0)):g} is at or past the end of its clip ({(c1 - c0) / fps:.2f}s long): "
+                               "\"at\" is seconds after the clip's start")
+            if f0 >= self.nframes:
+                raise EDLError(f"{where}: starts at {f0 / fps:.2f}s, after the end of the film ({self.total:.2f}s)")
+            in_s = float(s.get("in", 0))
+            loop = bool(s.get("loop", blend == "grain" or still))
+            room = (c1 if (i is not None or "clip" in s) else self.nframes) - f0
+            n = int(round(float(s["dur"]) * fps)) if "dur" in s else room
+            if not loop and not still:
+                n = min(n, int(round(max(D - in_s, 0) * fps)))
+            n = max(min(n, self.nframes - f0), 1)
+            whole = f0 == 0 and n >= self.nframes
+            fd = float(s["fade"]) if "fade" in s else None
+            dflt = 0 if (whole or blend == "grain") else 0.25
+            fi = fd if fd is not None else (dflt if (ends[0] > 0.03 or in_s > 0 or still or loop) else 0)
+            fo = fd if fd is not None else (dflt if (ends[1] > 0.03 or still or loop or n < int(round(max(D - in_s, 0) * fps))) else 0)
+            fi, fo = min(fi, n / fps / 2), min(fo, n / fps / 2)
+            if still:                                      # one frame held: nothing to fade on
+                fi = fo = 0
+            self.pack_layers.append(dict(base, f0=f0, nf=n, in_s=in_s, loop=loop and not still, fade_in=fi, fade_out=fo))
+            self.pack_notes.append(f"pack {kind}: {where} {base['name']} ({p.get('plate')}, {blend}; {copy}) at strength "
+                                   f"{base['strength']:g} from {f0 / fps:.2f}s for {n / fps:.2f}s" + (", looped" if loop and not still else ""))
+            veil = float(p.get("veil", 0)) * 255
+            if blend == "screen" and base["cap"] and veil * base["strength"] > conf["black_lift_cap"] / conf["min_strength"]:
+                warn(f"{where}: {base['name']} lays light over the WHOLE frame (about {veil:.0f} levels of 255 on its median frame, "
+                     f"even where it is darkest): the black cap would turn it under {conf['min_strength']:g} of its strength, so the "
+                     "render leaves it out. Take a plate that stays at an edge or is thin, or \"cap\": false for a wash on "
+                     "purpose (Joe's say-so)")
+
+    def pack_sounds(self):
+        """Called by pack_plan() once the film's length is known: a sound placed past the end of the film is a
+        mistake in the edit list, and a long pack sound that the film ends inside is said."""
+        for j, x in enumerate(self.edl.get("sfx") or []):
+            if isinstance(x, dict) and ("_hit" in x or "_pack" in x):
+                t_ = float(x.get("_hit", x.get("at", 0)))
+                if t_ >= self.total:
+                    key_ = "\"hit\"" if "_hit" in x else "\"at\""
+                    raise EDLError(f"sfx[{j}]: {key_} {t_:g}s is past the end of the film ({self.total:.2f}s)")
+                left = self.total - float(x.get("at", 0))
+                ln = float(x.get("out", x["_pack"]) if "_pack" in x else 0) - float(x.get("in", 0) or 0)
+                if "_pack" in x and "out" not in x and ln > left + 0.5:
+                    warn(f"sfx[{j}] {os.path.basename(str(x.get('src')))} is {ln:.1f}s long and starts at {float(x.get('at', 0)):.2f}s of a "
+                         f"{self.total:.1f}s film: it is faded out before each hole and over the film's last second, and "
+                         f"{ln - left:.1f}s of it are never played. Give \"out\" (seconds into the file) and \"fade_out\" to end it "
+                         "where you mean")
+
+    def pack_copy(self, pk, s, f, p, kind, where, blend, fit):
+        """Words for a layer's note: which copy of the member was taken, its size and rate against the film's; and
+        the warnings a plate earns before any frame of the film is read: a copy in the other resolution folder that
+        is a different kind of plate, a rate the film's is no whole multiple of, a shape that is not the film's,
+        text or graphics that are not Joe's."""
+        fps, still = self.fpsf, p["kind"] == "image"
+        res = next((d_ for d_ in ("4K", "1080p") if f"/{d_.lower()}/" in f.replace(os.sep, "/").lower()), None)
+        bits = [(f"{res} copy" if res else "only copy") + f", {os.path.getsize(f) / 1e6:.1f} MB"]
+        fp = float(p.get("fps") or 0)
+        if not still and fp > 0:
+            r_ = fps / fp if fps >= fp else fp / fps
+            even = abs(r_ - round(r_)) < 0.01
+            bits.append(f"{fp:g} fps" + ("" if abs(fp - fps) < 0.01 else f" in a {fps:g} fps film"))
+            if not even and kind != "grain":
+                self._pack_uneven = getattr(self, "_pack_uneven", []) + [f"{os.path.basename(f)} ({fp:g} fps)"]
+                warn(f"pack plates at a rate the film's {fps:g} fps is no whole multiple of: " + ", ".join(self._pack_uneven)
+                     + ". Their frames are held or dropped unevenly (2-2-1 at 50 fps, one in six dropped at 25): the motion "
+                     "of a sweep or a burn stutters a little. Not seen in motion here")
+                WARN[:] = [w_ for w_ in WARN if not (w_.startswith("pack plates at a rate") and w_ != WARN[-1])]
+        try:
+            m = pk.resolve(s["pack"], s["name"], height=self.h, kinds=("video", "image"))
+            for t_ in pk.twins(s["pack"], m):
+                tf = pk.local_path(s["pack"], t_)
+                if os.path.isfile(tf) and os.path.getsize(tf) == t_["size"]:
+                    tp = pk.probe(tf)
+                    if tp.get("plate") != p.get("plate") or abs(float(tp.get("fps") or 0) - fp) > 0.01:
+                        warn(f"{where}: the {pk.res_of(t_['name'])} copy of {os.path.basename(f)} is not the same plate "
+                             f"({tp.get('plate')}, {float(tp.get('fps') or 0):g} fps against {p.get('plate')}, {fp:g} fps here): a film "
+                             "of the other size gets a different look from this name")
+                else:
+                    bits.append(f"its {pk.res_of(t_['name'])} copy was not compared")
+                break
+        except pk.PackError:
+            pass
+        pw, ph = float(p.get("width") or 0), float(p.get("height") or 0)
+        if pw > 0 and ph > 0 and kind != "grain":
+            pa, fa = pw / ph, self.w / self.h
+            if abs(pa / fa - 1) > 0.02:
+                ax = 0 if pa > fa else 1
+                lost = (1 - fa / pa if pa > fa else 1 - pa / fa) / 2
+                edge = (p.get("edge") or [0, 0])[ax]
+                side = "side" if ax == 0 else "top and bottom edge"
+                if fit == "crop":
+                    bits.append(f"cropped {lost * 100:.1f}% off each {side}")
+                    if edge > 0.3 or blend in ("alpha", "multiply") or still:
+                        warn(f"{where}: {os.path.basename(f)} is {pw:.0f}x{ph:.0f} and the film {self.w}x{self.h}: filling the film's "
+                             f"shape cuts {lost * 100:.1f}% off each {side}, and {edge * 100:.0f}% of what the plate draws lies in its "
+                             "outer 8% there (a frame line, corner text, a split mask): it will be cut or pushed out of the picture. "
+                             "\"fit\": \"stretch\" draws the whole plate to the film's shape instead")
+                else:
+                    sq = max(pa / fa, fa / pa)
+                    bits.append(f"stretched {100 * (sq - 1):.0f}% to the film's shape")
+                    warn(f"{where}: {os.path.basename(f)} is {pw:.0f}x{ph:.0f} and the film {self.w}x{self.h}: the whole plate is "
+                         f"drawn to the film's shape, {100 * (sq - 1):.0f}% {'taller' if pa > fa else 'wider'} than it was made, so its "
+                         "frame lines and corners stay in the picture but text and circles in it are out of shape. \"fit\": "
+                         f"\"crop\" keeps its shape and cuts {lost * 100:.1f}% off each {side}. Look at a still")
+        mk = p.get("marks") or pk.marks(f)
+        if mk and not s.get("say_so") and kind != "grain":
+            warn(f"{where}: {os.path.basename(f)} carries {', '.join(mk)}: someone else's text or graphics on Joe's film, judged from "
+                 "its name (nobody read the plate). Look at a still of it; use it on Joe's say-so only and record that with "
+                 "\"say_so\": true on the layer")
+        return "; ".join(bits)
+
+    def pack_luma(self, args, frames, w=320):
+        """{frame number: full-range luma at width w} of some frames of a film (input arguments)."""
+        frames = sorted(set(int(n) for n in frames))
+        h = int(round(w * self.h / self.w / 2)) * 2
+        sel = "+".join(f"eq(n,{n})" for n in frames)
+        raw = ff_raw(args + ["-an", "-vf", f"select='{sel}',scale={w}:{h}:flags=area:in_range=tv:out_range=pc,format=gray",
+                             "-fps_mode", "passthrough", "-frames:v", str(len(frames)), "-f", "rawvideo", "-"], "reading frames")
+        a = np.frombuffer(raw[:len(raw) // (w * h) * w * h], np.uint8).reshape(-1, h, w)
+        return {n: a[k].astype(np.float32) for k, n in enumerate(frames[:len(a)])}
+
+    def pack_fade(self, L, n):
+        """The layer's fade factor 0..1 on film frame n, as ffmpeg's fade filter gives it (measured): a fade-in of
+        fi frames shows k/fi on its frame k (nothing on the first), a fade-out of fo frames 1 - j/fo on its frame j
+        (the whole picture on its first, 1/fo on the layer's last)."""
+        k, fps = n - L["f0"], self.fpsf
+        fi, fo = int(round(L["fade_in"] * fps)), int(round(L["fade_out"] * fps))
+        v = 1.0
+        if fi > 0:
+            v = min(v, k / fi)
+        if fo > 0 and k >= L["nf"] - fo:
+            v = min(v, 1 - (k - (L["nf"] - fo)) / fo)
+        return max(min(v, 1.0), 0.0)
+
+    def pack_frames(self, L, ns, w=320):
+        """{film frame: the plate's frame there as RGB 0..1 at width w}: read through the same source chain the
+        encode uses (same frame choice, same fit to the film's shape), before its black is taken off and before the
+        fades. One ffmpeg run for all of them."""
+        h = int(round(w * self.h / self.w / 2)) * 2
+        ns = sorted(set(int(n) for n in ns if L["f0"] <= n < L["f0"] + L["nf"]))
+        if not ns:
+            return {}
+        src, _ = self.pack_src(L, "m" + hashlib.md5(L["file"].encode("utf-8", "replace")).hexdigest()[:10], w, h)
+        sel = "" if len(ns) == L["nf"] else ",select='" + "+".join(f"eq(n,{n - L['f0']})" for n in ns) + "'"
+        r = sp_run(["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i", f"{src}{sel},format=rgb24", "-fps_mode", "passthrough",
+                    "-frames:v", str(len(ns)), "-f", "rawvideo", "-"], capture_output=True)
+        a = np.frombuffer(r.stdout[:len(r.stdout) // (w * h * 3) * w * h * 3], np.uint8).reshape(-1, h, w, 3)
+        return {n: a[k].astype(np.float32) / 255 for k, n in enumerate(ns[:len(a)])}
+
+    def pack_cap(self, L, cut):
+        """Blacks stay black, and a plate does not become a veil or a strobe. Read on EVERY frame of the layer (up to
+        240; a longer one on 240 spread over it plus the frames the levels check reads), at 320 px: the picture
+        from the joined film, the plate through the chain that lays it on.
+          screened overlay / texture: the darkest 1% under it rises by at most packs.black_lift_cap (4 of 255) on
+            the median frame, stands at most at packs.black_ceiling (20) where the levels are read and at
+            packs.black_peak (64) on any frame;
+          screened transition: packs.black_peak on every frame further than 2 frames from its cut (a flash before
+            or after the cut is not the transition);
+          multiplied overlay / texture: the middle of the picture loses at most packs.multiply_fall (15%) of its
+            brightness on the median frame.
+        The strength is lowered until all hold; under packs.min_strength (0.25) the layer is left out with a
+        warning, because what is left is a veil nobody can see that still counts as the film's device. "cap": false
+        is Joe's say-so. Also sets a default fade-out when the last frame used is still lit, and counts the frames
+        that cover over packs.flash_cover of the picture (L["flash_n"])."""
+        if L["strength"] <= 0 or L["blend"] not in ("screen", "multiply") or L["kind"] not in ("overlay", "texture", "trans"):
+            return
+        conf, fps, p = self.pack_conf(), self.fpsf, L["p"]
+        nf, f0 = L["nf"], L["f0"]
+        k = min(nf, 240)
+        ns = {f0 + int(round(j * (nf - 1) / max(k - 1, 1))) for j in range(k)} | {f0 + nf - 1}
+        read = {v["n"] for v in self.views() if f0 <= v["n"] < f0 + nf}      # what the levels check will read
+        cutf = L.get("cut")
+        if cutf is not None:
+            ns |= {n for n in range(cutf - 3, cutf + 4) if f0 <= n < f0 + nf}
+        ns = sorted(ns | read)
+        base, fgs = self.pack_luma(self.cut_in(cut), ns), self.pack_frames(L, ns)
+        ped = np.array(p.get("black_rgb") or [0, 0, 0], np.float32)
+        lum = np.array([0.2126, 0.7152, 0.0722], np.float32)
+        rows, screen = [], L["blend"] == "screen"
+        for n in ns:
+            if n not in base or n not in fgs:
+                continue
+            fg = fgs[n]
+            if screen:
+                fg = np.clip((fg - ped) / np.maximum(1 - ped, 1e-3), 0, 1)
+                rows.append((n, base[n], fg.max(-1), fg @ lum))
+            else:
+                rows.append((n, base[n], 1 - fg.min(-1), None))
+        if not rows:
+            return
+        h_, w_ = rows[0][1].shape
+        mid = (slice(h_ // 4, 3 * h_ // 4), slice(w_ // 4, 3 * w_ // 4))
+        last = rows[-1]
+        if L.get("fade_auto") and L["fade_out"] <= 0 and nf >= 6 and last[0] == f0 + nf - 1 and float(last[2].mean()) > 0.03 \
+                and not L["still"] and not L["loop"] and f0 + nf < self.nframes:
+            # the last frame used is still lit: without a fade the layer pops off in one frame
+            L["fade_out"] = min(3, nf // 2) / fps if L["kind"] == "trans" else min(0.25, nf / fps / 2)
+            self.pack_notes.append(f"pack {L['kind']}: {L['name']} is still lit on its last frame ({float(last[2].mean()) * 100:.0f}% "
+                                   f"cover): faded out over its last {int(round(L['fade_out'] * fps))} frames")
+        fade = {n: self.pack_fade(L, n) for n, _, _, _ in rows}
+        capped = L["cap"] or L["kind"] == "trans"
+
+        def tops(n):
+            if L["kind"] == "trans":
+                return None if abs(n - cutf) <= 2 else conf["black_peak"]
+            return conf["black_ceiling"] if n in read else conf["black_peak"]
+
+        def lifts(s):
+            return [(float(np.percentile(y * (1 - s * fade[n] * a) + 255 * s * fade[n] * yf, 1)), float(np.percentile(y, 1)), tops(n))
+                    for n, y, a, yf in rows]
+
+        def falls(s):
+            return [1 - float((y[mid] * (1 - s * fade[n] * a[mid])).mean()) / max(float(y[mid].mean()), 1.0) for n, y, a, _ in rows]
+
+        def ok(s):
+            if not screen:
+                return float(np.median(falls(s))) <= conf["multiply_fall"]
+            v = lifts(s)
+            med = L["kind"] == "trans" or float(np.median([a - b for a, b, _ in v])) <= conf["black_lift_cap"] - 0.5
+            return med and all(top is None or a <= max(top - 1.0, b + 1) for a, b, top in v)
+        s0 = L["strength"]
+        if capped and not (L["kind"] == "trans" and not screen) and not ok(s0):
+            lo, hi = 0.0, s0
+            for _ in range(10):
+                m_ = (lo + hi) / 2
+                lo, hi = (m_, hi) if ok(m_) else (lo, m_)
+            L["strength"] = round(lo, 3)
+            if screen:
+                v = lifts(s0)
+                gate = [a for a, _, top in v if top == conf["black_ceiling"]]
+                far = [a for a, _, top in v if top is not None]
+                said = (f"At {s0:g} the darkest 1% would "
+                        + (f"stand at {max(far):.0f} of 255 on a frame more than 2 frames from the cut (limit {conf['black_peak']:g}: "
+                           "light there is a second flash or a veil, not the transition)" if L["kind"] == "trans" else
+                           f"rise by {np.median([a - b for a, b, _ in v]):.0f} levels on the median frame and stand at "
+                           f"{max(a for a, _, _ in v):.0f} on the brightest"
+                           + (f" and at {max(gate):.0f} on a frame the levels check reads" if gate else "")
+                           + f" (caps: +{conf['black_lift_cap']:g} on the median frame, {conf['black_peak']:g} on any frame, "
+                           f"{conf['black_ceiling']:g} where the levels are read)") + f"; read on {len(rows)} of its {nf} frames")
+            else:
+                said = (f"At {s0:g} the middle of the picture would lose {np.median(falls(s0)) * 100:.0f}% of its brightness on the "
+                        f"median frame (limit {conf['multiply_fall'] * 100:.0f}%): a multiplied plate may frame the picture, not "
+                        "black it out. If the plate is light on black (scratches, scrapes), write \"blend\": \"screen\"")
+            if L["strength"] < conf["min_strength"]:
+                warn(f"pack {L['kind']}: {L['where']} {L['name']} is LEFT OUT: it would have to be turned down from {s0:g} to "
+                     f"{L['strength']:g}, under {conf['min_strength']:g}, where it is a veil nobody sees. {said}. This plate cannot be "
+                     "used this way here: take one that stays at an edge or is thin, move it with \"at\" / \"in\""
+                     + (", or write \"cap\": false on the layer for a wash on purpose (Joe's say-so)" if L["kind"] != "trans" else "")
+                     + ". Take the key out of the edit list: rules_check still counts it as the film's device")
+                L["strength"], L["dropped"] = 0.0, True
+                return
+            warn(f"pack {L['kind']}: {L['where']} {L['name']}: strength lowered from {s0:g} to {L['strength']:g}. {said}. "
+                 + ("A leak that crosses the whole frame at full strength cannot stay under them: take one that stays at an edge, "
+                    "move it off the middle of the clip with \"at\" or \"in\", or write \"cap\": false on the layer for a wash on "
+                    "purpose (Joe's say-so)" if screen and L["kind"] != "trans" else
+                    "Take a member whose light is at the cut only" if screen else "\"cap\": false keeps it as written (Joe's say-so)"))
+        if screen:                                         # frames that cover most of the picture: a flash to the eye
+            cov = [(n, float(a.mean()) * L["strength"] * fade[n]) for n, _, a, _ in rows]
+            L["flash_n"] = [n for n, c_ in cov if c_ > conf["flash_cover"]]
+            if L["kind"] != "trans" and L["flash_n"]:
+                warn(f"pack {L['kind']}: {L['where']} {L['name']} covers over {conf['flash_cover'] * 100:.0f}% of the picture on "
+                     f"{len(L['flash_n'])} frame(s) from {L['flash_n'][0] / fps:.2f}s: that is a flash (rule 3 allows one a film) "
+                     "and rules_check does not see it")
+
+    def pack_src(self, L, k, W, H):
+        """(the filter chain that gives layer k's plate as L["nf"] frames at the film's size and rate, numbered from
+        0; the tail that stamps them on the film's clock). The plate's frames are chosen by NUMBER: a start given in
+        seconds, compared with timestamps in the file's own time base (1/25000 on the 4K transitions), lost a frame."""
+        fps_s, p, nf = self.fps_s, L["p"], L["nf"]
+        link = os.path.join(self.tmp, f"pack{k}{os.path.splitext(L['file'])[1].lower()}")
+        if not os.path.lexists(link):
+            try:
+                os.symlink(L["file"], link)
+            except OSError:
+                shutil.copyfile(L["file"], link)
+        fit = (f"scale={W}:{H}:flags=bicubic,setsar=1" if L.get("fit") == "stretch" else
+               f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=bicubic,crop={W}:{H},setsar=1")
+        tb = f"settb={self.fps.denominator}/{self.fps.numerator}"
+        if L["still"]:
+            return f"movie='{link}',{fit},loop=loop={max(nf - 1, 0)}:size=1:start=0,{tb},setpts=N", f"{tb},setpts=N"
+        fp = float(p.get("fps") or self.fpsf)
+        if L.get("tmap"):
+            # a transition: the plate frame for every film frame is planned (pack_plan). The distinct frames are
+            # picked by number, each is stamped with the first film frame it shows on, and fps= holds it until the next
+            tm = L["tmap"]
+            first = {}
+            for j, m_ in enumerate(tm):
+                first.setdefault(m_, j)
+            ds = sorted(first)
+            pick = (f"trim=start_frame={ds[0]}:end_frame={ds[-1] + 1}" if ds == list(range(ds[0], ds[-1] + 1)) else
+                    "select='" + "+".join(f"eq(n,{d})" for d in ds) + "'")
+            stamp = "+".join(f"eq(N,{i_})*{first[d]}" for i_, d in enumerate(ds) if first[d])
+            src = (f"movie='{link}',{pick},setpts='({stamp or 0})/({self.fpsf:.6f})/TB',fps={fps_s}:start_time=0,"
+                   f"tpad=stop_mode=clone:stop={int(math.ceil(self.fpsf / fp)) + 2},trim=end_frame={nf},{fit}")
+            return src, f"{tb},setpts=N"
+        k0 = int(round(L["in_s"] * fp)) if L["in_s"] > 0 else 0
+        src = (f"movie='{link}'" + (":loop=0" if L["loop"] else "") + (f",trim=start_frame={k0}" if k0 else "")
+               + f",setpts=N/FRAME_RATE/TB,fps={fps_s}:start_time=0,trim=end_frame={nf},{fit}")
+        return src, f"{tb},setpts=N"
+
+    def pack_chain(self, L, k, W, H):
+        """Filter-graph lines that make layer k ready to lay on: [pk{k}], the film's size and rate, L["nf"] frames
+        whose timestamps are the film frames they belong on. Returns (lines, how it goes on)."""
+        p, nf, f0 = L["p"], L["nf"], L["f0"]
+        src, tail = self.pack_src(L, k, W, H)
+        if L["still"]:
+            src = src.rsplit(",loop=loop=", 1)[0]
+            tail = f"loop=loop={max(nf - 1, 0)}:size=1:start=0,{tail}"
+        fi, fo = int(round(L["fade_in"] * self.fpsf)), int(round(L["fade_out"] * self.fpsf))
+        fade = (f",fade=t=in:s=0:n={fi}" if fi > 0 else "") + (f",fade=t=out:s={max(nf - fo, 0)}:n={fo}" if fo > 0 else "")
+        s, b, o = L["strength"], L["blend"], f"pk{k}"
+        at = f",setpts=PTS+{f0}" if f0 else ""
+        if b == "grain":
+            # Only the plate's fine detail is added: its distance from a soft copy of itself. The plates are not flat
+            # (one measured 107 in the middle and 144 in the corners, and 121-125 from frame to frame); laid on whole
+            # that would darken the middle of every shot, faces first, and pump
+            return [f"{src},format=yuv420p,split=2[{o}a][{o}b]",
+                    f"[{o}b]scale={max(W // 16, 16)}:{max(H // 16, 16)}:flags=area,gblur=sigma=1.5,scale={W}:{H}:flags=bilinear[{o}l]",
+                    f"[{o}a][{o}l]blend=c0_mode=grainextract:c1_mode=normal:c2_mode=normal:shortest=1,"
+                    f"lutyuv=y='clip(128.5+(val-128)*{s:.4f},0,255)':u=128:v=128,{tail}[{o}]"], "grain"
+        if b == "alpha":
+            return [f"{src},format=rgba,colorchannelmixer=aa={s:.4f}{fade.replace(',fade=', ',fade=alpha=1:')},{tail}{at}[{o}]"], "over"
+        if b == "key":
+            return [f"{src},format=yuv420p,chromakey=0x30FF00:0.30:0.08,format=rgba,colorchannelmixer=aa={s:.4f}"
+                    f"{fade.replace(',fade=', ',fade=alpha=1:')},{tail}{at}[{o}]"], "over"
+        if b == "multiply":
+            # dark on white: the picture is multiplied by the plate's darkest channel (white leaves it alone, black
+            # is black) and what colour the plate has beyond that is painted on (ink keeps its colour)
+            return [f"{src},format=gbrp,split=2[{o}c][{o}m]",
+                    f"[{o}m]extractplanes=r+g+b[{o}r][{o}g][{o}b]", f"[{o}r][{o}g]blend=all_mode=darken[{o}rg]",
+                    f"[{o}rg][{o}b]blend=all_mode=darken,split[{o}na][{o}nb]", f"[{o}nb]format=gbrp[{o}nc]",
+                    f"[{o}c][{o}nc]blend=all_mode=difference[{o}col]",
+                    f"[{o}na]negate,lut=c0='val*{s:.4f}'{fade}[{o}al]",
+                    f"[{o}col][{o}al]alphamerge,{tail}{at}[{o}]"], "over"
+        # screen: light on black. Each channel loses the plate's own black and takes the strength; the plate is laid
+        # on with its brightest channel as alpha, so picture + light - picture x light, and black adds nothing at all
+        ped = [float(x) for x in (p.get("black_rgb") or [0, 0, 0])]
+        lv = ":".join(f"{ch}='clip((val-{pd * 255:.2f})*{s / max(1 - pd, 1e-3):.5f},0,255)'" for ch, pd in zip("rgb", ped))
+        return [f"{src},format=gbrp,lutrgb={lv}{fade},split=2[{o}c][{o}m]",
+                f"[{o}m]extractplanes=r+g+b[{o}r][{o}g][{o}b]", f"[{o}r][{o}g]blend=all_mode=lighten[{o}rg]",
+                f"[{o}rg][{o}b]blend=all_mode=lighten,split[{o}xa][{o}xb]", f"[{o}xb]format=gbrp[{o}xc]",
+                f"[{o}c][{o}xc]blend=all_mode=divide[{o}col]", f"[{o}col][{o}xa]alphamerge,{tail}{at}[{o}]"], "over"
+
+    def pack_over(self, fc, cur, preset, cut):
+        """Called by grain_over(): lay every pack layer on the joined film, after the grain and under the letterbox
+        and the titles. Outside a layer's frames, and wherever its plate adds nothing, the picture is untouched."""
+        if not getattr(self, "pack_layers", None):
+            return cur
+        for k, L in enumerate(self.pack_layers):
+            if "capped" not in L:
+                L["capped"] = True
+                self.pack_cap(L, cut)
+            if L["strength"] <= 0:
+                continue
+            spans = L["spans"] or [(L["f0"], L["f0"] + L["nf"])]
+            en = "+".join(f"between(n,{a},{b - 1})" for a, b in spans)
+            if L["blend"] == "grain":
+                # The plate runs under the whole film from frame 0 (looped) and `enable` picks its frames, so the
+                # three streams below always have a frame each. The grain is weighted by the picture: none at
+                # black (code 16), all of it from code 48 up, so it cannot lift what is black
+                lines, how = self.pack_chain(dict(L, f0=0, nf=self.nframes, loop=not L["still"], in_s=L["in_s"] if L["kind"] == "grain" else 0.0,
+                                                  fade_in=0, fade_out=0), k, self.w, self.h)
+                fc += lines
+                fc.append(f"[{cur}]split=3[pa{k}][pb{k}][pc{k}];[pb{k}]lutyuv=y='clip((val-16)*8,0,255)':u=128:v=128[pm{k}];"
+                          f"[pc{k}]lutyuv=y=128:u=128:v=128[pz{k}];[pz{k}][pk{k}][pm{k}]maskedmerge=planes=1[pg{k}];"
+                          f"[pa{k}][pg{k}]blend=c0_mode=grainmerge:c1_mode=normal:c2_mode=normal:shortest=1:enable='{en}'[pv{k}]")
+                cur = f"pv{k}"
+                continue
+            lines, how = self.pack_chain(L, k, self.w, self.h)
+            fc += lines
+            if how == "grain":
+                pass
+            else:
+                fc.append(f"[{cur}][pk{k}]overlay=format=yuv420:eof_action=pass:repeatlast=0:enable='{en}'[pv{k}]")
+            cur = f"pv{k}"
+        return cur
+
+    def pack_report(self, out, preset, cut):
+        """Called by encode() once a film is written: what each pack layer did, read back from the encoded film
+        against the joined film. The darkest 1% under it on up to 24 of its frames; for a transition every frame
+        from 4 before its cut to 4 after: which frame it changed most (where its peak really is, not where it was
+        planned), how much of the picture it changed there, and whether the first frame after the cut changed at
+        all. A peak off the cut, a transition nobody will see and a frame over packs.flash_cover are warned about."""
+        layers = [L for L in getattr(self, "pack_layers", []) if L["strength"] > 0]
+        if not layers or preset != "master":
+            return
+        conf, fps = self.pack_conf(), self.fpsf
+        try:
+            r = sp_run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of",
+                        "csv=p=0", out], capture_output=True, text=True)
+            ow, oh = [int(x) for x in r.stdout.strip().split("\n")[0].split(",")[:2]]
+            if abs(ow * self.h - oh * self.w) > 0.02 * oh * self.w:      # another shape (a reel cut from it): not comparable
+                return
+            want = {}
+            for j, L in enumerate(layers):
+                k = min(L["nf"], 24)
+                ns = sorted({L["f0"] + int(round(i * (L["nf"] - 1) / max(k - 1, 1))) for i in range(k)})
+                if L["kind"] == "trans":
+                    ns = sorted(set(ns) | {n for n in range(L["cut"] - 4, L["cut"] + 5) if 0 <= n < self.nframes})
+                if L["spans"]:
+                    ns = [n for n in ns if any(a <= n < b for a, b in L["spans"])]
+                want[j] = ns
+            allf = sorted({n for v in want.values() for n in v})
+            a, b = self.pack_luma(self.cut_in(cut), allf), self.pack_luma(["-i", out], allf)
+            self.pack_measured = []
+            for j, L in enumerate(layers):
+                inside = [n for n in want[j] if n in a and n in b and L["f0"] <= n < L["f0"] + L["nf"]]
+                d = [(float(np.percentile(b[n], 1)), float(np.percentile(a[n], 1)), float(b[n].mean() - a[n].mean())) for n in inside]
+                if not d:
+                    continue
+                med = float(np.median([x - y for x, y, _ in d]))
+                worst, was = max(((x, y) for x, y, _ in d), key=lambda v: v[0] - v[1])      # the frame where it rose most
+                row = {"kind": L["kind"], "name": L["name"], "blend": L["blend"], "strength": L["strength"], "frames": len(d),
+                       "p1_lift_median": round(med, 2), "p1_worst": round(worst, 1), "p1_worst_before": round(was, 1), "mean_shift": round(float(np.mean([z for _, _, z in d])), 2)}
+                extra = ""
+                if L["kind"] == "trans" and L["cut"] in a and L["cut"] in b:
+                    c_ = L["cut"]
+                    near = [n for n in range(c_ - 4, c_ + 5) if n in a and n in b]
+                    ch = {n: float(np.abs(b[n] - a[n]).mean()) for n in near}
+                    pkf = max(near, key=lambda n: ch[n])
+                    if ch[c_] >= ch[pkf] - max(1.0, 0.03 * ch[pkf]):      # a plate frame held over two film frames: still on the cut
+                        pkf = c_
+                    share = float((np.abs(b[c_] - a[c_]) > 8).mean())
+                    row.update(peak_mean=round(float(b[c_].mean()), 1), peak_mean_before=round(float(a[c_].mean()), 1),
+                               peak_frame=pkf, cut_frame=c_, peak_offset=pkf - c_, cut_change=round(ch[c_], 1), cut_share=round(share, 3))
+                    extra = (f"; measured: it changes the picture most on frame {pkf} "
+                             + ("= the first frame after the cut" if pkf == c_ else
+                                f"({abs(pkf - c_)} frame(s) {'BEFORE' if pkf < c_ else 'after'} the cut at frame {c_})")
+                             + f"; the first frame after the cut changes by {ch[c_]:.0f} levels on average ({share * 100:.0f}% of its "
+                             f"pixels by more than 8), reading {row['peak_mean']:.0f} mean against {row['peak_mean_before']:.0f} without it")
+                    # where it peaks: a tie within a level of the cut frame is still "on the cut" (a held plate frame)
+                    if pkf != c_ and ch[pkf] > ch[c_] + 1.0 and ch[pkf] >= 4:
+                        warn(f"pack transition {L['name']}: measured in the encoded film it is strongest on frame {pkf}, "
+                             f"{abs(pkf - c_)} frame(s) {'before' if pkf < c_ else 'after'} the cut (frame {c_}): {ch[pkf]:.0f} levels "
+                             f"of change there against {ch[c_]:.0f} on the first frame after the cut. "
+                             + ("The plate's measured peak is not its visual peak: give \"peak\" (seconds into the file)" if pkf > c_ else
+                                "Its light lands on the outgoing shot: give \"peak\" (seconds into the file) a frame or two earlier, "
+                                "or take another member"))
+                    if max(ch.values()) < 8 and max(float((np.abs(b[n] - a[n]) > 8).mean()) for n in near) < 0.10:
+                        warn(f"pack transition {L['name']}: at its strongest it changes the picture by {max(ch.values()):.1f} levels on "
+                             f"average and under 10% of its pixels: nobody will see it, the cut will read as a hard cut, and "
+                             "rules_check still counts it as the film's one transition. Take a stronger member or drop the key")
+                    elif ch[c_] < 1.0:
+                        warn(f"pack transition {L['name']}: the first frame after the cut is unchanged ({ch[c_]:.1f} levels): nothing "
+                             "of the plate is on the cut itself, so the cut reads as a hard cut with a layer beside it")
+                big = [n for n in inside if L["blend"] == "screen" and float((b[n] - a[n] > 40).mean()) > conf["flash_cover"]]
+                row["flash_frames"] = len(big)
+                if big and L["kind"] == "trans":
+                    off = [n for n in big if abs(n - L["cut"]) > 2]
+                    if off:
+                        warn(f"pack transition {L['name']}: {len(off)} frame(s) more than 2 frames from the cut light over "
+                             f"{conf['flash_cover'] * 100:.0f}% of the picture (first at {off[0] / fps:.2f}s): a second flash beside "
+                             "the cut. Rule 3 allows one flash a film")
+                self.pack_measured.append(row)
+                self.enc_notes.add(
+                    f"pack {L['kind']} {L['name']} ({L['blend']}, strength {L['strength']:g}): darkest 1% {med:+.1f} levels on the "
+                    f"median frame and {was:.0f} -> {worst:.0f} of 255 where it rose most ({len(d)} frames read, every pack layer "
+                    f"on them counted); mean brightness {row['mean_shift']:+.1f}"
+                    + (f"; {len(big)} of the frames read light over {conf['flash_cover'] * 100:.0f}% of the picture: a flash" if big else "")
+                    + extra + ". Read on frames, not seen in motion")
+        except (OSError, ValueError, IndexError, EDLError):
+            pass
 
     # ---- grain (motion and look). One plate over the joined film instead of per-pixel noise on every clip.
     GRAIN = {"scale": 2 / 3, "blur": 1.0, "plate": 16, "amp_per_grain": 0.163, "std_per_grain": 0.3375, "fine_per_grain": 0.625}
@@ -6112,7 +7256,7 @@ class Render:
     def grain_over(self, fc, cur, preset, cut):
         """Called by encode(): append the grain to the graph and return the new stream label. Also tells the encoder
         choice (grain_level) what the film will carry, since the joined picture it measures has no grain yet."""
-        cur = self.letterbox_over(fc, self.grain_only(fc, cur, preset, cut))
+        cur = self.letterbox_over(fc, self.pack_over(fc, self.grain_only(fc, cur, preset, cut), preset, cut))
         return cur
 
     def letterbox_bar(self):
@@ -6180,6 +7324,8 @@ class Render:
         return "vlb"
 
     def grain_only(self, fc, cur, preset, cut):
+        if any(L["kind"] == "grain" and L["strength"] > 0 for L in getattr(self, "pack_layers", [])):
+            return cur                                     # a pack grain plate is the film's grain: not both
         conf = self.grain_conf(preset)
         spans = self.grain_plan()
         lines = self.grain_fragment(self.w, self.h, cur, "vg", spans, conf["gain"], conf) if conf["gain"] > 0 else []
@@ -6524,8 +7670,9 @@ class Render:
             p1, p99 = float(np.percentile(y, 1)), float(np.percentile(y, 99))
             frac = (n - v["f0"]) / max(v["nf"] - 1, 1)
             still = bool(probe(c["src"]).get("still"))
-            t_src = c["in"] if still or c.get("ramp") or c.get("reverse") else \
-                min(c["in"] + (n - v["f0"]) / self.fpsf * float(c.get("speed", 1)), c.get("out", c["in"]))
+            # the source moment this film frame shows: through the ramp or reverse too (a ramped clip used to be
+            # read with its faces where they stood at the in point, so a lit face was measured on the wall)
+            t_src = c["in"] if still or "out" not in c else self.src_time(c, (n - v["f0"]) / self.fpsf)
             faces = []
             for f_ in self.clip_faces(c):
                 if f_["role"] == "found" and c.get("faces") is False:
@@ -6718,6 +7865,11 @@ class Render:
                 w_ = f"clips[{it['idx']}]"
                 if end > last.get(x["src"], (-1, ""))[0]:
                     last[x["src"]] = (end, w_)
+            io = c.get("inset") if it["kind"] == "clip" else None
+            if isinstance(io, dict) and io.get("src", "self") != "self" and not probe(io["src"]).get("still"):
+                end = float(io.get("in", 0)) + it["nf"] / self.fpsf * float(io.get("speed", 1))   # the inset plays as long as its clip
+                if end > last.get(io["src"], (-1, ""))[0]:
+                    last[io["src"]] = (end, f"clips[{it['idx']}].inset")
 
         def one(src):
             p = probe(src)
@@ -6745,6 +7897,20 @@ class Render:
         for i, x in enumerate(self.edl.get("sfx", [])):
             if os.path.exists(x["src"]) and self.total - float(x["at"]) > snd.get(x["src"], (0, ""))[0]:
                 snd[x["src"]] = (self.total - float(x["at"]), f"sfx[{i}]")
+        ab = self.edl.get("ambience")
+        if isinstance(ab, dict) and os.path.exists(ab["src"]):
+            a_in = float(ab.get("in", 0))
+            want = (float(ab["out"]) if "out" in ab else a_in + max(self.total - float(ab.get("at", 0)), 0.0))
+            if want > snd.get(ab["src"], (0, ""))[0]:
+                snd[ab["src"]] = (want, "ambience")
+            # a bed is there to lie under the whole film: said here, before any render, and with "out" given too
+            have = min(float(ab["out"]) if "out" in ab else 1e9, probe(ab["src"])["dur"]) - a_in
+            need = self.total - float(ab.get("at", 0))
+            if have < need - 0.5:
+                warn(f"ambience: {os.path.basename(ab['src'])} gives {max(have, 0):.1f} s of sound from \"in\" {a_in:g}"
+                     + (f" to \"out\" {float(ab['out']):g}" if "out" in ab else f" (the file holds {probe(ab['src'])['dur']:.1f} s)")
+                     + f" and the film needs {need:.1f} s: the bed ends {need - have:.1f} s before the film does, and the room "
+                     "goes dead there. Take a longer stretch, a longer file, or check the file is whole")
 
         def sound(src):
             want, w_ = snd[src]
@@ -6782,6 +7948,7 @@ class Render:
         if mode in ("check", "render"):
             self.check_sources()
             self.motion_plan()                             # hook (motion and look): handles, shutter, cadence notes
+            self.pack_plan()                               # hook (packs): fetch and place the pack plates
             self.text_plan()                               # hook (type): captions as they will read, overlaps, glyphs
         for c, _ in self.all_src_clips():                  # faces of every photo, before anything runs in parallel
             if probe(c["src"]).get("still") and c.get("keep") is not False:
@@ -6828,7 +7995,7 @@ class Render:
                 if s.get("still"):
                     extra = f"{os.path.basename(s['src'])} photo  {s['move']}"
                 print(f"  {s['start']:8.3f}  {s['dur']:6.3f}s  {s['frames']:4d}f  clips[{s['clip']}] {extra}")
-            for l_ in self.pg_lines + getattr(self, "card_notes", []) + getattr(self, "slow_notes", []):
+            for l_ in self.pg_lines + getattr(self, "card_notes", []) + getattr(self, "slow_notes", []) + getattr(self, "pack_notes", []):
                 print("note: " + l_)
             if any(t.get("anim") in ("stagger", "wipe", "lowerthird") for t in self.edl.get("titles", [])
                    if isinstance(t, dict)) and not self.kinetic_available():
@@ -6977,7 +8144,7 @@ class Render:
                 warn("exposure: " + n_)
             if lev:
                 print(self.levels_text(lev))
-            for l_ in self.pg_lines + getattr(self, "card_notes", []) + getattr(self, "slow_notes", []) + [
+            for l_ in self.pg_lines + getattr(self, "card_notes", []) + getattr(self, "slow_notes", []) + getattr(self, "pack_notes", []) + [
                     "encode: " + x_ for x_ in sorted(getattr(self, "enc_notes", ()))]:
                 print("  " + l_)
             print("  time: " + ", ".join(stages))
@@ -7107,4 +8274,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:                                                 # "render.py -h | head": the reader left; no traceback
+        main()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)

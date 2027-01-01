@@ -67,10 +67,12 @@ def test(ctx):
     imp = make_music(dur=0.5, loud_from=0.0)[:int(0.3 * sr)]
     write_wav(os.path.join(kit, "impact.wav"), imp)
     cards = {}
+    lit_ = os.path.join(work, "card_lit.mov")             # "auto" pops only after a loud ending on a picture that is not dark
+    make_frames(lit_, [np.full((H, W), 150, np.uint8)] * (2 * FPS + 10))
     for name, mus, extra in (("card_loud", loud, {}), ("card_quiet", quiet, {}), ("card_forced", quiet, {"signoff_in": "pop", "signoff_out": 0}),
                              ("card_png", quiet, {"signoff_clip": tag_png}), ("card_mov", loud, {"signoff_clip": {"src": tag_mov}})):
         edl = {"out": os.path.join(work, name + ".mp4"), "look": "none", "fps": FPS, "size": [W, H], "sfx_dir": kit,
-               "music": {"src": mus}, "clips": [{"src": cnt, "in": 0.0, "out": 2.0},
+               "music": {"src": mus}, "clips": [{"src": lit_ if name == "card_loud" else cnt, "in": 0.0, "out": 2.0},
                                                 dict({"black": 1.0, "signoff": "JOE SAW THIS", "why": "endcard: test"}, **extra)]}
         pth, err = render(edl, name, work, env)
         if not pth:
@@ -82,7 +84,7 @@ def test(ctx):
         fq, lq = cards["card_quiet"][:2]
         ff_, lf = cards["card_forced"][:2]
         c0 = 2 * FPS
-        check(fl[c0].mean() > 150 and "white pop" in ll and "impact" in ll, "end card: after a loud ending it opens on the white pop",
+        check(fl[c0].mean() > 150 and "white pop" in ll and "impact" in ll, "end card: after a loud ending on a lit picture, in a film with no other flash, it opens on the white pop",
               f"first card frame {fl[c0].mean():.0f} of 255")
         check(fq[c0].mean() < 12 and fq[c0 + 3].max() < 120 and fq[c0 + FPS // 2 + 4].max() > 150 and "fades up from black" in lq,
               "end card: after a quiet ending it fades up from black (no white frame, text arrives over half a second)",

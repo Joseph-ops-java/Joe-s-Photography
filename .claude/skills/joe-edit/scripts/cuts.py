@@ -131,7 +131,7 @@ def against_plan(film, edl_path):
         c = clips[b_["clip"]] if b_["clip"] < len(clips) else {}
         med = float(np.median(d[max(0, i - 12):i + 13]))
         peak = max((float(d[k]) for k in near), default=0.0)
-        why = ("a " + c["trans"] + ": a transition is not a hard cut" if c.get("trans") else
+        why = ("a " + (c["trans"] if isinstance(c["trans"], str) else "pack transition") + ": a transition is not a hard cut" if c.get("trans") else
                "a small change is there: two similar frames, look at them" if peak > 1.5 * med and peak > 1 else
                "NO change in the picture there: look at the frames either side")
         missing.append(f"  {b_['start']:8.3f}  {what(a_)} -> {what(b_)}: {why}")
@@ -277,4 +277,10 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:                                                 # "<script> -h | head": the reader left; no traceback
+        code = main()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        code = 0
+    sys.exit(code)

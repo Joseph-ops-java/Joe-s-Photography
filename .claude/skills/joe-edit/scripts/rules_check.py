@@ -144,8 +144,56 @@ NOT_CHECKED = [
 ORDER = {"PASS": 0, "WARN": 1, "FAIL": 2}
 
 
+
+LICENCE_DOUBT = ("not on file", "not on record", "no licence on file", "no license on file", "unlicensed", "unlicenced", "not licensed",
+                 "not licenced", "not cleared", "uncleared", "unknown", "unclear", "unsure", "not sure", "not known",
+                 "to be confirmed", "tbc", "tbd", "to check", "check with", "ask ", "ask:", "pending", "missing", "?",
+                 "no licen", "not yet", "ripped", "rip from", "says it's fine", "says its fine", "should be fine")
+LICENCE_EMPTY = ("none", "n/a", "na", "no", "nil", "-", "x", "nothing", "free", "fine", "ok", "yes")
+
+
+def lic_doubt(text):
+    """The words in a music licence line that say the licence is NOT settled ("not on file", "unknown", "ask Joe"),
+    or None. "ask" counts only as a word of its own."""
+    import re
+    t = " " + str(text).lower().strip() + " "
+    if t.strip(" .:;!") in LICENCE_EMPTY:                  # a line that names no source at all
+        return t.strip() or "empty"
+    for w in LICENCE_DOUBT:
+        if w in t and (w != "ask " or re.search(r"\bask\b", t)):
+            return w.strip() if w != "?" else "?"
+    return None
+
+
 class Bad(Exception):
     pass
+
+
+def pack_plate(v):
+    """The name a pack layer is counted under (rule 6: each different plate is one device): its "name", compared
+    without case, folder, extension or resolution mark."""
+    import re
+    n = v.get("name", "") if isinstance(v, dict) else str(v)
+    n = n[5:] if n.startswith("pack:") else n
+    n = os.path.splitext(n.replace("\\", "/").split("/")[-1])[0] if re.search(r"\.[A-Za-z0-9]{2,4}$", n) else n.split("/")[-1]
+    return " ".join(re.sub(r"(?<![a-z0-9])(4k|1080p)(?![a-z0-9])", " ", n.lower()).split()) or "?"
+
+
+def pack_flash(v, height=None):
+    """For a pack transition: (the runs of its frames that cover over 60% of the picture when screened, its name),
+    read from the plate when the pack table is set and the member can be had; (None, name) when it cannot be looked at.
+    A run is [from, to, cover] in seconds from the plate's peak, which the renderer puts on the cut."""
+    try:
+        import packs as pk
+        if not pk.available():
+            return None, pack_plate(v)
+        d = v if isinstance(v, dict) else {"name": str(v)[5:] if str(v).startswith("pack:") else str(v)}
+        p = pk.probe(pk.get(d.get("pack", "transitions"), d["name"], height=height, kinds=("video", "image")))
+        if d.get("blend", "screen") not in ("screen", "add", "lighten") or p.get("plate") not in ("light-on-black", "opaque"):
+            return [], pack_plate(v)
+        return [[r_[0] - float(p.get("peak", 0)), r_[1] - float(p.get("peak", 0)), r_[2]] for r_ in (p.get("flashes") or [])], pack_plate(v)
+    except Exception:                                       # no table, no network, no such member: not measured
+        return None, pack_plate(v)
 
 
 # ------------------------------------------------------------------------------------------------ small helpers
@@ -488,8 +536,14 @@ class Checker:
                         r.add("slow")
                 except (TypeError, ValueError):
                     pass
-            if str(c.get("trans", "")).startswith(("whip", "zoom")) or it["tag"] == "whip":
+            if str(c.get("trans", "")).startswith(("whip", "zoom", "pack:")) or isinstance(c.get("trans"), dict) or it["tag"] == "whip":
                 r.add("whip")                               # a zoom transition is counted with the whips: one such move a film
+                # (so is a transition from the asset packs, a film burn or a light wipe laid over the cut)
+            for k_ in ("overlay", "texture"):               # a pack overlay or film texture on this clip: rule 6's device
+                if c.get(k_):
+                    r.add("pack-" + k_)
+                    for one in (c[k_] if isinstance(c[k_], list) else [c[k_]]):      # each different plate is a device of its own
+                        r.add(f"pack-{k_}:" + pack_plate(one))
             if "bw" in it["fx"] or it["tag"] == "texture-bw":
                 r.add("bw")
             if c.get("fit") == "pillar" or "cctv" in it["fx"] or "camcorder" in it["fx"] or it["tag"] == "texture-lofi":
@@ -761,10 +815,34 @@ class Checker:
         if not m or not isinstance(m.get("src"), str) or m.get("guide"):
             return
         lic = m.get("licence", m.get("_licence"))
+        # a line that says the licence is missing is not a licence: "not on file", "unknown", "ask Joe", "to be confirmed"
+        doubt = lic_doubt(lic) if lic else None
+        if doubt:
+            self.add("2.licence", "The track is cleared", "WARN",
+                     f"music \"licence\": {lic!r} says the licence is not settled (\"{doubt}\"): the line is there, the "
+                     "clearance is not. Ask Joe where the track comes from before a client use or any publication", {"doubt": doubt})
+            return
         self.add("2.licence", "The track is cleared", "PASS" if lic else "WARN",
-                 f"music \"licence\": {lic!r}" if lic else "the music has no \"licence\" (or \"_licence\") line: write "
+                 f"music \"licence\": {lic!r} (the line is present; nobody has verified it)" if lic else "the music has no \"licence\" (or \"_licence\") line: write "
                  "where the track comes from and why it can be used (Joe's own, a library he licenses, cleared by the "
                  "client), or mark a timing guide \"guide\": true. Never a ripped commercial song", {})
+
+    def pack_tr(self):
+        """([(item, flash runs, plate name)] for the pack transitions whose plate covers over 60% of the picture,
+        [names of those that could not be looked at]). Read once."""
+        if getattr(self, "_pack_tr", None) is None:
+            ptr, unread, seen = [], [], set()
+            for s in self.items:
+                t_ = s["c"].get("trans") if s["kind"] == "clip" else None
+                if (isinstance(t_, dict) or (isinstance(t_, str) and t_.startswith("pack:"))) and id(s["c"]) not in seen:
+                    seen.add(id(s["c"]))
+                    fl, nm = pack_flash(t_)
+                    if fl is None:
+                        unread.append(nm)
+                    elif fl:
+                        ptr.append((s, fl, nm))
+            self._pack_tr = (ptr, unread)
+        return self._pack_tr
 
     def r3_flicker(self):
         """Light/dark alternations a second, counted from what the edit list asks for (the picture is not read:
@@ -793,6 +871,9 @@ class Checker:
                     while it["start"] + k * per / 2 < it["end"] - 1e-9:
                         ev.append((it["start"] + k * per / 2, it))
                         k += 1
+        for it, fl, _nm in self.pack_tr()[0]:               # a pack transition's covering frames: light on, light off
+            for a_, b_, _c in fl:
+                ev += [(it["start"] + a_, it), (it["start"] + b_ + 1 / self.fps, it)]
         ev.sort(key=lambda x: x[0])
         worst, at, who = 0.0, None, None
         for i, (t, it) in enumerate(ev):
@@ -1311,8 +1392,23 @@ class Checker:
                 return f"white pop added by the burst at clips[{s['flash_from_burst']}] (it has \"flash\": true; drop that or the other flash)"
             return "fx " + "+".join(x for x in s["fx"] if x in ("flash", "invert")) if set(s["fx"]) & {"flash", "invert"} \
                 else "flash clip"
-        st = "FAIL" if len(flashes) > L["flash_max"] else "PASS"
+        # the end card's white pop is a flash too: counted when the card asks for it ("signoff_in": "pop"). Left on
+        # "auto" the renderer fades the card up whenever the film already has a flash, so auto never breaks the cap
+        cards = [s for s in items if s["kind"] == "black" and s["c"].get("signoff")]
+        pops = [s for s in cards if s["c"].get("signoff_in") == "pop"]
+        maybe = [s for s in cards if s["c"].get("signoff_in", "auto") == "auto"] if not flashes and not self.edl.get("flash") else []
+        # A pack transition whose plate covers over 60% of the picture is a flash to the eye, whatever its name: it
+        # is counted, and one that does so more than once inside a second breaks the cap by itself. Read from the
+        # plate (scripts/packs.py probe); without the pack table it cannot be looked at and is said so
+        ptr, unread = self.pack_tr()
+        many = [(s, fl, nm) for s, fl, nm in ptr if len(fl) > 1 and any(b[0] - a[1] < 1.0 for a, b in zip(fl, fl[1:]))]
+        st = "FAIL" if len(flashes) + len(pops) + len(ptr) > L["flash_max"] or many else "PASS"
         offs = [self.off(s, fnote(s)) for s in flashes] if st == "FAIL" else []
+        if st == "FAIL":
+            offs += [self.off(s, f"pack transition \"{nm}\": its plate covers over 60% of the picture ({max(r_[2] for r_ in fl) * 100:.0f}%)"
+                              + (f", {len(fl)} times" if len(fl) > 1 else "") + ": a flash") for s, fl, nm in ptr]
+        if st == "FAIL":
+            offs += [self.off(s, "the end card opens on a white pop (\"signoff_in\": \"pop\"): a flash; \"fade\" takes it off") for s in pops]
         for s in flashes:
             if not set(s["fx"]) & {"flash", "invert"} and "flash_from_burst" not in s:
                 if not self.inside(s["dur"], L["flash_clip"]):
@@ -1321,9 +1417,18 @@ class Checker:
                 elif s["c"].get("look") != "none":
                     st = max(st, "WARN", key=ORDER.get)
                     offs.append(self.off(s, "a flash clip needs \"look\": \"none\""))
-        self.add("3.flash", "Flashes", st, f"{len(flashes)} flash(es) (cap {L['flash_max']})"
-                 + ("" if not flashes else " at " + ", ".join(f"{s['start']:.2f} s" for s in flashes)),
-                 {"flashes": len(flashes)}, offs)
+        self.add("3.flash", "Flashes", st, f"{len(flashes) + len(pops) + len(ptr)} flash(es) (cap {L['flash_max']})"
+                 + ("" if not flashes else " at " + ", ".join(f"{s['start']:.2f} s" for s in flashes))
+                 + ("" if not ptr else "; pack transition(s) that cover over 60% of the picture: "
+                    + ", ".join(f"\"{nm}\" at {s['start']:.2f} s" + (f" ({len(fl)} bursts)" if len(fl) > 1 else "") for s, fl, nm in ptr)
+                    + " (the plate as it is; the renderer's black cap may turn it down: read its warnings)")
+                 + ("" if not unread else "; pack transition(s) not looked at (no pack table here): " + ", ".join(unread))
+                 + ("" if not pops else f"{', and' if flashes else ':'} the end card's white pop at "
+                    + ", ".join(f"{s['start']:.2f} s" for s in pops) + " (\"signoff_in\": \"pop\")")
+                 + ("" if not maybe else "; the end card is on \"signoff_in\": \"auto\" and the film has no other flash, so it may "
+                    "open on a white pop after a loud, bright ending: that pop is then the film's one flash (render.py --check says which)"),
+                 {"flashes": len(flashes) + len(pops) + len(ptr), "card_pops": len(pops), "pack_flashes": len(ptr),
+                  "pack_unread": len(unread)}, offs)
         # strobe
         runs = self.strobe_runs
         st, offs = ("FAIL" if len(runs) > L["strobe_runs_max"] else "PASS"), []
@@ -1693,6 +1798,22 @@ class Checker:
         lb = self.edl.get("letterbox")
         if lb and kinds.get("letterbox") is None and items:      # bars over the whole film are the film's one device too
             kinds["letterbox"] = [items[0]]
+        # Layers from the asset packs: every overlay (a light leak, a viewfinder, scratches) is one kind of device,
+        # every film texture or frame another, whether written on a clip or on the film. A film-wide "grain" plate
+        # is the grade, not a device, and a pack "flash" is the film's one flash: neither is counted here
+        # Each different plate is a device: six clips with six different overlays are six devices, one plate laid on
+        # six clips is one
+        for k, top in (("pack-overlay", self.edl.get("overlays")), ("pack-texture", self.edl.get("texture"))):
+            names = {}
+            for s in items:
+                for r_ in s["roles"]:
+                    if r_.startswith(k + ":"):
+                        names.setdefault(r_.split(":", 1)[1], []).append(s)
+            for one in (top if isinstance(top, list) else [top] if top else []):
+                if items:
+                    names.setdefault(pack_plate(one), []).append(items[0])
+            for nm, v in names.items():
+                kinds[f"{k.replace('pack-', 'pack ')}: {nm}"] = v
         st, offs, bits = "PASS", [], []
         if len(kinds) > L["texture_kinds_max"]:
             st = "FAIL"
@@ -1730,6 +1851,9 @@ class Checker:
                 bits.append(f"{k}: {len(kinds[k])}")
         if "letterbox" in kinds:
             bits.append("letterbox over the film")
+        for k in sorted(kinds):
+            if k.startswith(("pack overlay: ", "pack texture: ")):
+                bits.append(f"{k} ({len(kinds[k])} use(s))")
         self.add("6.texture", "One texture device", st,
                  f"{len(kinds)} kind(s) of texture device (cap {L['texture_kinds_max']})"
                  + (": " + "; ".join(bits) if bits else ""), {"kinds": sorted(kinds)}, offs)
@@ -1811,12 +1935,14 @@ class Checker:
         self.map_sections()
         self.sfx = []
         for i, x in enumerate(as_list(self.edl.get("sfx")) if isinstance(self.edl.get("sfx"), list) else []):
+            if isinstance(x, dict) and "at" not in x and "hit" in x:
+                x = dict(x, at=x["hit"])                   # a pack sound placed by its peak ("hit"): that is where it is heard
             if not isinstance(x, dict) or "at" not in x:
                 self.notes.append(f"sfx[{i}]: no \"at\"; left out")
                 continue
             g = x.get("gain", 1)
             self.sfx.append({"i": i, "at": num(x["at"], f"sfx[{i}].at"), "gain": num(g, f"sfx[{i}].gain"),
-                             "name": os.path.basename(str(x.get("src", "?")))})
+                             "name": os.path.basename(str(x.get("src") or x.get("name", "?")))})
         self.r0()
         self.r1()
         self.r2()

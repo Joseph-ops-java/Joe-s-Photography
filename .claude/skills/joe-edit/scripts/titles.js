@@ -43,10 +43,11 @@ const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;',
 const W = s.w, H = s.h, port = H > W, size = Math.round(s.size);
 const ease = 'cubic-bezier(.2,.8,.2,1)';
 let box;                                   // where the block sits; mirrors render.py's drawtext positions
+const inset = typeof s.inset === 'number' ? s.inset : 0.05;   // a left/right title's distance from its edge (title-safe 5%)
 if (s.template === 'lowerthird') box = `left:${W * 0.05}px;bottom:${H * (port ? 0.30 : 0.14)}px;text-align:left`;
 else if (port && s.pos !== 'sub') box = `left:0;width:${W}px;top:${s.pos === 'right' ? H * 0.38 + size * 0.95 : s.pos === 'left' ? H * 0.38 : H * 0.5 - size / 2}px;text-align:center`;
-else if (s.pos === 'left') box = `left:${W * 0.025}px;top:50%;transform:translateY(-50%);text-align:left`;
-else if (s.pos === 'right') box = `right:${W * 0.025}px;top:50%;transform:translateY(-50%);text-align:right`;
+else if (s.pos === 'left') box = `left:${W * inset}px;top:50%;transform:translateY(-50%);text-align:left`;
+else if (s.pos === 'right') box = `right:${W * inset}px;top:50%;transform:translateY(-50%);text-align:right`;
 else if (s.pos === 'sub') box = `left:0;width:${W}px;top:${H * (port ? 0.70 : 0.80)}px;text-align:center`;
 else box = `left:0;width:${W}px;top:50%;transform:translateY(-50%);text-align:center`;
 if (typeof s.y === 'number' && s.template !== 'lowerthird') {   // "y": the block's vertical centre, 0..1 of the frame

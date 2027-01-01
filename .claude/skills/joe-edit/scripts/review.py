@@ -204,6 +204,50 @@ def need_ffmpeg(tool):
         sys.exit(f"{tool}: {' and '.join(miss)} not found on PATH. Install ffmpeg (apt-get install ffmpeg, or "
                  "brew install ffmpeg); every script in this skill needs it")
 
+def no_folders(v):
+    """A value of an edit list with every file path cut to its file name (inside lists and objects too): what the
+    Changes tab compares and shows."""
+    if isinstance(v, dict):
+        return {k: no_folders(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [no_folders(x) for x in v]
+    if isinstance(v, float):                               # 2.1399999999999997 is 2.14: three decimals is a frame at any rate here
+        return round(v, 3)
+    if isinstance(v, str) and (re.match(r"(/|~|\.{1,2}[/\\]|[A-Za-z]:[/\\])", v) or re.search(r"[/\\][^/\\]+\.[A-Za-z0-9]{2,5}$", v)):
+        return re.split(r"[/\\]", v.rstrip("/\\"))[-1] or v
+    return v
+
+
+def diff_lines(key, a, b, out):
+    """Append to `out` one line for every field that differs between two values of an edit list: objects field by
+    field, lists of the same length entry by entry (a burst: "burst[2].in 3.2 to 3.4"), paths as file names. A
+    long value is shown around the place where the two differ, so both halves of a line never read the same."""
+    a, b = no_folders(a), no_folders(b)
+    if a == b or key.split(".")[-1].endswith("_dir"):           # a folder setting ("sfx_dir") is where, not what
+        return
+    if isinstance(a, dict) and isinstance(b, dict):
+        for x in sorted(set(a) | set(b)):
+            diff_lines("%s.%s" % (key, x), a.get(x), b.get(x), out)
+        return
+    if isinstance(a, list) and isinstance(b, list) and any(isinstance(x, (dict, list)) for x in a + b):
+        if len(a) != len(b):
+            out.append("%s: %d entries, was %d" % (key, len(b), len(a)))
+            return
+        for i, (x, y) in enumerate(zip(a, b)):
+            if isinstance(x, dict) and isinstance(y, dict) and "src" in x and x.get("src") != y.get("src"):
+                out.append("%s[%d]: %s (was %s)" % (key, i, y.get("src"), x.get("src")))
+            else:
+                diff_lines("%s[%d]" % (key, i), x, y, out)
+        return
+    ja, jb = json.dumps(a, ensure_ascii=False), json.dumps(b, ensure_ascii=False)
+    if max(len(ja), len(jb)) > 40:
+        k = next((i for i in range(min(len(ja), len(jb))) if ja[i] != jb[i]), min(len(ja), len(jb)))
+        k0 = max(k - 10, 0)
+        cut = lambda t: ("…" if k0 else "") + t[k0:k0 + 38] + ("…" if len(t) > k0 + 38 else "")
+        ja, jb = cut(ja), cut(jb)
+    out.append("%s %s to %s" % (key, "nothing" if a is None else ja, "nothing" if b is None else jb))
+
+
 def main():
     args = sys.argv[1:]
     if any(a in ("-h", "--help") for a in args):
@@ -276,7 +320,7 @@ def main():
                 else:
                     c.update(e)
                     c["_dev"] = ", ".join(x for x in ("speed ramp" if e.get("ramp") else "", "freeze" if e.get("freeze") else "",
-                                                     "reverse" if e.get("reverse") else "", e.get("trans") or "") if x)
+                                                     "reverse" if e.get("reverse") else "", (e.get("trans") if isinstance(e.get("trans"), str) else "pack transition") if e.get("trans") else "") if x)
                 c.update(src=sg["src"], **{"in": sg["in"], "out": sg["out"]})
             else:
                 c["_gap"] = {"black": "black", "bars": "colour bars"}.get(sg["kind"], sg["kind"])
@@ -443,7 +487,9 @@ def main():
     ctab = cpane = ""
     if prev_edl is not None:
         import difflib
-        sig = lambda c: json.dumps({k: v for k, v in c.items() if k not in ("why", "note", "notes")}, sort_keys=True) if isinstance(c, dict) else "?"
+        # file names only: a folder is not a change (the same job moved, or rendered into another folder), and a
+        # scratch path has no place on a page Joe reads
+        sig = lambda c: json.dumps(no_folders({k: v for k, v in c.items() if k not in ("why", "note", "notes")}), sort_keys=True) if isinstance(c, dict) else "?"
         ident = lambda c: (os.path.basename(str(c.get("src", ""))) + (" %s-%s" % (c.get("in"), c.get("out")) if "out" in c and "src" in c else "")) if "src" in c \
             else "burst x%d" % len(c["burst"]) if "burst" in c else "end card" if c.get("signoff") else next((k for k in ("black", "bars", "split", "grid") if k in c), "entry")
         old, new = prev_edl["clips"], edl["clips"]
@@ -454,17 +500,27 @@ def main():
         out_, n_chg = [], 0
         for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, [sig(c) for c in old], [sig(c) for c in new], autojunk=False).get_opcodes():
             if tag == "equal":
-                out_ += [btn(j, "why rewritten") for i, j in zip(range(i1, i2), range(j1, j2))
-                         if isinstance(old[i], dict) and isinstance(new[j], dict) and old[i].get("why") != new[j].get("why")]
+                for i, j in zip(range(i1, i2), range(j1, j2)):
+                    if isinstance(old[i], dict) and isinstance(new[j], dict) and old[i].get("why") != new[j].get("why"):
+                        wl = []
+                        diff_lines("why", old[i].get("why"), new[j].get("why"), wl)      # the text round the difference
+                        out_.append(btn(j, "why rewritten: " + (wl[0][4:] if wl else "")))
+                        n_chg += 1
                 continue
             pairs = min(i2 - i1, j2 - j1) if tag == "replace" else 0
             for k in range(pairs):
-                o, n = old[i1 + k], new[j1 + k]
-                keys = sorted(x for x in set(o) | set(n) if o.get(x) != n.get(x) and x not in ("why", "note", "notes"))
+                o, n = no_folders(old[i1 + k]), no_folders(new[j1 + k])
+                if not (isinstance(o, dict) and isinstance(n, dict)):
+                    out_.append(btn(j1 + k, "changed")); n_chg += 1
+                    continue
                 if o.get("src") != n.get("src") or ("src" in o) != ("src" in n):
                     out_.append(btn(j1 + k, "swapped: %s (was %s)" % (ident(n), ident(o))))
                 else:
-                    out_.append(btn(j1 + k, "changed: " + ", ".join("%s %s to %s" % (x, json.dumps(o.get(x))[:24], json.dumps(n.get(x))[:24]) for x in keys[:5])))
+                    lines_ = []
+                    for x in sorted(set(o) | set(n)):
+                        if x not in ("why", "note", "notes"):
+                            diff_lines(x, o.get(x), n.get(x), lines_)
+                    out_.append(btn(j1 + k, "changed: " + ", ".join(lines_[:6]) + (" and %d more" % (len(lines_) - 6) if len(lines_) > 6 else "")))
                 n_chg += 1
             for j in range(j1 + pairs, j2):
                 out_.append(btn(j, "new: " + ident(new[j]))); n_chg += 1
@@ -474,13 +530,7 @@ def main():
         for k in sorted(set(prev_edl) | set(edl)):
             if k == "clips" or prev_edl.get(k) == edl.get(k):
                 continue
-            a_, b_ = prev_edl.get(k), edl.get(k)
-            if isinstance(a_, dict) and isinstance(b_, dict):
-                top_ += ["%s.%s: %s to %s" % (k, x, json.dumps(a_.get(x))[:40], json.dumps(b_.get(x))[:40]) for x in sorted(set(a_) | set(b_)) if a_.get(x) != b_.get(x)]
-            elif isinstance(a_, list) and isinstance(b_, list):
-                top_.append("%s: %d entries, was %d%s" % (k, len(b_), len(a_), "" if len(a_) != len(b_) else " (values changed)"))
-            else:
-                top_.append("%s: %s to %s" % (k, json.dumps(a_)[:40], json.dumps(b_)[:40]))
+            diff_lines(k, prev_edl.get(k), edl.get(k), top_)        # nothing when only a folder differs
         cpane = ('<div class="pane" id="pnx" role="tabpanel"><div class="rsum">Since the last version: %d clip change%s, %d other</div>%s%s</div>'
                  % (n_chg, "" if n_chg == 1 else "s", len(top_), "".join(out_) or '<p class="rok">No clip changed.</p>',
                     "".join('<p class="rgone">%s</p>' % ESC(x) for x in top_)))
@@ -496,7 +546,8 @@ def main():
     sfx = []
     edl_dir = os.path.dirname(os.path.abspath(args[0]))
     for x in edl.get("sfx", []):
-        sp = x["src"]                                  # like render.py: as given, else beside the edit list
+        sp = x.get("src") or str(x.get("name", ""))    # like render.py: as given, else beside the edit list (a pack sound has a name)
+        x = dict(x, src=sp, at=x.get("at", x.get("hit", 0)))      # a pack sound placed by "hit" is drawn at its hit
         if not os.path.isabs(sp) and not os.path.exists(sp) and os.path.exists(os.path.join(edl_dir, sp)):
             sp = os.path.join(edl_dir, sp)
         d = probe_dur(sp) if os.path.exists(sp) else None
@@ -916,4 +967,11 @@ tab('i');ruler();hdr();render();inspect();band();sgFit();
 </script></body></html>"""
 
 if __name__ == "__main__":
-    main()
+    try:                                                 # "<script> -h | head": the reader left; no traceback
+        code = main()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        import os as _os
+        _os.dup2(_os.open(_os.devnull, _os.O_WRONLY), sys.stdout.fileno())
+        code = 0
+    sys.exit(code)

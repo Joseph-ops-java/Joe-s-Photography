@@ -104,8 +104,11 @@ def test(ctx):
     bur = [c for c in d["clips"] if "burst" in c]
     hole = [c for c in d["clips"] if "black" in c and str(c.get("why", "")).startswith("hole:")]
     check(brief.get("whole_beats") is True and len(bur) == 1 and bur[0]["frames"] == round(0.5 / 4 * 25) and len(hole) == 1
-          and d["music"].get("mute") and abs(float(d["music"].get("filter_until", -1)) - brief.get("drop_on_timeline", -9)) < 0.03,
-          "draft.py: whole-beat slots when the tempo readings agree, burst frames = beat/4 x fps, one hole muted in the music, filter opens on the drop",
+          and d["music"].get("mute") and "filter_until" not in d["music"]
+          and abs(float((d["music"].get("filter") or {}).get("until", -1)) - brief.get("drop_on_timeline", -9)) < 0.03
+          and (brief.get("drops") or [{}])[0].get("t") == brief.get("drop_on_timeline"),
+          "draft.py: whole-beat slots when the tempo readings agree, burst frames = beat/4 x fps, one hole muted in the music, "
+          "\"filter\": {\"until\": drop} (not the old \"filter_until\") and the brief's first drop is its drop_on_timeline",
           f"whole_beats {brief.get('whole_beats')}, burst frames {[b['frames'] for b in bur]}, holes {len(hole)}")
     dr = (brief.get("drops") or [{}])[0]
     check("ramp_candidate" in dr and "whip_pair" in dr and ck.get("1.end-bar", {}).get("status") == "PASS"
@@ -393,7 +396,8 @@ def repairs(ctx, clean, stills, sp, bp, pj, trk, d):
 
     # ---- "filter": {"until": t} is read as the old "filter_until" is
     old, new = J(clean), J(clean)
-    fu = old["music"].get("filter_until")
+    fu = (old["music"].pop("filter", None) or {}).get("until", old["music"].get("filter_until"))      # draft.py writes "filter" now
+    old["music"]["filter_until"] = fu
     new["music"].pop("filter_until", None)
     new["music"]["filter"] = {"until": fu}
     op, np_ = os.path.join(work, "j_fold.json"), os.path.join(work, "j_fnew.json")
@@ -452,7 +456,7 @@ def repairs(ctx, clean, stills, sp, bp, pj, trk, d):
                        {"role": "found", "luma": 20, "box": [0.9, 0.2, 0.95, 0.3], "src_box": [0.9, 0.2, 0.95, 0.3]}]},
             {"clip": 1, "label": "clips[1]", "t": 2.0, "look": "none", "p1": 30, "p99": 254, "faces": []}]
     lb = G.level_blocks(rows, [{}, {"fx": ["cctv"]}])
-    check([(k, c) for k, c, _ in lb] == [("face", 0)] and "half as big" in lb[0][2],
+    check([(k, c) for k, c, _ in lb] == [("face", 0)] and "height" in lb[0][2],
           "gate.py: a face the detector finds under 40, at least half the size of the named face, blocks; a small one and a cctv clip's raised blacks do not",
           str([(k, c) for k, c, _ in lb]))
     dark, bar = os.path.join(work, "j_dark.mov"), os.path.join(work, "j_bar.mov")
@@ -492,7 +496,7 @@ def repairs(ctx, clean, stills, sp, bp, pj, trk, d):
     gj = json.load(open(os.path.join(gd2, "gate.json"))) if os.path.exists(os.path.join(gd2, "gate.json")) else {}
     bl = [(b.get("kind"), b.get("clip")) for b in gj.get("blocking", [])]
     check(("face", 0) in bl and ("milky", 0) in bl and ("face", 1) not in bl and gj.get("steps", {}).get("levels", {}).get("face") == 1
-          and "named faces under 50: 1" in g.stdout,
+          and "faces blocking: 1 (1 named under 50, 0 found under 40" in g.stdout,
           "gate.py: with \"look\": \"none\" a named face at 34 and blacks at 34 block (read from the levels table, not from warning text); a face at 120 does not",
           f"{bl} {g.stdout[-300:] if not gj else ''}")
     check(("unseen-cut", 3) in bl and "one continuous take" in " ".join(b.get("text", "") for b in gj.get("blocking", []))

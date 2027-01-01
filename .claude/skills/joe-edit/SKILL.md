@@ -30,7 +30,7 @@ vertical, never a forced frame rate, unless Joe asks.
 
 ## What Joe provides
 
-- A Drive folder for the shoot, shared as **Anyone with the link** (private files cannot be downloaded here).
+- A Drive folder for the shoot, shared as **Anyone with the link**.
 - A concept: one or two lines on the night, the feeling, who matters.
 - Optional: a music track, reference links, the LUT pack (`JOE_LUTS`), an SFX pack, his sign-off tag as a file.
 
@@ -48,6 +48,7 @@ vertical, never a forced frame rate, unless Joe asks.
 | `beats.py <track> [--start S --dur D] [--sections s.json] [--bpm-hint N] --json b.json` | **Tempo and beat grid** (`bpm`, `alt_bpm`, `confidence`, `beats`). `bpm` null = no beat there. |
 | `guide.py --bpm B --drop T --out dir` | A timing guide (wav, its sections and beats, `sync.txt`) when there is no track yet. |
 | `sfx.sh <dir>` | Synthesised sound kit (whoosh, impact, subdrop, riser, swell, shutter, tick). |
+| `packs.py` | Asset packs by name (reference.md 17). |
 | `faces.py <edl> [--write out.json] [--all]` | Finds a `"face"` box for every clip that has none and flags dark faces. Small and silhouette boxes are printed, not written. |
 | `draft.py <s.json> <b.json> <selects.json> --track T --out edl.json` | A first draft on the song's grid, every `why` marked `DRAFT:`; names a ramp candidate and a whip pair per drop (reference.md 14). |
 | `render.py <edl> [--check\|--plan\|--draft]` | The renderer. Also `--no-luts`, `--no-cache`, `--keep`; `render.py <edl> <film> --levels [--json]` re-reads a rendered film. |
@@ -69,11 +70,11 @@ vertical, never a forced frame rate, unless Joe asks.
 
 In this order.
 
-1. **Fetch.** Drive connector `search_files` for the folder and its videos, then `drive_fetch.sh` each. If
+1. **Fetch.** Drive `search_files` for the folder's videos, then `drive_fetch.sh` each. If
    `JOE_LUTS` is not set: read the memory note `reference_lut_pack_drive_location`, run `luts_fetch.sh <that ID>`
-   and run the `export` line it prints.
+   and run the `export` line it prints. Asset packs: `JOE_PACKS` names their id table (reference.md 17).
 2. **Probe and selects.** `selects.py <all clips> --out <dir>` (`--fast` for hours of footage, then rerun
-   without it on the clips that matter). Read its sheets and `selects.json`: 40 ranked moments with in/out,
+   without it on the clips kept). Read its sheets and `selects.json`: 40 ranked moments with in/out,
    faces, `focus`, a `face` box and flags. The score finds candidates (unvalidated weights); you choose.
    `probe.sh <clip> <dir> --dense` any clip the concept names that scored low, and check every
    `speech_candidates` passage (music vocals fire it). `face-silhouette` and `away` moments are texture, not
@@ -101,24 +102,23 @@ In this order.
    "tempo changes" warning before placing the drop image (reference.md 13). No copied footage, music or graphics.
 5. **Edit list.** Start from `draft.py` (its `brief.json` lists what it could not decide), then make it
    yours from the log, following `rules.md` and "Edit rules" below; keys are in reference.md 1 and
-   `render.py -h`. The draft places by rank and arithmetic: keep or swap every shot and rewrite each `"why"`
+   `render.py -h`. The draft places by rank: keep or swap every shot and rewrite each `"why"`
    in your own words (a `DRAFT:` why blocks the gate; no shot twice unless its why starts `callback:`).
    Paste `face` (and `focus` for 9:16) from `selects.json` only onto a clip that holds that moment's `face_t`
    in the same shot; for every other face shot run `faces.py <edl> --write <new.json>`, look at the boxes it
    printed but did not write, and set `"face": false` on clips with no face to expose for. Add the sound
-   design ("Sound" below).
+   design ("Sound" below). Packs (reference.md 17) only on Joe's ask: one transition and one plate a
+   film; read their warnings.
 6. **`render.py <edl> --check`.** Validates keys, sources and LUTs and prints the timeline, each photo's move,
-   the `pre-grade:` decisions, the captions, and for each slowed clip the best option. Fix every error, read
-   every warning (reference.md 7). `--plan` gives the timeline as JSON for placing titles and
-   sounds. Mixed 50/60 fps footage and slow motion are decided here, before any render (reference.md 4).
+   the `pre-grade:` decisions, the captions, and for each slowed clip the best option. Fix every error, read every warning (reference.md 7). `--plan`: the timeline as JSON, for titles and sounds. Mixed 50/60 fps footage and slow motion are decided here, before any render (reference.md 4).
 7. **`rules_check.py <edl> --sections s.json --beats b.json`.** Fix every FAIL or name the rule that gave way.
-   `snap.py <edl> b.json`: where cuts sit against the beat.
+   `snap.py <edl> b.json`: cuts against the beat.
 8. **Gate the draft.** `gate.py <edl> --sections s.json --beats b.json --selects <selects.json> --out <dir>`
    runs `--check`, the rules, `render.py --draft` (half size; writes `<name>.draft.mp4`; unchanged clips come
    from a cache, reference.md 8), `cuts.py --plan`, `qc.py`, `sound_qc.py`, the `levels` table and `sheet.py`,
    then prints a scorecard and a verdict. What blocks: a rule FAIL, a repeated shot, a `DRAFT:` why, a cut the
    picture does not show, a qc or sound FAIL, a named face under the floor of 50 (any look), a found face under
-   40 half its size, milky (darkest 1% above 20), clipped (above 250), `edges:`. Then, every round:
+   40 half its height, milky (darkest 1% above 20), clipped (above 250), `edges:`. Then, every round:
    1. **Read every page** of `<dir>/sheet/cut-NN.jpg`: one row a shot (first, middle, last frame), its levels
       and the face boxes (green 50 or more, amber under 50, red under 40). A page not read is a cut not seen.
    2. **Write the three weakest things**, each with its clip index. Revise for them and for what blocks.
@@ -126,7 +126,7 @@ In this order.
 
    **Stop rule.** Stop when the gate says `STOP`: nothing blocks and the round changed no clip, or three rounds
    are done (`STOP-BLOCKED`: say plainly what still blocks). A run stopped by `--check` or a `DRAFT:`
-   why is no round; the final gate counts its own. Then cut ONE alternative that differs in one named
+   why is no round. Then cut ONE alternative that differs in one named
    choice (the hook, the drop image or the track start), gate it with `--label alt`, and carry on with the
    better of the two. Reading the warnings: reference.md 7. Grain does not survive the draft encode.
 9. **Full render.** `render.py <edl>` (2-15 min; stderr ends `DONE` or `FAILED`). Never deliver a draft. Format
@@ -138,8 +138,7 @@ In this order.
     `--guide` limits for a picture lock). Read the sheet again at phone size: faces readable, titles inside
     the safe area, no clipped captions, no unplanned black frame. Run `qc.py` on every other deliverable
     (`.instagram.mp4`, `.youtube.mp4`). A FAIL is not delivered; fix every WARN or say why it stays.
-11. **Deliver.** `deliver.py <edl> <master> <dir> --sections s.json` writes the site file, preview, poster,
-    3:4 cover (look at it) and post text, and prints the line for the site's film list: copy files into the
+11. **Deliver.** `deliver.py <edl> <master> <dir> --sections s.json` (title, date: `"film"`) writes the site file, preview, poster, 3:4 cover (look at it) and post text, and prints the line for the site's film list: copy files into the
     site only when Joe approves the film. A name already on the site becomes `<name>-recut` (WARN). Send the Final page (below). Say what you chose and why, the three
     weaknesses that remain, what was measured, and that nothing was watched in motion or heard.
 
@@ -153,7 +152,7 @@ In this order.
   film has one, otherwise after the first groove. Under 35 s it is ONE 2-6 s shot.
 - **End card.** Use, in this order: his tag file (`"signoff_clip"`), a clip of the card cut from one of his
   exports, or the plain text card `{"black": d, "signoff": "JOE SAW THIS"}`, a stand-in: say so and ask for
-  his tag. The card arrives the way the music ends and always fades out (reference.md 1 and 2).
+  his tag. The card arrives the way the music ends; a pop is the film's one flash (reference.md 1).
 - **Pace follows the song's sections**: shot lengths come from the `shot_s` band of each section. His holds
   (4-20 s on a real moment, at most two) are exempt.
 - **One burst per drop** (`{"burst": [...], "frames": n}`), after the drop image.
@@ -183,8 +182,8 @@ In this order.
   under them (`gain` trims it). Risers and swells end on the hit; an
   impact or subdrop sits on the drop time (reference.md 6). Set `"sfx_dir"` to the kit so a
   sign-off that pops gets its impact. Nobody has listened to the kit.
-- **Devices:** `"filter": {"until": drop}` (setup thinned to 250-1500 Hz until the drop; the older
-  `"filter_until"` is a low-pass at `"filter_hz"`, default 900), `"tape_stop"`, and one **hole** before the drop:
+- **Devices:** `"filter": {"until": drop}` (setup thinned to 250-1500 Hz until the drop; `"speech": true` when
+  the line is in the music file; `"filter_until"`: the older low-pass at `"filter_hz"`, default 900), `"tape_stop"`, and one **hole** before the drop:
   `{"black": d, "why": "hole: ..."}` of at most 0.3 s ending on the drop frame, with the same span in
   `"music": {"mute": [[from, to]]}`.
 - **`sound_qc.py` reports levels, not taste:** a drop that rises under 6 dB above 500 Hz (WARN, as the render
@@ -243,20 +242,18 @@ plus `--prev <old edl>` after a round of notes). The page is laid out like a vid
 cut list, Rules, Changes and Notes tabs, timeline). Joe types in Notes and pastes the text back;
 the hearing check under the viewer (Click button, one question) is the only check of the beat grid and the
 drop by ear: act on the line it writes (`sections.py --drop`, `beats.py --bpm-hint` or `--shift-half`).
-Resolve only if he asks (reference.md 10).
 
 ## Known limits (say them plainly)
 
 - **Nobody here can watch or hear.** Pictures are judged from stills, sheets and measured levels; sound from
   `qc.py` and `sound_qc.py`. Motion and the mix have never been seen or heard: say so in every report, and
   ask Joe to watch on his phone. The gate measures faults; it cannot tell a good film from a dull one.
-- **Resolve packs cannot be used.** The Four Editors packs are Resolve templates (`.drfx`); only the `.cube`
-  LUTs run here. Titles and transitions are built in ffmpeg.
+- **Resolve templates** (`.drfx`) cannot be used; pack clips and sounds can (reference.md 17), unseen and
+  unheard.
 - **The grade was tuned on graded exports,** not camera originals. The face floor of 50 is not validated on a
   phone.
 - **The end card is a stand-in** (plain text) until Joe supplies his tag as a clip or image.
 - **Drive files must be link-shared;** private files cannot be fetched.
-- **Nothing posts.** Joe uploads the file himself; the presets are untested on a real upload: ask him to post
-  one test privately.
-- **Licensed packs** and their location are never committed: this repo is a public site.
+- **Nothing posts.** Joe uploads the file himself; the presets are untested on a real upload.
+- **Licensed packs** and their location are never committed: the repo is public.
 - The rest of what is untested on real material is listed in reference.md 11.

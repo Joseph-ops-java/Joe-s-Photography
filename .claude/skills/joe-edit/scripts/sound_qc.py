@@ -37,6 +37,9 @@ code, so it can say whether an effect is heard over the music and how far a voic
              style.json's sound.drop_jump_db (6 dB, the figure render.py warns at) above 500 Hz it is a WARN: the
              drop barely jumps, or jumps in the bass only and will not land on a phone speaker. With --edl and a
              spoken clip in the setup, the music and effects are measured without the line
+  setup      (--edl, music "filter") what the setup filter takes at 1.5-3 kHz, where consonants sit, against the
+             unfiltered music: what a spoken line INSIDE the music file loses. NOTE only; "speech": true in
+             the filter keeps that band
   effects    (--edl) each effect against the music under it, in the effect's own strongest band and above
              500 Hz: over -6 dB it is heard, under -15 dB it is masked (WARN: raise its gain or drop it). A hit
              (impact, subdrop, shutter) is judged over its first 0.15 s, a riser or swell over all of it. The line
@@ -602,6 +605,13 @@ def main():
         c_hi = lv(shi, drop, drop + 2) - lv(shi, t0, drop - 0.5)
         setup = ("Hold the setup back: \"music\": {\"filter\": {\"until\": <drop>}} (or the older \"filter_until\"), venue "
                  "sound only, or a spoken line")
+        sf0 = st.get("setup_filter") if st is not None else None
+        if isinstance(sf0, dict) and abs(float(sf0.get("until", -9)) - drop) < 0.6:
+            # the setup is filtered already: advising the filter again helps nobody
+            setup = ("The setup is already filtered until this drop" + (
+                ", with \"speech\": true: that band keeps 1.5-3 kHz so a spoken line stays whole, and the smaller jump is its "
+                "stated price. Take \"speech\" out if no line is spoken there" if sf0.get("speech") else
+                ": lower the filter's \"db\" or narrow its \"to_hz\" to hold the setup back further") + ", or start the drop on a louder bar")
         if c_hi < LEAST and c_full < 4:
             ok, tail = "WARN", f": the drop barely jumps (under {LEAST:g} dB above 500 Hz). " + setup
         elif c_hi < LEAST:                                 # a jump in the bass only: a phone speaker plays little under 500 Hz
@@ -613,6 +623,26 @@ def main():
             + bed + tail, full_db=round(c_full, 1), hi_db=round(c_hi, 1), at=drop, least_db=LEAST)
     else:
         say("NOTE", "drop", "no drop time known (give --sections or --drop T)")
+    # ---- what the setup filter costs where consonants sit (a spoken line inside the music file pays it)
+    sf = st.get("setup_filter") if st is not None else None
+    if isinstance(sf, dict) and sf.get("consonant_db") is not None:
+        a_ = float((info["music"] or {}).get("at", 0) or 0)
+        b_ = float(sf["until"]) - float(sf.get("open_s", 0))
+        seg = x[max(int(a_ * SR), 0):min(int(b_ * SR), N)]
+        here = db(rms(band(seg, lo=1500, hi=3000))) if len(seg) > SR // 4 else None
+        shape = (f"{sf['from_hz']:g}-{sf['to_hz']:g} Hz" if sf["kind"] == "band" else f"under {sf['to_hz']:g} Hz" if sf["kind"] == "lp"
+                 else f"over {sf['from_hz']:g} Hz") + (f" at {sf['db']:+g} dB" if sf.get("db") else "")
+        cost = float(sf["consonant_db"])
+        spoken = any(a2 < b_ and b2 > a_ for a2, b2, _ in info["speech"])
+        say("NOTE", "setup", f"the music is held to {shape} until {sf['until']:g} s ("
+            + ("the speech-safe band, \"speech\": true" if sf.get("speech") else "the default band" if sf["kind"] == "band" and (sf.get("from_hz"), sf.get("to_hz"), sf.get("db")) == (250, 1500, -4)
+               else "a band of your own" if sf["kind"] == "band" else "as asked")
+            + f"). At 1.5-3 kHz, where consonants sit, the setup is {cost:+.1f} dB against the unfiltered music (from the mix the edit list builds)"
+            + ("" if here is None else f"; the film measures {here:.0f} dBFS there")
+            + ("" if sf.get("speech") or spoken or cost > -4 else ". If a spoken line is part of the music file, the line is thinned by "
+               "that much: \"filter\": {\"until\": t, \"speech\": true} keeps the band the words need, and the drop then rises less")
+            + ". Nobody has heard whether a word is understood", consonant_db=cost, speech=bool(sf.get("speech")),
+            film_dbfs=None if here is None else round(here, 1))
     # ---- effects against the music
     if info and info["sfx"] and st is not None and st.get("music") is not None:
         mus = st["music"]
@@ -660,14 +690,16 @@ def main():
             ok = True if best >= -6 else ("WARN" if best < -15 else "NOTE")
             phone = ok is True and hi_r < -12               # heard on headphones, lost on a phone: not a plain PASS
             if phone:
-                ok = "NOTE"
+                ok = "WARN" if is_hit else "NOTE"           # a hit is there to land the cut: on a phone this one does not
             say(ok, "effects", f"{name} at {at:.2f} s{' (a hit: its first 0.15 s)' if is_hit else ''}: {best:+.0f} dB against the music "
                 f"in its strongest band ({bestb[0]}-{bestb[1]} Hz), {hi_r:+.0f} dB above 500 Hz; with it the sound above 400 Hz is "
                 f"{adds:+.1f} dB"
                 + (": masked, nobody hears it. Raise its gain or cut it" if ok == "WARN" else
                    ": under the music, felt more than heard" if ok == "NOTE" and not phone else "")
                 + (": heard on headphones or a club system, masked on a phone speaker (it has little above 500 Hz: raise its gain, "
-                   "pick a brighter effect, or accept it)" if phone else ""), sfx=name, at=at, best_db=round(best, 1), hi_db=round(hi_r, 1),
+                   "pick a brighter effect, or accept it)" if phone else "")
+                + (". A hit that is mostly bass adds nothing to the drop on a phone: scripts/packs.py kit picks an impact by the share "
+                   "of its attack above 400 Hz" if phone and is_hit else ""), sfx=name, at=at, best_db=round(best, 1), hi_db=round(hi_r, 1),
                 adds_db=round(adds, 1), hit=bool(is_hit))
     # ---- speech against the music
     if info and info["speech"] and st is not None:
@@ -719,4 +751,10 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:                                                 # "<script> -h | head": the reader left; no traceback
+        code = main()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        code = 0
+    sys.exit(code)
