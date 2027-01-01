@@ -1,0 +1,343 @@
+{
+  "_note": "Measured from film/*.mp4 with scripts/probe.sh. Defaults for render.py; override per edit (EDL \"looks\", \"lufs\", \"deliver\").",
+  "delivery": {
+    "reel": {
+      "size": [
+        1080,
+        1920
+      ],
+      "fps": "source",
+      "crf": 17,
+      "maxrate": "12M",
+      "note": "9:16, only when Joe asks for a vertical version. Frame rate follows the footage (25/50 fps footage is not forced to 30: that conversion judders)",
+      "safe": {
+        "top": 0.12,
+        "bottom": 0.2,
+        "side": 0.06,
+        "note": "shares of a 9:16 frame the app draws over (name, caption, buttons). Titles and captions of a \"format\": \"reel\" film are moved inside and the render says so. Taken from published guides, NOT checked on a phone: post one privately and adjust"
+      }
+    },
+    "wide": {
+      "size": [
+        1920,
+        1080
+      ],
+      "fps": "source",
+      "crf": 17,
+      "maxrate": "16M",
+      "note": "fixed 1920x1080, frame rate of the footage"
+    },
+    "lufs": -14,
+    "native": {
+      "fps": "source",
+      "crf": 16,
+      "maxrate": "24M",
+      "min_height": 1080,
+      "max_height": 1440,
+      "note": "DEFAULT. Aspect ratio and frame rate of the footage holding the most seconds in the edit (100/120 fps halved), 1080p minimum, 2K (1440p) maximum"
+    },
+    "presets": {
+      "master": {
+        "preset": "slow",
+        "gop_s": 5,
+        "bframes": 0,
+        "x264_grain": "ipratio=1.0",
+        "grain_from": 1.5,
+        "crf": 17,
+        "maxrate": "60M",
+        "key_on_cuts": true,
+        "audio": "256k",
+        "note": "DEFAULT. Highest quality file, for the site and for archive. No B-frames (with 3, grain on a moving still pulsed every fourth frame). A keyframe on the first frame of every shot (\"key_on_cuts\"). \"x264_grain\" (extra x264 options) is used when the grain on the finished picture's flat areas measures \"grain_from\" code levels or more (a photo film with the look's full grain measured 2.5, a film cut from an already graded export 0.9): there a keyframe coded 1.4x finer than the frames after it (the encoder's default) kept 99% of the grain against their 85%, so every shot opened sharp and went soft over 6 frames; ipratio 1.0 levels them, and on a picture with little grain it made the first frame slightly worse, hence the test. mbtree stays on: without it a clean still got a coarse keyframe that sharpened 5 frames later. \"x264\" would apply to every film. Measurements in encode_notes. If a master's frame sizes cycle (ffprobe -show_entries frame=pkt_size), raise crf, not the cap"
+      },
+      "site": {
+        "preset": "slow",
+        "crf": 22,
+        "maxrate": "6M",
+        "max_short": 1080,
+        "gop_s": 2,
+        "bframes": 0,
+        "x264_grain": "ipratio=1.0",
+        "grain_from": 1.5,
+        "key_on_cuts": true,
+        "audio": "192k",
+        "note": "The file the site page plays, small enough to live in the repository (the master does not: tens of MB for half a minute, and the host rejects a file over 100 MB). Short side capped at 1080, crf 22, capped at 6 Mbit/s. deliver.py makes the same file from a finished master without a second render"
+      },
+      "instagram": {
+        "preset": "slow",
+        "crf": 18,
+        "maxrate": "10M",
+        "max_short": 1080,
+        "gop_s": 2,
+        "bframes": 0,
+        "x264_grain": "ipratio=1.0",
+        "grain_from": 1.5,
+        "key_on_cuts": true,
+        "level": "4.2",
+        "audio": "256k",
+        "note": "Short side capped at 1080 (a 16:9 film stays 1920x1080, a 9:16 reel 1080x1920, a 2K master is scaled down), keyframe every 2 s and on every cut, level 4.2, no B-frames (with 2, grain pulsed in a 3-frame cycle: see encode_notes). The app re-encodes every upload, so this is a clean, moderate file (about 6-9 Mbit/s measured, capped at 10), not a big one. Frame rate is left at the footage rate. UNTESTED on a real upload: post one 25 fps and one 30 fps test privately and record here which survives better"
+      },
+      "youtube": {
+        "preset": "slow",
+        "crf": 16,
+        "maxrate": {
+          "std": "16M",
+          "hfr": "24M"
+        },
+        "gop_s": 2,
+        "bframes": 0,
+        "x264_grain": "ipratio=1.0",
+        "grain_from": 1.5,
+        "key_on_cuts": true,
+        "audio": "384k",
+        "note": "AAC 384k and the bitrate caps follow YouTube's upload guidance. Its keyframe every half second and 2 B-frames do not: both made grain pulse here (see encode_notes), and YouTube re-encodes every upload whatever its structure. Closed GOP of 2 s, a keyframe on every cut, no B-frames. UNTESTED on a real upload"
+      }
+    },
+    "encode_notes": {
+      "how": "Each setting was encoded from the renderer's lossless picture and read back frame by frame. 'grain kept' = fine detail (luma minus its 3x3 mean) on the flattest fifth of the picture, encoded over lossless: there fine detail is grain and nothing else. 'step' = grain on the first frame of a shot minus frames 3-12 of the same shot. 'pulse' = frame-to-frame spread of grain kept, away from cuts. Two excerpts: 6 s of a 2160x1440 25 fps photo film with full grain (2 code levels on flat areas, 6 cuts) and 4 s of a 1920x1080 50 fps film cut from an already graded export (grain under 1 code level, 10 cuts, 6 of them a burst). Nothing was watched: these are numbers",
+      "cause": "Photo film: the first-frame effect is the keyframe. x264 codes a keyframe 1.4x finer than the frames that follow (ipratio), so the keyframe on a cut holds nearly all the grain and the next 6 frames settle to the predicted-frame level. Second cause, both films: with keyint_min at half the GOP, a cut soon after a keyframe (a burst, the frames after the drop) got no keyframe at all and was predicted from the shot before. Removed: a keyframe forced on every cut; ipratio 1.0 for grainy films (grain measured on the finished picture). VBV was not the cause (no change without the cap). Turning mbtree off evened grain further but is NOT used: a clean still then got a keyframe at 40 dB that jumped to 49 dB five frames later (a visible sharpening; the self-test's punch check caught it)",
+      "photo_film": "old master (crf 17): 23.3 Mbit/s, grain kept 0.88, first frame 0.99 falling to 0.85 by frame 6; step at the 6 cuts +0.29 +0.15 +0.06 +0.30 +0.26 +0.26 code levels (up to 21%), PSNR 41.8 dB. New (crf 17, ipratio 1.0, keys on cuts): 22.6 Mbit/s, grain kept 0.86, step +0.05 +0.03 +0.02 +0.09 -0.04 +0.19 (median 3%, worst 9%), PSNR 41.6 dB, pulse 0.17%. ipratio 1.1: step 8.5%; 1.2: 10.6%. With 3 B-frames (the setting before): pulse 3.0%",
+      "video_film": "old master: 10.0 Mbit/s, PSNR 45.3 dB; with keys on cuts (new): 10.4 Mbit/s, PSNR 45.4 dB, and the 6 burst cuts that were predicted frames are keyframes. On this footage every setting tested holds only 0.5-0.6 of the sub-level grain in flat areas and it builds up over the first 15 frames of a shot (first frame 0.05-0.13 code levels under frames 3-12), the opposite direction to the photo film. NOT removed. ipratio 1.0 made it slightly worse here (0.12-0.16 levels), which is why it is applied only when the film's grain measures 1.5 code levels or more (this film 0.9, the photo film 2.5, by the renderer's own measure); -tune grain halves it at twice the bitrate (19 Mbit/s here, 40-55 on the photo film)",
+      "instagram": "old (2 B-frames, crf 18): photo film 5.6 Mbit/s, pulse 1.9% in a 3-frame cycle (B-frames kept 0.85 of the grain, the others 0.87-0.95); video 7.5 Mbit/s, pulse 2.2%. New (no B-frames, keys on cuts, ipratio 1.0 on grainy films): photo film 5.8 Mbit/s, pulse 0.35%, PSNR 42.3 dB (old 43.0); video 8.8 Mbit/s, pulse 1.5% (the master's own figure on that footage is 1.4%), PSNR 45.2 dB (old 45.1)",
+      "youtube": "old (keyframe every 0.5 s, 2 B-frames, crf 16): 11.8 Mbit/s, pulse 2.5%, PSNR 45.6 dB. No B-frames but still a keyframe every 0.5 s: pulse 2.3-3.1% (the keyframes themselves pulse). New (keyframe every 2 s and on cuts, no B-frames): 12.5 Mbit/s, pulse 1.3%, PSNR 45.6 dB. Measured on the video excerpt only"
+    }
+  },
+  "pacing": {
+    "avg_shot_s": [
+      1.2,
+      3.3
+    ],
+    "pattern": "long holds (4-20s) on a moment, broken by flash bursts of 3-5 cuts inside ~0.3s on a music hit",
+    "open": "cold open on a person or a gag (CCTV lift, bus-stop exchange), title inside the first 3s",
+    "close": "cut to black, 'JOE SAW THIS' sign-off"
+  },
+  "titles": {
+    "main": {
+      "case": "upper",
+      "color": "#F2A03D",
+      "weight": "bold condensed",
+      "layout": "event name left, date right, vertical centre"
+    },
+    "subs": {
+      "color": "white",
+      "size": "small",
+      "pos": "lower third centre",
+      "use": "only for spoken lines that carry a joke or the story"
+    }
+  },
+  "type": {
+    "note": "Title faces and the caption style. Numbers measured on frames of his own films (1920x1080): title capitals 72-74 px high, \"AFTRS\" 3.40 capital heights wide, 2.5% from the edge; subtitles white sentence case, letter size 61 px (height / 17.6), lines 79 px apart, block centred at 0.80 of the height, longest line seen 33 characters. His fonts are not known: these are open-licence look-alikes (fonts/NOTICE.txt). \"scale\" evens out the capital height between faces.",
+    "face": "passion",
+    "faces": {
+      "passion": {
+        "file": "PassionOne-Regular.ttf",
+        "scale": 1.03
+      },
+      "bebas": {
+        "file": "BebasNeue-Regular.ttf",
+        "scale": 1.0
+      },
+      "anton": {
+        "file": "Anton-Regular.ttf",
+        "scale": 0.82
+      },
+      "archivo": {
+        "file": "ArchivoBlack-Regular.ttf",
+        "scale": 1.0
+      },
+      "opensans": {
+        "file": "OpenSans-ExtraBold.ttf",
+        "scale": 0.98
+      }
+    },
+    "fallback": "OpenSans-SemiBold.ttf",
+    "captions": {
+      "style": "joe",
+      "font": "OpenSans-SemiBold.ttf",
+      "em": 0.0568,
+      "y": 0.8,
+      "y_reel": 0.7,
+      "pitch": 1.29,
+      "max_chars": 38,
+      "max_width": 0.86,
+      "ass_scale": 1.362,
+      "kinetic_face": "bebas"
+    }
+  },
+  "packs": {
+    "_note": "Joe's asset packs (reference.md 17). grain / flash: a pack plate every film takes as its grain or its flash when the pack table is set, e.g. {\"name\": \"Grain Flat Grey\"}; null = the built-in ones. The caps are levels of 255 for the darkest 1% under a pack overlay or texture.",
+    "grain": null,
+    "flash": null,
+    "grain_levels": 1.35,
+    "black_lift_cap": 4.0,
+    "black_ceiling": 20.0,
+    "black_peak": 64.0,
+    "trans_reach": 0.45,
+    "flash_s": 0.4
+  },
+  "endcard": {
+    "_note": "The sign-off card's white pop (\"signoff_in\"). On \"auto\" the card pops only after a loud ending, when the film has no other flash (the pop counts as the one flash of rule 3) and when the last picture is not dark: pop_dark_below is the mean luma (0-255) of the last source frame under which the card fades up instead. One case (a white frame straight off a dark hug); nobody has watched either form.",
+    "pop_dark_below": 60
+  },
+  "devices": [
+    "split-screen of vertical phone clips on black",
+    "2x2 grid",
+    "fisheye/wide pillarboxed insert",
+    "SMPTE colour bars as a scene break",
+    "white flash transition",
+    "timecode/CAM overlay"
+  ],
+  "sound": {
+    "note": "His films are music-led and loud (-9 to -13 LUFS, narrow range). Deliver at -14 LUFS with ONE static gain: platforms turn louder masters down, and an automatic leveller flattens the drop. A limiter is used only when peaks would pass the ceiling.",
+    "true_peak_db": -1.0,
+    "true_peak_note": "Checked on the encoded file. If the AAC encode overshoots the ceiling the mix is limited and encoded again. Every film gets a 30 ms fade-in and 10 ms fade-out, because AAC overshoots by up to 4 dB when sound starts at full level on the first sample.",
+    "duck_db": 10,
+    "duck_max_db": 18,
+    "duck_note": "Music drops duck_db (0.25 s ramps) under clips with nat >= 0.5, which are treated as speech; when the line still stands under 12 dB over the music in 1-4 kHz the duck deepens by itself, up to duck_max_db (an explicit \"duck\" in the edit list is used as written). The duck is released BY the next protected time (music start, end of a hole, end of the setup filter, first frame of a silent clip after the line): a drop never starts ducked. No duck where no music plays. Quieter nat is venue sound: no duck.",
+    "speech_chain": "highpass=f=110,lowpass=f=11000,equalizer=f=3000:t=q:w=1:g=3,acompressor=threshold={thr}:ratio=3:attack=8:release=120:makeup=2",
+    "speech_chain_note": "Applied to each speech clip on its own, after the clip is brought to one working level (speech band 300-4000 Hz at -20 dB while someone talks); {thr} is filled with a threshold 8 dB under that level, so the compressor does the same work on a loud and on a quiet recording. Tested on synthetic speech only; set to \"\" to switch off.",
+    "speech_under_lu": 3,
+    "speech_over_music_db": 12,
+    "speech_warn_gain_db": 15,
+    "speech_max_gain_db": 26,
+    "speech_note": "Every spoken clip is levelled to sit speech_under_lu under the music's loudness (2-4 LU under the film's target once the film is levelled), whatever level it was recorded at; \"nat\" trims it (1 = as levelled). A lift over speech_warn_gain_db is warned about (the noise comes up too) and speech_max_gain_db is the limit.",
+    "setup_filter_speech": {
+      "from_hz": 250,
+      "to_hz": 4000,
+      "db": -3,
+      "note": "music.filter with \"speech\": true, for a film whose spoken line is part of the music file (a recut of an export): the setup keeps the band the words need. Measured on AFTRS against no filter: over the held setup (the music's start to where the band begins to open) the default band leaves the line about -20 dB at 1.5-3 kHz with the drop about +6.8 dB above 500 Hz; this band about -3 dB with the drop about +5 dB (under the 6 dB warning: the price of the line). Nobody has listened to either."
+    },
+    "setup_filter": {
+      "type": "band",
+      "from_hz": 250,
+      "to_hz": 1500,
+      "db": -4,
+      "open_s": 0.4,
+      "note": "music.filter defaults: the setup is kept to the band a phone speaker plays and held 4 dB down, and opens over the last beat (\"beat\" of the edit list, else open_s). Measured on AFTRS: the drop rises 7.2 dB above 500 Hz against 2.3 dB unfiltered; the band alone (db 0) gave 3.6."
+    },
+    "drop_jump_db": 6,
+    "drop_jump_note": "The render prints how far the sound above 500 Hz rises at the drop (end of a hole, or end of the setup filter) and warns under this many dB.",
+    "venue_xfade_ms": 60,
+    "venue_match_db": 9,
+    "venue_highpass_hz": 120,
+    "ambience_gain": 0.25,
+    "venue_note": "Venue sound (nat under 0.5): consecutive clips cross over venue_xfade_ms at equal power, are pulled within venue_match_db of each other, and lose everything under venue_highpass_hz. \"ambience\" is one bed under the whole film at ambience_gain; it stops in a hole.",
+    "sfx_duck": true,
+    "sfx_duck_db": 2.5,
+    "sfx_duck_hold_ms": 60,
+    "sfx_duck_release_ms": 50,
+    "sfx_duck_note": "The music dips this much under the ATTACK of a hit (an effect that reaches half its peak within 0.15 s: impact, subdrop, shutter, tick): 5 ms down, held, then released. Risers, swells, whooshes and every effect's tail leave the music alone. It replaced a side-chain compressor keyed on the whole effect, which measured 3-8 dB out of the first 0.75 s of the drop.",
+    "sfx_gain": [
+      0.6,
+      0.8
+    ],
+    "sfx_level": true,
+    "sfx_gain_nominal": 0.7,
+    "sfx_hit_db": 5.5,
+    "sfx_rise_db": -3,
+    "sfx_bass_over_db": 2,
+    "sfx_short_peak_db": -4,
+    "sfx_highpass_hz": 35,
+    "sfx_note": "A short hit (a shutter, a tick: 90% of its first 0.15 s of energy inside 80 ms) is measured over that length of its own (20 ms at least) against 0.15 s of the track, and its peak is held to sfx_short_peak_db (-4 dBFS): averaged over 0.15 s a 30 ms click read 7 dB low and was pushed to full scale under loud music. Under music an effect's level is set from the track above 400 Hz (all a phone speaker plays): a hit (half its peak within 0.15 s) sits sfx_hit_db over the track in its first 0.15 s, a riser, swell or whoosh sfx_rise_db under it in its loudest half second, never more than 6 dB over a bed that is held back (filtered, ducked); an effect that is mostly bass (its part above 400 Hz over 10 dB under its total) is set by its whole level instead, at most sfx_bass_over_db over the track's, so it does not boom; never with more sub than the track's loudest second, nothing under sfx_highpass_hz. \"gain\" in the edit list trims that by up to 6 dB either way around sfx_gain_nominal. Without music, or with \"sfx_level\": false on the music, \"gain\" is a plain multiplier as before. scripts/sfx.sh files have their true peak at -3 dBFS. riser.wav is 3.0 s (audible rise in the last ~1 s) and swell.wav 1.5 s: place them at hit time minus their length."
+  },
+  "grade_measured_before": {
+    "saturation": 0.8,
+    "curves": "0/0.06 0.5/0.48 1/0.94",
+    "note": "matte lifted blacks, muted colour; club scenes left to go red/magenta/purple from practical light; occasional B&W and CCTV-style inserts — reads muddy on a phone: faces sit too dark and Instagram compression turns lifted, noisy shadows to blocks"
+  },
+  "luts": {
+    "dir_env": "JOE_LUTS",
+    "note": "Four Editors pack. Point JOE_LUTS at the pack root ('All LUT Packs in one Download') or at any folder inside it; look paths are resolved against both. Licensed: keep it out of this public repo (render.py copies the LUT it needs into a temp folder only)."
+  },
+  "looks": {
+    "club": {
+      "lut": "Luxury Lifestyle LUTs/Luxury Life/Luxury Life 25 - Rich Luxury.cube",
+      "strength": 0.5,
+      "curves": "",
+      "saturation": 1.08,
+      "denoise": "4:4:6:6",
+      "sharpen": 0,
+      "deband": true,
+      "face_target": 128,
+      "halation": {
+        "threshold": 0.55,
+        "opacity": 0.4
+      },
+      "grain": 4,
+      "vignette": 0.2,
+      "for": "dark venue, coloured practical light"
+    },
+    "room": {
+      "lut": "Retro Tone LUTs/Vintage 60s/Vintage 60s 04 - Creamy Vintage.cube",
+      "strength": 0.5,
+      "curves": "",
+      "saturation": 1.05,
+      "denoise": "2:2:4:4",
+      "sharpen": 0.35,
+      "deband": false,
+      "face_target": 120,
+      "halation": {
+        "threshold": 0.8,
+        "opacity": 0.2
+      },
+      "grain": 4,
+      "vignette": 0.2,
+      "for": "lit interiors, pre-drinks, games night"
+    },
+    "street": {
+      "lut": "Luxury Lifestyle LUTs/City/City 18 - Crisp City.cube",
+      "strength": 0.5,
+      "curves": "",
+      "saturation": 1.0,
+      "denoise": "2:2:4:4",
+      "sharpen": 0.35,
+      "deband": false,
+      "face_target": 132,
+      "halation": {
+        "threshold": 0.7,
+        "opacity": 0.28
+      },
+      "grain": 4,
+      "vignette": 0.2,
+      "for": "night exteriors under sodium/LED"
+    },
+    "none": {}
+  },
+  "looks_note": "Order in render.py: source -> BT.709 -> denoise -> black point -> face lift (hue-preserving mid-tone curve, black pinned) -> local face lift (grade.spot) -> LUT -> halation -> black trim + soft highlight ceiling (245/255) -> saturation -> sharpen (clean clips only) -> deband -> grain -> vignette. \"strength\" is the share of the LUT in the mix (0.5 = half LUT, half ungraded). \"halation\" {threshold, opacity; optional sigma, tint}: a warm glow screened over what is brighter than the threshold (0-1, per channel); opacity 0 switches it off. Keep the room values on lit interiors or white walls glow orange. \"grain\": luma noise strength 0-6, new on every frame (4 is about 1.2 levels; 6 raises the bitrate by two thirds). \"vignette\": lens angle in radians, 0 = off (0.2 darkens the corners by about 8%; 0.314 was tried and cost off-centre faces 5-8 levels and dulled lights near the edge; split and grid cells get none). The Neon and Night folders of the pack map the bottom 6% of the range to black and darken dark skin; these three were picked from all 2,278 for keeping faces up without adding crush. Strengths were chosen on Joe's finished exports, not camera originals: judge them again on the first raw shoot. Alternatives that tested close: club 'Retro Tone LUTs/Retro 80s/Retro 80s 16 - Purple Retro.cube', room 'Luxury Lifestyle LUTs/Luxury Life/Luxury Life 04 - Modern Luxury.cube'.",
+  "looks_provisional": "PROVISIONAL until checked on a real raw shoot. Every LUT, strength and face_target here was tuned on film/*.mp4, which are Joe's finished exports: they already carry his matte grade (darkest 1% of luma at 26-29 on aftrs, 36-39 on the bus-station film, where a camera original sits near 0-16) and burned-in titles. The per-clip black point and face exposure run before the LUT so the look sees a similar input from any source, but that has only been simulated. On the first raw shoot, before trusting a look: take about 10 clips per scene type (club, room, street), give each a face box (scripts/selects.py prints one), render them with the look and with \"look\": \"none\", and compare face brightness, the black level and the share of clipped pixels; then set strength and face_target here and delete this note. Tell Joe the first raw grade is a first pass.",
+  "grade": {
+    "noisy_above": 1.0,
+    "grain_plate": {
+      "scale": 0.6667,
+      "blur": 1.0,
+      "preset_gain": {
+        "instagram": 0.7,
+        "site": 0.7
+      },
+      "note": "The look's grain goes on once, over the joined film, as a plate of luma noise made at `scale` of the frame, blurred by `blur` (sigma, plate pixels) and scaled up: grain nearer the size an encoder keeps. A grain value puts in what per-pixel noise of that value used to (grain 4 = 1.35 levels of 255). Measured on 1 s of 1080p50 club footage through the master encode, as the share of the grain put in that is found again in the encoded frames: per-pixel noise 6% at 8.5 Mbit/s, this plate 40% at 17 Mbit/s (clean picture: 7.5). scale 0.5 keeps 51% at 18 Mbit/s and scale 0.33 with blur 1.2 keeps 59%, each coarser to look at; nobody has compared them by eye. preset_gain scales the amplitude per delivery preset; the instagram and site figures are a first setting, not tested on an upload. scale 1 and blur 0 give the old fine grain back"
+    },
+    "note": "Per clip: sources are converted to BT.709 first. Black point: the darkest 0.5% of the picture is pulled toward black_target (8/255) (by at most 16%, never raised). With a \"face\" box the clip gets a mid-tone lift so the face (brightest channel, measured on the frame of five where the box is brightest, so a face that drifts out of the box does not over-lift the shot) reaches the look's face_target; the lift is a curve that leaves the bottom 2% untouched, blends in up to 12%, and scales R, G and B together (hue and saturation kept, no saturation compensation needed); applied at 75%, equivalent gamma range 0.625-1, it only brightens. The target applies in full to a face at or under lift_full_below (source luma 60); from there it fades, and a face at lift_none_above (75) or more is only brought back to its source level after the black point (reaching for the target from a face at 77 washed out a night street shot). After the LUT and the halation a final step trims black again (the LUT and the lift can raise it: the trim is measured by running the clip's sampled pixels through the same LUT, at most 12%) and rolls highlights off from 80% to a ceiling of 245/255. Clips sharing a \"scene\" share one lift: use it for shots in the same room and light, not for a whole venue. The size of a scene's lift comes from the median face of its clips' boxes, so one clip's box changes its own picture only through that median. Two things are the clip's own: (1) when its face is darker than a frame that is already bright (frame median over 90 and 15 above the face) the lift is applied through a soft window on its face box and at a quarter strength elsewhere, so a lit room is not washed out; (2) when its face sits so close to the frame's black that the black point takes more than the lift returns, the black point and trim are eased until the face is no darker than in the source, or no darker than face_keep (50) when the source face was brighter than that (the render warns: that shot's black stays raised). Without a face box only the black point and the ceiling act, which makes a matte export darker. Clips measured noisy (flat-area residual above noisy_above) or lifted below gamma 0.75 get the strong denoise, no sharpen and deband. After the frame-wide exposure, a face (\"face\", \"faces\" or found by the detector) that would end under face_floor_aim gets a local lift through a feathered oval on its box (shadows only, tracked on video). The share of the look applied to a source that already carries a grade follows grade.pregrade. After every render the film is read back: darkest 1%, brightest 1% and every face's median per clip, burst entry, split panel and grid cell, with warnings above 20 (milky), above 250 (clipped) and for faces under face_floor (50), under 40 or within 8 of black; the same frames are scanned for black bars and wedges at the edges.",
+    "black_target": 8,
+    "lift_full_below": 60,
+    "lift_none_above": 75,
+    "face_keep": 50,
+    "compared": "Measured on 16 stills from film/*.mp4 (9 club, 5 room, 2 street; finished exports, so indicative). Mean darkest 1% / face median, club: old engine 13/66, hand recipe (fixed curves, no face box) 16/70, this grade 9/70. Room: 22/60, 15/48, 18/57. Street: 16/67, 30/80, 12/69. Faces under 40: 5 of 16 in all three (they start at 9-28). Taken from the recipe: halation, grain, a lighter vignette, a lower black target, higher club and street face targets. Left out: its fixed tone curve (blacks of a matte source stayed at 22-30, a hooded face in a lit room stayed at 40 where the face lift gives 74) and its red/blue split of 2-3 levels (no visible or measured change: the grade keeps the venue's two hues, it does not make them). Known cost of the face lift: a dark face in a bright room lifts dark clothes with it (darkest 1% at 54 on one still, where burned-in black title text also hid the real black point). The vignette costs an off-centre face 3-4 levels. Grain of 4 survives the master encode at about 0.4 levels on a flat area and not at all in a draft.",
+    "face_floor": 50,
+    "face_floor_aim": 60,
+    "halo_max": 8,
+    "spot": {
+      "gain": 1.6,
+      "max": 1.0,
+      "grow": 1.1,
+      "feather": 0.8
+    },
+    "face_floor_note": "A face whose median luma on the finished film is under face_floor (50 of 255) is warned about as too dim for a phone at low brightness; under 40 as too dark. Where 50 comes from: on the two films this was tuned on, the five faces judged too dark measured 40-44 on the master and the darkest face nobody flagged measured 53; and on a phone at a third of its brightness in a lit room, glare off the glass is about 1.5% of white, which is what code value 38 emits (gamma 2.2) - a face at 50 emits about twice that, one at 40 about the same as the glare. Not measured on a phone. face_floor_aim (60) is what the local lift aims for on the sampled pixels: faces aimed at 56 came out at 51-56 on the film (vignette, saturation step and encode cost an off-centre face 3-5 levels), so the aim sits 10 above the floor. The local lift (scripts/picture.py SPOT, set by grade.spot) goes through a feathered window on each face that the whole-frame grade leaves under the aim: an exposure gain of at most spot.gain (1.6) from luma 5 up, fading out towards the highlights, black pinned. The gain is a limit on purpose: the earlier curve reached about 2.2x and on both test films the lifted faces fogged, showed the codec's blocks and lit the wall behind the head (ring round the face 1.3-1.7x against 1.0x far away). halo_max (8) is how many levels the ring round a face may rise; above it the lift is held back. A face at 27 therefore ends near 44 and is warned about, not forced to 60. It goes on the clip's \"face\" box, on boxes listed in \"faces\", and on faces the detector finds through most of the clip, except found faces that sit on the frame's black (reported, not lifted: add them to \"faces\"). 0 switches the local lift off.",
+    "pregrade": {
+      "floor_lo": 10,
+      "floor_hi": 22,
+      "encoded_shift": 4,
+      "keep_min": 0.35,
+      "wall": 2
+    },
+    "pregrade_note": "A source that already carries a grade gets less of the look on top (LUT strength, saturation, halation, sharpening, grain and vignette are scaled by one share; black point, face lift and highlight ceiling stay). The share falls from 1 to keep_min as the source's black floor (darkest 0.5% of luma, median over up to 12 frames from the clips used) goes from floor_lo to floor_hi; a file written by an editor or encoder rather than a camera starts encoded_shift levels earlier; a single photo whose floor is not a hard edge (darkest 0.5% more than `wall` levels above darkest 0.05%) counts for half. Measured: Joe's four exports read 26, 16, 16 and 9; 56 photos of one night read 6-11 (40 of them) and 14-27 (16, in two consecutive runs). Only a matte black can be measured: the export at 9 passes as a camera file on its pixels and is caught only by its encoder tag (share 80%). No camera originals were to hand, so floor_lo is a first-principles value (a camera file in a dark room reaches black). Override per clip or film with \"pregrade\": true | false | 0..1."
+  }
+}

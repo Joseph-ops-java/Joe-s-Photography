@@ -1,0 +1,24 @@
+Every font here is shipped unmodified under the SIL Open Font License, Version 1.1 (https://scripts.sil.org/OFL).
+The full licence text is the OFL.txt in each upstream repository named below. None of these is Joe's own font:
+his are not known, and the faces were chosen by measuring the type burned into his films (see reference.md, "Type").
+
+BebasNeue-Regular.ttf        (face "bebas"; the kinetic captions)
+Copyright 2019 The Bebas Neue Project Authors (https://github.com/dharmatype/Bebas-Neue)
+Designed by Ryoichi Tsunekawa, Dharma Type. "Bebas Neue" is a trademark of Dharma Type.
+
+PassionOne-Regular.ttf       (face "passion", the default title face)
+Copyright (c) 2011 Fontstage (info@fontstage.com), with Reserved Font Names 'Passion'
+Source: https://github.com/google/fonts/tree/main/ofl/passionone
+
+Anton-Regular.ttf            (face "anton")
+Copyright 2020 The Anton Project Authors (https://github.com/googlefonts/AntonFont.git)
+Source: https://github.com/google/fonts/tree/main/ofl/anton
+
+ArchivoBlack-Regular.ttf     (face "archivo")
+Copyright 2017 The Archivo Black Project Authors (https://github.com/Omnibus-Type/ArchivoBlack)
+Source: https://github.com/google/fonts/tree/main/ofl/archivoblack
+
+OpenSans-ExtraBold.ttf       (face "opensans")
+OpenSans-SemiBold.ttf        (the default captions; the fallback for Cyrillic and Greek in titles)
+Copyright 2020 The Open Sans Project Authors (https://github.com/googlefonts/opensans)
+Source: https://github.com/googlefonts/opensans/tree/main/fonts/ttf

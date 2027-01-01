@@ -1,0 +1,10 @@
+yunet.onnx is the YuNet face detector (face_detection_yunet, 640x640 input) from the OpenCV Model Zoo,
+https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet, MIT licence, (c) 2020 Shiqi Yu.
+Used by scripts/selects.py (faces when ranking footage) and scripts/faces.py (face boxes for an edit list). 232,589 bytes,
+sha256 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4. selects.py runs without it (no face data); faces.py stops with a clear line.
+
+silero_vad.onnx is the Silero VAD voice activity detector (16 kHz / 8 kHz, 512-sample steps), the model file shipped in
+the silero-vad 6.3 package on PyPI (https://pypi.org/project/silero-vad/, source https://github.com/snakers4/silero-vad),
+MIT licence, (c) 2020-present Silero Team.
+Used by scripts/selects.py ("speech_candidates": where someone may be speaking). 2,204,103 bytes,
+sha256 f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31. selects.py runs without it (no speech candidates, and a note says so).
