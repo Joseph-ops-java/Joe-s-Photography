@@ -448,8 +448,10 @@ class Checker:
                 try:
                     sp = float(c.get("speed", 1))
                     sf = self.src_fps(c)
-                    # a 60 fps clip played frame for frame in a 50 fps film (speed 50/60) is a conform, not slow motion
-                    conform = sf and sf > self.fps and abs(sp - self.fps / sf) < 0.002
+                    # a 60 fps clip played frame for frame in a 50 fps film (speed 50/60) is a conform, not slow motion.
+                    # Only above rule 7's slow range: half speed of 50 fps footage in a film set to 25 fps also shows
+                    # every frame once, and that IS the slow motion rule 7 counts
+                    conform = sf and sf > self.fps and abs(sp - self.fps / sf) < 0.002 and sp > LIMITS["slow_speed"][1] + 1e-9
                     if sp < 1 and not conform:
                         r.add("slow")
                 except (TypeError, ValueError):
@@ -1460,6 +1462,12 @@ class Checker:
             if c.get("fps_mode") == "blend" and lo < 1:
                 st = "FAIL"
                 offs.append(self.off(s, f"slowed{sub} with \"fps_mode\": \"blend\": never frame-blend to slow"))
+            if c.get("fps_mode") == "flow" and lo < 1:
+                st = max(st, "WARN", key=ORDER.get)
+                offs.append(self.off(s, f"slowed{sub} with \"fps_mode\": \"flow\" (in-between frames made by optical flow): "
+                                        "allowed only where render.py --check measured it clean on this clip (it warns when "
+                                        "it is not). Look at the slowed frames of a draft before delivery: hands and "
+                                        "anything crossing a face are where it tears"))
             if lo >= 1:
                 continue
             tested += 1

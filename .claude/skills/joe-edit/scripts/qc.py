@@ -9,8 +9,13 @@ One line per check, PASS / FAIL / NOTE, exit 1 on any FAIL. Checks what a file c
   picture      1080 px or more on the short side, square pixels, BT.709 tags, a common constant frame rate
   container    H.264 + AAC, moov atom at the front (plays while it downloads)
   black        black stretches listed with their times: expected only at the end card and deliberate gaps
-NOT checked here (look at the contact sheet and listen): faces readable at phone size, titles inside the safe
-area, captions not clipped, speech clear over the music, effects landing where they were meant.
+  edges        black bars and wedges at the frame's edges and corners, read at full size on two frames a second:
+               black at the edge with picture right beside it along a straight line (scripts/picture.py). Expected
+               only on a pillar or fisheye insert and a split on black; anywhere else a move or a crop has left
+               the picture. Needs numpy; without it the line says so
+NOT checked here (look at the contact sheet): faces readable at phone size, titles inside the safe area, captions
+not clipped. What a listener would catch (clicks, the hole, mono, the drop, effects under the music, speech
+against music, the ending) is measured by scripts/sound_qc.py <film> --edl <edl>: run it next.
 --draft skips the resolution check (a draft is half size and never delivered).
   silence      stretches of 1 s or more with nothing to hear (under -60 dB), with their times
 --guide is for a film cut to a guide track and handed over without it ("guide": true in the edit list's "music").
@@ -120,9 +125,45 @@ def main():
              "-f", "null", "-"]).stderr
     bl = re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", r)
     say(None, "black", ", ".join(f"{float(s):.2f}-{float(e):.2f}" for s, e in bl) if bl else "none")
+    try:
+        import os
+        import numpy as np
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import picture as pic
+        rate = 2.0 if vd <= 90 else 180.0 / vd
+        p = subprocess.Popen(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", f, "-an", "-vf",
+                              f"fps={rate:.4f},scale=in_range=tv:out_range=pc,format=gray", "-f", "rawvideo", "-"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        hits, k = [], 0
+        while True:
+            buf = p.stdout.read(w * h)
+            if len(buf) < w * h:
+                break
+            found = pic.edge_scan(np.frombuffer(buf, np.uint8).reshape(h, w))
+            if found:
+                hits.append((k / rate, found))
+            k += 1
+        p.stdout.close()
+        p.wait()
+        if not hits:
+            say(True, "edges", f"no black bar or wedge at an edge or corner ({k} frames read at full size)")
+        else:
+            runs = []                                      # frames in a row with the same kind of finding are one stretch
+            for t, found in hits:
+                key = tuple(sorted({(x["kind"], x["side"]) for x in found}))
+                if runs and runs[-1][2] == key and t - runs[-1][1] <= 1.01 / rate:
+                    runs[-1][1] = t
+                else:
+                    runs.append([t, t, key, found])
+            say(None, "edges", "; ".join(f"{a_:.1f}" + (f"-{b_:.1f}" if b_ > a_ else "") + f" s {pic.edge_text(fd)}"
+                                         for a_, b_, _, fd in runs[:6]) + (f" and {len(runs) - 6} more" if len(runs) > 6 else "")
+                + ". Meant (a pillar or fisheye insert, a split on black)? Otherwise look at those frames")
+    except ImportError:
+        say(None, "edges", "not scanned: needs numpy (python3 -m pip install numpy)")
     print(f"{f}  {vd:.2f} s")
     print("\n".join(res))
-    print("not checked: faces at phone size, title safe area, caption clipping, speech over music, effect placement")
+    print("not checked: faces at phone size, title safe area, caption clipping. Sound a listener would catch (clicks, the hole, "
+          "mono, the drop, masked effects, speech against music): run sound_qc.py <film> --edl <edl>")
     sys.exit(1 if fails else 0)
 
 

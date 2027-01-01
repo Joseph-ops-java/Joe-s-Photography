@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cuts.py <video> [--json out.json] [--abs 4] [--rel 4] [--plan edl.json] : find the cuts in an EDITED film (an export, a draft).
+"""cuts.py <video> [--json out.json] [--abs 4] [--rel 4] [--plan edl.json [--sheet out.jpg]] : find the cuts in an EDITED film (an export, a draft).
 
 Camera files have no cuts: run this only on something already cut. It reads every frame at 96x54 in grey and
 measures the change from each frame to the next. A frame change counts when it is over --abs levels (of 255) AND
@@ -20,6 +20,12 @@ planned cut, with the clip they fall in. Read it like this: a planned cut "not s
 of one take is normal (look at the two frames); a change inside a shot is a fast pan, a strobe, a flash or
 repeated frames from a mixed frame rate, and only matters when you did not expect it. The raw cut count of a
 rendered film never equals the plan's segment count: use this.
+
+--plan <edl.json> --sheet <out.jpg> also writes a contact sheet with ONE frame per planned shot (every burst
+entry, the split, the gaps and the end card included), each tile labelled with its start time and source. The
+frame is the middle of the shot; for a photo punch it is taken after the last jump, for the sign-off late enough
+for the card to be up. probe.sh's sheet has 20 evenly spaced frames and skips short shots: read this one before
+delivery. --cols N sets the tiles per row (default 6).
 
 Not found: dissolves and fades (no single frame changes enough), and a cut between two near-identical frames.
 A strobe-lit dance floor gives flash events that are not edits. Check the times on probe.sh --dense sheets
@@ -155,6 +161,57 @@ def against_plan(film, edl_path):
     return 0
 
 
+def plan_sheet(film, edl_path, out, cols=6):
+    """One frame per planned shot, labelled with start time and source, tiled into out."""
+    import tempfile, shutil
+    here = os.path.dirname(os.path.abspath(__file__))
+    r = subprocess.run([sys.executable, os.path.join(here, "render.py"), edl_path, "--plan"], capture_output=True, text=True)
+    try:
+        plan = json.loads(r.stdout)
+        clips = json.load(open(edl_path))["clips"]
+    except (ValueError, KeyError, OSError):
+        sys.exit("cuts.py: render.py --plan failed for " + edl_path + ":\n" + (r.stderr or r.stdout)[-600:])
+    num, den = (plan["fps"].split("/") + ["1"])[:2]
+    fps = float(num) / float(den)
+    segs = plan["segments"]
+    font = os.path.join(os.path.dirname(here), "fonts", "BebasNeue-Regular.ttf")
+    tmp = tempfile.mkdtemp(prefix="joe-sheet-")
+    times = []
+    try:
+        for i, sg in enumerate(segs):
+            c = clips[sg["clip"]] if sg["clip"] < len(clips) else {}
+            t = sg["start"] + sg["dur"] * 0.5
+            jumps = [j for j in sg.get("jumps", []) if sg["start"] <= j < sg["start"] + sg["dur"]]
+            if jumps:                                       # a photo punch: the framing after the last jump
+                t = (max(jumps) + sg["start"] + sg["dur"]) / 2
+            if c.get("signoff"):                            # the card fades up and out: read it where it stands
+                t = sg["start"] + sg["dur"] * 0.6
+            t = min(max(t, sg["start"]), sg["start"] + sg["dur"] - 1 / fps)
+            t = (int(t * fps + 1e-6) + 0.5) / fps           # the middle of a frame, so the seek cannot land next door
+            times.append(round(t, 4))
+            lab = "%05.2f %s" % (sg["start"], os.path.basename(sg["src"])[:16] if "src" in sg else
+                                 ("end card" if c.get("signoff") else sg["kind"]))
+            lab = "".join(ch if ch.isalnum() or ch in " .-_" else " " for ch in lab)
+            vf = "scale=480:-2"
+            if os.path.isfile(font):
+                vf += (f",drawtext=fontfile='{font}':text='{lab}':x=6:y=6:fontsize=22:fontcolor=white:"
+                       "box=1:boxcolor=black@0.6:boxborderw=4")
+            q = subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{t:.4f}", "-i", film, "-frames:v", "1", "-vf", vf,
+                                os.path.join(tmp, "%04d.png" % i)], capture_output=True, text=True)
+            if q.returncode or not os.path.isfile(os.path.join(tmp, "%04d.png" % i)):
+                sys.exit(f"cuts.py: no frame at {t:.2f} s of {film} (is this the film of this edit list?): {q.stderr[-300:]}")
+        rows = -(-len(segs) // cols)
+        q = subprocess.run(["ffmpeg", "-v", "error", "-y", "-start_number", "0", "-i", os.path.join(tmp, "%04d.png"),
+                            "-vf", f"tile={cols}x{rows}", "-frames:v", "1", "-q:v", "3", out], capture_output=True, text=True)
+        if q.returncode:
+            sys.exit("cuts.py: could not write the sheet: " + q.stderr[-300:])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f"sheet: {out}  {len(segs)} frames, one per planned shot ({cols} a row, left to right; times: "
+          + " ".join(f"{t:.2f}" for t in times) + ")")
+    return times
+
+
 def need_ffmpeg(tool):
     """Stop with one plain line when ffmpeg or ffprobe is not installed."""
     import shutil
@@ -178,6 +235,7 @@ def main():
         return default
     try:
         jpath, ab, rel, plan = opt("--json", None, str), opt("--abs", 4.0), opt("--rel", 4.0), opt("--plan", None, str)
+        sheet, cols = opt("--sheet", None, str), opt("--cols", 6, int)
     except (IndexError, ValueError):
         sys.exit(__doc__.split("\n\n")[0])
     if len(a) != 1 or a[0].startswith("--"):
@@ -185,9 +243,14 @@ def main():
     if not os.path.isfile(a[0]):
         sys.exit(f"cuts.py: file not found: {a[0]}")
     need_ffmpeg("cuts.py")
+    if sheet and not plan:
+        sys.exit("cuts.py: --sheet needs --plan <edl.json> (the shots come from the edit list)")
     if plan:
         try:
-            return against_plan(a[0], plan)
+            rc = against_plan(a[0], plan)
+            if sheet:
+                plan_sheet(a[0], plan, sheet, max(1, cols))
+            return rc
         except ImportError:
             sys.exit("cuts.py: needs numpy (pip install numpy)")
         except (RuntimeError, OSError) as e:

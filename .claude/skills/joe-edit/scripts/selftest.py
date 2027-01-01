@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""selftest.py [--keep] — regression tests for render.py on synthetic footage (no LUT pack, no real clips needed).
+"""selftest.py [--keep] [--part 16|17] — regression tests for render.py on synthetic footage (no LUT pack, no real clips needed).
 
   1. chain   five clips joined by four dissolves: every clip must show the source frames the edit list names
              (a frame-counter source; a chained transition once slipped each later clip by half a transition)
@@ -30,9 +30,28 @@
              repeated frame or a whole-pixel stagger fails), the punch jumps on its frame, the portrait is shown
              whole and unstretched on a blurred fill; speed on a photo and move on video are refused;
              rules_check.py counts the punch; selects.py ranks the photos
+ 15. picture a dark face is lifted over grade.face_floor through a soft window (black, the same dark elsewhere and
+             the window's edge are measured); the levels table has a row for every burst entry, split panel and
+             grid cell and reads a face on a clip marked "face": false; picture.edge_scan finds a black bar and a
+             corner wedge and passes a vignette, render.py warns of a bar and qc.py lists it; the pre-grade test
+             scales the look for a matte black, says so at --check and obeys "pregrade"; a punch keeps the
+             "subject" box and an asked amount that cuts it is warned about; a split panel keeps its photo's face
+             and says when faces cannot fit; face tracks, photo series, same-person groups and the spread order
+ 16. finish  sound_qc.py finds a click, clipping, out-of-phase channels, an offset, a dead stop, a bass-only
+             opening and a drop that does not jump, and passes a clean track; the end card pops after a loud ending
+             and fades up after a quiet one, fades out, obeys "signoff_in"/"signoff_out" and shows a "signoff_clip"
+             (image or video, its sound levelled); a hole is silent, the music is whole on the frame it ends and a
+             hit just before that frame is kept; an offset in the music is removed; every delivery file has a
+             keyframe on each cut, no B-frames and steady grain; "fps_mode": "flow" makes new frames, --check
+             names the best slow-motion option and finds a file whose 50 fps is doubled frames
+ 17. docs    SKILL.md, rules.md and reference.md against the code: every edit-list key, move, fx, transition and
+             title animation is in reference.md; every script and render.py flag is in SKILL.md; every reference
+             section SKILL.md points to exists; the description still triggers and the file stays short; the
+             numbers quoted are style.json's; the known limits are stated and no scratch path is written down
 
-Run it after any change to a script: `python3 scripts/selftest.py`. Exit 0 = all passed. Takes under a minute.
---keep leaves the work folder (printed) for inspection."""
+Run it after any change to a script: `python3 scripts/selftest.py`. Exit 0 = all passed. Takes two to three minutes.
+--keep leaves the work folder (printed) for inspection. `--part 16` or `--part 17` runs only that section (17 takes
+seconds: run it after editing a document)."""
 import json, os, re, shutil, subprocess, sys, tempfile
 try:
     import numpy as np
@@ -142,6 +161,336 @@ def lengths(film):
     return out
 
 
+def write_wav(path, x, sr=48000):
+    """x: float array (n,) or (n, 2) in -1..1, written as 16-bit PCM."""
+    import wave
+    x = np.asarray(x, np.float32)
+    if x.ndim == 1:
+        x = np.stack([x, x], 1)
+    w = wave.open(path, "wb")
+    w.setnchannels(2); w.setsampwidth(2); w.setframerate(sr)
+    w.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
+    w.close()
+
+
+def test_music(dur=8.0, loud_from=3.0, loud_to=None, sr=48000, seed=3):
+    """A stand-in track: a quiet 100 Hz hum, then a hit (80 ms of decaying noise over a 60 Hz note) every half
+    second from loud_from to loud_to, and a half-second fade at the end."""
+    rng = np.random.default_rng(seed)
+    n = int(dur * sr)
+    t = np.arange(n) / sr
+    x = 0.04 * np.sin(2 * np.pi * 100 * t)
+    loud_to = dur if loud_to is None else loud_to
+    k = int(0.08 * sr)
+    hit = rng.standard_normal(k) * np.exp(-np.arange(k) / (0.02 * sr)) * 0.45
+    for b in np.arange(loud_from, loud_to - 0.1, 0.5):
+        i = int(round(b * sr))
+        x[i:i + k] += hit[:max(min(k, n - i), 0)]
+        j = min(i + int(0.4 * sr), n)
+        x[i:j] += 0.2 * np.sin(2 * np.pi * 60 * (t[i:j] - t[i])) * np.linspace(1, 0.3, j - i)
+    f = int(0.5 * sr)
+    x[-f:] *= np.linspace(1, 0, f)
+    return x.astype(np.float32)
+
+
+def read_audio(film, sr=48000):
+    raw = run(["ffmpeg", "-v", "error", "-i", film, "-vn", "-f", "f32le", "-ar", str(sr), "-ac", "2", "-"]).stdout
+    return np.frombuffer(raw, np.float32).reshape(-1, 2)
+
+
+def read_frames(film):
+    raw = run(["ffmpeg", "-v", "error", "-i", film, "-vf", "scale=in_range=tv:out_range=pc,format=gray", "-f", "rawvideo", "-"]).stdout
+    r = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", film], text=True)
+    w, h = (int(v) for v in r.stdout.strip().split("\n")[0].split(",")[:2])
+    return np.frombuffer(raw[:len(raw) // (w * h) * w * h], np.uint8).reshape(-1, h, w).astype(float)
+
+
+def part16(work, env, check, cnt, tex):
+    """Encode, slow motion, end card and sound checks."""
+    SQ = os.path.join(HERE, "sound_qc.py")
+    sr = 48000
+
+    def sq(path, *more):
+        r = run([sys.executable, SQ, path, *more], text=True, env=env)
+        return r.returncode, {l_.split()[1]: l_ for l_ in r.stdout.split("\n") if l_[:4] in ("PASS", "WARN", "FAIL", "NOTE")}, r.stdout + r.stderr
+
+    # (a) sound_qc.py on sound files with one known fault each
+    good = test_music()
+    cases = {"good": good}
+    x = good.copy(); x[int(5.33 * sr)] += 0.6; cases["click"] = x
+    cases["clip"] = np.clip(good * 6, -1, 1)
+    cases["phase"] = np.stack([good, -good], 1)
+    cases["dc"] = good + 0.02
+    x = test_music(); x[-int(0.5 * sr):] = test_music(dur=8.5)[-int(1.0 * sr):-int(0.5 * sr)]; cases["dead"] = x
+    cases["flat"] = test_music(loud_from=0.0)
+    out = {}
+    for k_, v_ in cases.items():
+        pth = os.path.join(work, f"sq_{k_}.wav")
+        write_wav(pth, v_)
+        out[k_] = sq(pth)
+    g_ = out["good"][1]
+    check(out["good"][0] == 0 and all(g_.get(k_, "").startswith("PASS") for k_ in ("clipping", "dc", "mono", "start", "clicks", "gaps", "drop", "ending")),
+          "sound_qc: a clean track passes clipping, dc, mono, start, clicks, gaps, drop and ending",
+          "; ".join(v_[:60] for k_, v_ in g_.items() if not v_.startswith("PASS")))
+    check(g_.get("opening", "").startswith("WARN"), "sound_qc: an opening with nothing above 500 Hz is called silent on a phone", g_.get("opening", "")[:110])
+    m_ = re.search(r"at ([\d.]+) s", out["click"][1].get("clicks", ""))
+    check(out["click"][1].get("clicks", "").startswith("WARN") and m_ and abs(float(m_.group(1)) - 5.33) < 0.003,
+          "sound_qc: one stray sample is found as a click, with its time", out["click"][1].get("clicks", "")[:110])
+    check(out["clip"][0] == 1 and out["clip"][1].get("clipping", "").startswith("FAIL"), "sound_qc: clipped sound fails", out["clip"][1].get("clipping", "")[:90])
+    check(out["phase"][1].get("mono", "").startswith("WARN"), "sound_qc: channels out of phase are flagged for mono", out["phase"][1].get("mono", "")[:100])
+    check(out["dc"][1].get("dc", "").startswith("WARN"), "sound_qc: a constant offset is flagged", out["dc"][1].get("dc", "")[:80])
+    check(out["dead"][1].get("ending", "").startswith("WARN"), "sound_qc: a film that stops at full level is called cut dead", out["dead"][1].get("ending", "")[:100])
+    check(out["flat"][1].get("drop", "").startswith(("WARN", "NOTE")) and out["good"][1].get("drop", "").startswith("PASS"),
+          "sound_qc: a drop that does not jump is told from one that does", out["flat"][1].get("drop", "")[:100])
+
+    # (b) the end card: a pop after a loud ending, a fade after a quiet one, a fade-out, Joe's own tag as a clip
+    loud = os.path.join(work, "m_loud.wav"); write_wav(loud, test_music(dur=6.0, loud_from=0.0))
+    quiet = os.path.join(work, "m_quiet.wav"); write_wav(quiet, test_music(dur=6.0, loud_from=0.0, loud_to=1.0))
+    tag_png = os.path.join(work, "tag.png")
+    run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x30C040:s=300x120", "-frames:v", "1", tag_png])
+    tag_mov = os.path.join(work, "tag.mov")
+    run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c=0xC03030:s={W}x{H}:r={FPS}:d=0.6", "-f", "lavfi", "-i",
+         "sine=f=1000:sample_rate=48000:d=0.6", "-af", "volume=18dB,alimiter=limit=0.99", "-ac", "2", "-c:v", "libx264", "-preset",
+         "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", tag_mov])
+    kit = os.path.join(work, "kit16"); os.makedirs(kit, exist_ok=True)
+    imp = test_music(dur=0.5, loud_from=0.0)[:int(0.3 * sr)]
+    write_wav(os.path.join(kit, "impact.wav"), imp)
+    cards = {}
+    for name, mus, extra in (("card_loud", loud, {}), ("card_quiet", quiet, {}), ("card_forced", quiet, {"signoff_in": "pop", "signoff_out": 0}),
+                             ("card_png", quiet, {"signoff_clip": tag_png}), ("card_mov", loud, {"signoff_clip": {"src": tag_mov}})):
+        edl = {"out": os.path.join(work, name + ".mp4"), "look": "none", "fps": FPS, "size": [W, H], "sfx_dir": kit,
+               "music": {"src": mus}, "clips": [{"src": cnt, "in": 0.0, "out": 2.0},
+                                                dict({"black": 1.0, "signoff": "JOE SAW THIS", "why": "endcard: test"}, **extra)]}
+        pth, err = render(edl, name, work, env)
+        if not pth:
+            check(False, f"end card: {name} renders", err)
+            continue
+        cards[name] = (read_frames(edl["out"]), LOG[name], edl["out"])
+    if len(cards) == 5:
+        fl, ll = cards["card_loud"][:2]
+        fq, lq = cards["card_quiet"][:2]
+        ff_, lf = cards["card_forced"][:2]
+        c0 = 2 * FPS
+        check(fl[c0].mean() > 150 and "white pop" in ll and "impact" in ll, "end card: after a loud ending it opens on the white pop",
+              f"first card frame {fl[c0].mean():.0f} of 255")
+        check(fq[c0].mean() < 12 and fq[c0 + 3].max() < 120 and fq[c0 + FPS // 2 + 4].max() > 150 and "fades up from black" in lq,
+              "end card: after a quiet ending it fades up from black (no white frame, text arrives over half a second)",
+              f"first card frame {fq[c0].mean():.0f}, brightest pixel after 3 frames {fq[c0 + 3].max():.0f}, after {FPS // 2 + 4} frames {fq[c0 + FPS // 2 + 4].max():.0f}")
+        aq_ = read_audio(cards["card_quiet"][2]); al_ = read_audio(cards["card_loud"][2])
+        i0 = int(2.0 * sr)
+        check(np.abs(aq_[i0:i0 + 4800]).max() < 0.25 * np.abs(al_[i0:i0 + 4800]).max(), "end card: the quiet card gets no impact sound",
+              f"peak in its first 0.1 s {np.abs(aq_[i0:i0 + 4800]).max():.3f} against {np.abs(al_[i0:i0 + 4800]).max():.3f} on the loud card")
+        check(fq[-1].max() < 40 and fl[-1].max() < 40 and fq[-FPS // 2].max() > 150, "end card: the text fades out before the last frame",
+              f"brightest pixel on the last frame {fq[-1].max():.0f}, half a second earlier {fq[-FPS // 2].max():.0f}")
+        check(ff_[c0].mean() > 150 and ff_[-1].max() > 150, "end card: \"signoff_in\": \"pop\" and \"signoff_out\": 0 override the measurement",
+              f"first card frame {ff_[c0].mean():.0f}, brightest pixel on the last frame {ff_[-1].max():.0f}")
+        fp_ = cards["card_png"][0]
+        hh, ww = fp_.shape[1:]
+        mid = fp_[c0 + 30]
+        boxw = mid[hh // 2, :] > 60
+        check(90 < mid[hh // 2, ww // 2] < 200 and mid[hh // 8, ww // 2] < 8 and abs(int(boxw.sum()) - 300 * ww // W) <= 6,
+              "end card: \"signoff_clip\" shows Joe's own tag whole on black, at its own size, in place of the text",
+              f"centre {mid[hh // 2, ww // 2]:.0f}, above it {mid[hh // 8, ww // 2]:.0f}, tag {int(boxw.sum())} px wide of {ww}")
+        fm_, lm_, om_ = cards["card_mov"]
+        am_ = read_audio(om_)
+        card_rms = float(np.sqrt((am_[i0 + 2400:i0 + int(0.5 * sr)] ** 2).mean()))
+        mus_rms = float(np.sqrt((am_[int(0.5 * sr):int(1.5 * sr)] ** 2).mean()))
+        m_ = re.search(r"true peak (-?[\d.]+) dBTP", lm_)
+        check(fm_[c0 + 20].mean() > 40 and "sign-off clip sound" in lm_ and 0.2 < card_rms / max(mus_rms, 1e-6) < 4 and m_ and float(m_.group(1)) <= -0.9,
+              "end card: a tag clip exported at full level is levelled to the film (heard, not louder than the music, under the ceiling)",
+              f"card sound {20 * np.log10(max(card_rms, 1e-6) / max(mus_rms, 1e-6)):+.1f} dB against the music, true peak {m_.group(1) if m_ else '?'}")
+
+    # (c) the hole: silent inside, the music back at full level on the frame it ends, a hit just before that frame kept
+    n = int(4 * sr)
+    t = np.arange(n) / sr
+    steady = (0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    hitm = steady.copy()
+    k = int(0.06 * sr)
+    i_hit = int(1.488 * sr)
+    hitm[i_hit:i_hit + k] += (np.random.default_rng(5).standard_normal(k) * np.exp(-np.arange(k) / (0.015 * sr)) * 0.6).astype(np.float32)
+    res = {}
+    for name, xx in (("hole_steady", steady + 0.02), ("hole_hit", hitm)):
+        mp = os.path.join(work, name + ".wav"); write_wav(mp, xx)
+        edl = {"out": os.path.join(work, name + ".mp4"), "look": "none", "fps": FPS, "size": [W, H], "lufs": -20,
+               "music": {"src": mp, "mute": [[1.2, 1.5]], "fade_out": 0.3},
+               "sfx": [{"src": os.path.join(kit, "impact.wav"), "at": 2.5, "gain": 0.002}],
+               "clips": [{"src": cnt, "in": 0.0, "out": 1.2}, {"black": 0.3, "why": "hole: test"}, {"src": cnt, "in": 0.0, "out": 2.0}]}
+        pth, err = render(edl, name, work, env)
+        if not pth:
+            check(False, f"hole: {name} renders", err)
+            continue
+        res[name] = (read_audio(edl["out"]), LOG[name], pth, edl["out"])
+    if len(res) == 2:
+        a_, log_ = res["hole_steady"][:2]
+        rm = lambda z: float(np.sqrt((z ** 2).mean()))
+        inside = float(np.abs(a_[int(1.24 * sr):int(1.46 * sr)]).max())
+        back = rm(a_[int(1.502 * sr):int(1.512 * sr)]) / rm(a_[int(1.6 * sr):int(1.7 * sr)])
+        check(inside < 0.004 and back > 0.8, "hole: silent inside, and the music is at full level from the frame the hole ends",
+              f"loudest sample inside {inside:.4f}; first 10 ms after it at {back * 100:.0f}% of the level that follows")
+        check("constant offset" in log_ and abs(float(a_.mean())) < 0.002, "sound: a constant offset in the music is taken out and said",
+              f"mean of the film's sound {float(a_.mean()):+.4f}")
+        a2, log2 = res["hole_hit"][:2]
+        pk_hit = float(np.abs(a2[int(1.485 * sr):int(1.5 * sr)]).max())
+        pk_after = float(np.abs(a2[int(1.6 * sr):int(1.9 * sr)]).max())
+        check("the hit is whole" in log2 and pk_hit > 1.3 * pk_after, "hole: a hit that starts 12 ms before the hole ends is not muted",
+              f"peak in the 15 ms before the hole ends {pk_hit:.2f}, steady music after it {pk_after:.2f}")
+        code, lines, raw_ = sq(res["hole_hit"][3], "--edl", res["hole_hit"][2])
+        check(lines.get("hole", "").startswith(("PASS", "WARN")) and "1.20-1.50" in lines.get("hole", "") and lines.get("effects", "").startswith("WARN")
+              and "masked" in lines.get("effects", ""),
+              "sound_qc --edl: the hole is measured and an effect far under the music is called masked",
+              (lines.get("hole", "")[:70] + " | " + lines.get("effects", "")[:90]) or raw_[-300:])
+
+    # (e) the encode: a keyframe on every cut, no B-frames, and grain that does not step after a cut
+    rng = np.random.default_rng(21)
+    yy, xx = np.mgrid[0:H, 0:W]
+    bases = [70 + 60 * xx / W, 150 - 60 * yy / H, 90 + 40 * ((xx // 96 + yy // 96) % 2)]
+    grainy = []
+    for k_, b_ in enumerate(bases):
+        pth = os.path.join(work, f"grain{k_}.mov")
+        make_frames(pth, [np.clip(b_ + rng.normal(0, 3.0, (H, W)), 16, 235).astype(np.uint8) for _ in range(40)])
+        grainy.append(pth)
+    edl = {"out": os.path.join(work, "enc.mp4"), "look": "none", "fps": FPS, "size": [W, H], "deliver": ["master", "instagram", "youtube"],
+           "clips": [{"src": grainy[0], "in": 0.0, "out": 0.74}, {"src": grainy[1], "in": 0.0, "out": 0.14},
+                     {"src": grainy[2], "in": 0.0, "out": 0.76}]}
+    pth, err = render(edl, "enc", work, env, flags=())
+    if not pth:
+        check(False, "encode: the three delivery files render", err)
+    else:
+        cuts_ = [37, 44]
+        res = {}
+        for nm in ("", ".instagram", ".youtube"):
+            f_ = edl["out"][:-4] + nm + ".mp4"
+            r = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pict_type", "-of", "csv=p=0", f_], text=True)
+            types = [t_.strip().strip(",") for t_ in r.stdout.split("\n") if t_.strip()]
+            fr_ = read_frames(f_)
+            c_ = fr_[:, 1:-1, 1:-1]
+            m_ = sum(np.roll(np.roll(fr_, dy, 1), dx, 2) for dy in (-1, 0, 1) for dx in (-1, 0, 1))[:, 1:-1, 1:-1] / 9
+            hfv = (c_ - m_).std((1, 2))
+            res[nm or ".master"] = (types, hfv)
+        ok = all(len(t_) > 44 and t_[37] == "I" and t_[44] == "I" and "B" not in t_ for t_, _ in res.values())
+        check(ok, "encode: every delivery file has a keyframe on the first frame of each shot and no B-frames",
+              "; ".join(f"{k_[1:]} cut frames {t_[37] if len(t_) > 44 else '?'}{t_[44] if len(t_) > 44 else '?'}, B-frames {t_.count('B')}" for k_, (t_, _) in res.items()))
+        tm, hm = res[".master"]
+        steps = [abs(hm[c_] / np.median(hm[c_ + 2:c_ + 7 if c_ == 37 else c_ + 14]) - 1) for c_ in cuts_]
+        pfr = np.array([hm[k_] for k_ in range(50, len(hm) - 2) if tm[k_] == "P"])
+        check(max(steps) < 0.06 and pfr.std() / pfr.mean() < 0.02,
+              "encode: in the master, grain on the first frame of a shot is within 6% of the frames after it, and steady between cuts",
+              f"step at the two cuts {steps[0] * 100:.1f}% and {steps[1] * 100:.1f}%; frame-to-frame spread {100 * pfr.std() / pfr.mean():.2f}%")
+        tex16 = os.path.join(work, "tex16.mov")
+        make_texture(tex16)
+        m_ = re.search(r"grain on flat areas measures ([\d.]+) code levels: encoded with (\S+)", LOG["enc"])
+        e2 = {"out": os.path.join(work, "enc_clean.mp4"), "look": "none", "fps": FPS, "size": [W, H], "clips": [{"src": tex16, "in": 0.0, "out": 0.4}]}
+        p2, err2 = render(e2, "enc_clean", work, env, flags=())
+        check(bool(m_) and 2.0 < float(m_.group(1)) < 3.6 and bool(p2) and "encode:" not in LOG.get("enc_clean", "encode:"),
+              "encode: a grainy film is measured and takes the preset's grain options, a clean one does not",
+              (f"{m_.group(1)} code levels, {m_.group(2)}" if m_ else "no encode note") + "; the clean test film has no such note")
+
+    # (d) slow motion: doubled frames, optical-flow in-betweens, and a file whose 50 fps is not real
+    rng = np.random.default_rng(11)
+    bg = np.full((H, W), 70, np.uint8)
+    sq_tex = rng.integers(110, 230, (10, 10)).astype(np.uint8).repeat(16, 0).repeat(16, 1)
+    frs = []
+    for k in range(60):
+        f = bg.copy()
+        x0 = 100 + 6 * k
+        f[190:350, x0:x0 + 160] = sq_tex
+        frs.append(f)
+    mv = os.path.join(work, "move50.mov"); make_frames(mv, frs)
+    dbl = os.path.join(work, "doubled50.mov"); make_frames(dbl, [frs[k // 2 * 2] for k in range(60)])
+    outs = {}
+    for name, extra in (("slow_plain", {}), ("slow_flow", {"fps_mode": "flow"})):
+        edl = {"out": os.path.join(work, name + ".mp4"), "look": "none", "fps": FPS, "size": [W, H],
+               "clips": [dict({"src": mv, "in": 0.2, "out": 0.7, "speed": 0.5, "why": "slow: test"}, **extra)]}
+        pth, err = render(edl, name, work, env)
+        if not pth:
+            check(False, f"slow motion: {name} renders", err)
+            continue
+        fr_ = read_frames(edl["out"])
+        d_ = np.abs(np.diff(fr_, axis=0)).mean((1, 2))
+        r = run([sys.executable, R, pth, "--check"], text=True, env=env)
+        outs[name] = (d_, r.stdout)
+    if len(outs) == 2:
+        dp, cp = outs["slow_plain"]
+        df, cf_ = outs["slow_flow"]
+        still_p, still_f = float((dp < 0.3 * dp.max()).mean()), float((df[2:-2] < 0.3 * df.max()).mean())
+        check(still_p > 0.4 and still_f < 0.1, "slow motion: \"fps_mode\": \"flow\" gives a new picture on every frame where plain 0.5x shows each twice",
+              f"frames equal to the one before: {still_p * 100:.0f}% plain, {still_f * 100:.0f}% with flow")
+        check("torn blocks" in cp and ("Best here" in cp) and "torn blocks" in cf_
+              and ("Best here: set the film" not in cp or "whole film" in cp), "slow motion: --check measures optical flow on the clip and says which option is best",
+              next((l_[:150] for l_ in cp.split("\n") if "slow motion" in l_), cp[-200:]))
+    edl = {"out": os.path.join(work, "slow_dbl.mp4"), "look": "none", "fps": FPS, "size": [W, H],
+           "clips": [{"src": dbl, "in": 0.2, "out": 0.7, "speed": 0.5, "why": "slow: test"}]}
+    pth = os.path.join(work, "slow_dbl.json"); json.dump(edl, open(pth, "w"))
+    r = run([sys.executable, R, pth, "--check"], text=True, env=env)
+    check("every picture twice" in r.stdout, "slow motion: a 50 fps file that holds 25 fps pictures is found out at --check",
+          next((l_[:150] for l_ in r.stdout.split("\n") if "every picture twice" in l_), r.stdout[-200:]))
+
+
+def part17(check):
+    """The three documents against the code: a session that has never seen the skill works from them alone."""
+    root = os.path.dirname(HERE)
+    doc = {n: open(os.path.join(root, n), encoding="utf-8").read() for n in ("SKILL.md", "rules.md", "reference.md")}
+    sys.path.insert(0, HERE)
+    import render as rd
+    style = json.load(open(os.path.join(root, "style.json")))
+    music = ["src", "start", "at", "gain", "fade_in", "fade_out", "duck", "sfx_duck", "mute", "filter_until",
+             "filter_hz", "tape_stop", "guide"]
+    src = open(os.path.join(HERE, "render.py"), encoding="utf-8").read()
+    gone = [k for k in music if f'"{k}"' not in src]
+    keys = sorted(set(rd.TOP_KEYS) | set(rd.CLIP_KEYS) | set(rd.SUB_KEYS) | set(music) | set(rd.MOVES) | set(rd.FX)
+                  | set(rd.TRANS) | set(rd.ANIMS)
+                  | {"signoff", "signoff_in", "signoff_out", "signoff_clip", "burst", "frames", "flash", "split", "grid",
+                     "dur", "stagger", "bleed", "black", "bars", "snap", "in_min", "out_max"})
+    miss = [k for k in keys if f"`{k}`" not in doc["reference.md"] and f'"{k}"' not in doc["reference.md"]
+            and not re.search(r"`[^`\n]*\b%s\b[^`\n]*`" % re.escape(k), doc["reference.md"])]
+    check(not miss and not gone, "docs: reference.md names every edit-list key, move, fx, transition and title animation the renderer takes",
+          f"{len(keys)} names" + (f"; missing {miss}" if miss else "") + (f"; not in render.py any more {gone}" if gone else ""))
+    scripts = sorted(f for f in os.listdir(HERE) if f.endswith((".py", ".sh", ".js")))
+    miss = [f for f in scripts if f not in doc["SKILL.md"]]
+    flags = sorted(set(re.findall(r'"(--[a-z-]+)"', re.search(r"known = \{[^}]*\}", src).group(0))))
+    mflag = [f for f in flags if f not in doc["SKILL.md"]]
+    check(not miss and not mflag and len(flags) >= 7, "docs: SKILL.md names every script and every render.py flag",
+          f"{len(scripts)} scripts, {len(flags)} flags" + (f"; missing {miss + mflag}" if miss or mflag else ""))
+    cited = sorted({int(n) for n in re.findall(r"reference\.md (\d+)", doc["SKILL.md"])}
+                   | {int(n) for a, b in re.findall(r"reference\.md (\d+) and (\d+)", doc["SKILL.md"]) for n in (a, b)})
+    have = {int(n) for n in re.findall(r"^## (\d+)\. ", doc["reference.md"], re.M)}
+    check(cited and set(cited) <= have, "docs: every reference.md section SKILL.md points to exists",
+          f"cited {cited}, sections {sorted(have)}")
+    head = doc["SKILL.md"].split("---")[1]
+    words = len(doc["SKILL.md"].split())
+    trig = ["edit", "reel", "recut", "photo film", "grade"]
+    check(all(t in head.lower() for t in trig) and words <= 3700,
+          "docs: SKILL.md's description triggers on edit, reel, recut, photo film and grade, and the file stays short",
+          f"{words} words (limit 3700)")
+    g = style["grade"]
+    nums = [("face floor", f"floor of {g['face_floor']}", "SKILL.md"), ("face floor", f"`grade.face_floor`", "rules.md"),
+            ("lift aim", f"under {g['face_floor_aim']}", "SKILL.md"), ("lift aim", f"under {g['face_floor_aim']} (`grade.face_floor_aim`)", "rules.md"),
+            ("filter_hz", "default 900", "SKILL.md"), ("filter_hz", "default 900", "rules.md"), ("filter_hz", "| 900 |", "reference.md"),
+            ("lufs", f"{style['delivery']['lufs']} LUFS", "SKILL.md")]
+    nums += [("preset " + p, f"`{p}`", "reference.md") for p in style["delivery"]["presets"]]
+    nums += [("look " + k, f"`{k}`", "reference.md") for k in style["looks"]]
+    for lk in ("club", "room", "street"):
+        v = style["looks"][lk]
+        row = re.search(r"^\| `%s` \|[^|]*\|(.*)$" % lk, doc["reference.md"], re.M)
+        got = [float(x) for x in re.findall(r"[0-9.]+", row.group(1))] if row else []
+        want = [v["strength"], v["saturation"], v["face_target"], v["halation"]["threshold"], v["halation"]["opacity"], v["sharpen"]]
+        if got != [float(x) for x in want]:
+            nums.append((f"{lk} row {got} against style.json {want}", "\0", "reference.md"))
+    for p, v in style["delivery"]["presets"].items():
+        nums.append((f"{p} crf", f"crf {v['crf']}", "reference.md"))
+    bad = [f"{w} ({t!r} not in {d})" for w, t, d in nums if t not in doc[d]]
+    check(not bad and 'get("filter_hz", 900)' in src, "docs: the numbers quoted (face floor, lift aim, filter_hz, looks, presets) are style.json's and the code's",
+          f"{len(nums)} checked" + ("; " + "; ".join(bad) if bad else ""))
+    ph = doc["SKILL.md"].split("## Photo films")[1].split("\n## ")[0]
+    check('"pregrade": true' in ph and "face lifts" in ph and "--sheet" in doc["SKILL.md"] and "--sheet" in open(os.path.join(HERE, "cuts.py")).read(),
+          "docs: SKILL.md sends already-edited photos to \"pregrade\": true (not \"look\": \"none\", which stops the face lifts) and names cuts.py --sheet")
+    leak = [n for n, t in doc.items() if re.search(r"/tmp/|drive\.google|scratchpad/", t)]
+    check(not leak and "Known limits" in doc["SKILL.md"] and all(m in doc["SKILL.md"] for m in
+          ("cannot be used", "link-shared", "stand-in", "graded exports", "watch or hear")),
+          "docs: SKILL.md states its known limits, and no document holds a scratch path or a Drive address",
+          f"leaks in {leak}" if leak else "")
+
+
 def need_ffmpeg(tool):
     """Stop with one plain line when ffmpeg or ffprobe is not installed."""
     import shutil
@@ -168,9 +517,23 @@ def main():
         if not ok:
             fails.append(what)
 
+    if "--part" in sys.argv and sys.argv[sys.argv.index("--part") + 1:][:1] == ["17"]:     # the documents only: seconds
+        part17(check)
+        shutil.rmtree(work, ignore_errors=True)
+        print("selftest (part 17 only): " + ("all passed" if not fails else f"{len(fails)} FAILED"))
+        return 1 if fails else 0
     # ---- 1. chained transitions
     cnt = os.path.join(work, "count50.mov")
     make_counter(cnt)
+    if "--part" in sys.argv and sys.argv[sys.argv.index("--part") + 1:][:1] == ["16"]:     # only the newest part
+        tex = os.path.join(work, "tex50.mov")
+        make_texture(tex)
+        part16(work, env, check, cnt, tex)
+        if keep or fails:
+            KEPT.append(1)
+            print("work folder kept: " + work)
+        print("selftest (part 16 only): " + ("all passed" if not fails else f"{len(fails)} FAILED"))
+        return 1 if fails else 0
     clips = [{"src": cnt, "in": 0.2 + 0.4 * j, "out": 0.6 + 0.4 * j, **({"trans": "dissolve"} if j else {})} for j in range(5)]
     edl = {"out": os.path.join(work, "chain.mp4"), "look": "none", "fps": FPS, "size": [W, H], "clips": clips}
     path, err = render(edl, "chain", work, env)
@@ -232,8 +595,10 @@ def main():
     off = {"club": {"grain": 0, "vignette": 0, "halation": {"opacity": 0}}}
     got = {}
     for name, looks in (("tex_on", {}), ("tex_off", off)):
+        # "pregrade": false: the grey card has no black in it, which is also what a matte grade looks like (the
+        # pre-grade test would scale grain and vignette down; it has its own tests further on)
         edl = {"out": os.path.join(work, name + ".mp4"), "look": "club", "looks": looks, "fps": FPS, "size": [W, H],
-               "clips": [{"src": tex, "in": 0, "out": 0.6}]}
+               "pregrade": False, "clips": [{"src": tex, "in": 0, "out": 0.6}]}
         path, err = render(edl, name, work, env, flags=("--no-luts",))
         if not path:
             check(False, f"grade: {name} renders", err)
@@ -396,6 +761,16 @@ def main():
               sb["status"] + ": " + sb["detail"][:120] + " " + "; ".join(o.get("note", "") for o in sb["offenders"])[:200])
     except (ValueError, KeyError):
         check(False, "rules: slow passage and hole", (r.stderr or r.stdout)[-300:])
+    # the film set to 25 fps so a half-speed 50 fps clip plays every frame once (render.py's "Best here"): still slow motion
+    p10b = os.path.join(sub, "edl ten 25.json")
+    json.dump(dict(edl10, fps=25), open(p10b, "w"))
+    r = run([sys.executable, os.path.join(HERE, "rules_check.py"), p10b, "--sections", sec10, "--json"], text=True, cwd=work)
+    try:
+        sc = {c_["id"]: c_ for c_ in json.loads(r.stdout)["checks"]}["7.slow-count"]
+        check(sc["numbers"].get("slowed") == 1, "rules: half speed of 50 fps footage in a 25 fps film is still counted as slow motion",
+              sc["status"] + ": " + sc["detail"][:120])
+    except (ValueError, KeyError):
+        check(False, "rules: slowed clip in a 25 fps film", (r.stderr or r.stdout)[-300:])
 
     # ---- 11. paths and key checks, run from a different working directory
     open(os.path.join(sub, "kit", "impact.wav"), "wb").write(
@@ -511,6 +886,29 @@ def main():
     r = run([sys.executable, os.path.join(HERE, "cuts.py"), edl13c["out"], "--plan", path], text=True, env=env) if path else None
     check(bool(r) and r.returncode == 0 and "2 planned cuts, 2 seen" in r.stdout and "away from any planned cut: 0" in r.stdout,
           "cuts: --plan finds every planned cut in the film and reports nothing else", err or (r.stdout + r.stderr)[-300:])
+    # one frame per planned shot: tile k of the sheet is the middle frame of shot k, the gap is black
+    edl13s = {"out": os.path.join(work, "sheet.mp4"), "look": "none", "fps": FPS, "size": [W, H],
+              "clips": [{"src": cnt, "in": 0.2, "out": 0.6}, {"src": cnt, "in": 1.0, "out": 1.2}, {"black": 0.2},
+                        {"src": cnt, "in": 1.6, "out": 2.0}]}
+    path, err = render(edl13s, "sheet", work, env)
+    sj = os.path.join(work, "sheet13.jpg")
+    r = run([sys.executable, os.path.join(HERE, "cuts.py"), edl13s["out"], "--plan", path, "--sheet", sj, "--cols", "4"], text=True, env=env) if path else None
+    raw = run(["ffmpeg", "-v", "error", "-i", sj, "-vf", "format=gray", "-f", "rawvideo", "-"]).stdout if r and os.path.exists(sj) else b""
+    if len(raw) != 1920 * 270:
+        check(False, "cuts: --plan --sheet writes one tile per planned shot", err or ((r.stdout + r.stderr)[-300:] if r else "") or f"{len(raw)} bytes")
+    else:
+        img = np.frombuffer(raw, np.uint8).reshape(270, 1920).astype(float)
+        want, bad = {0: 10 + 10, 1: 50 + 5, 3: 80 + 10}, []        # source frame = in * 50 + half the shot
+        for k, w_ in want.items():
+            row = np.maximum(img[150:250, k * 480:(k + 1) * 480].mean(0) - 60, 0)
+            got = round(((row * np.arange(480)).sum() / max(row.sum(), 1e-9) * 2 - (BAR - 1) / 2) / BAR)
+            if abs(got - w_) > 1:
+                bad.append((k, w_, got))
+        dark = float(img[100:260, 2 * 480 + 20:3 * 480 - 20].max())
+        check(not bad and dark < 40 and "4 frames, one per planned shot" in r.stdout, "cuts: --plan --sheet writes one tile per planned shot, each the middle frame of its shot",
+              f"(tile, expected frame, got) {bad}, gap tile max {dark:.0f}" if bad or dark >= 40 else "")
+    r = run([sys.executable, os.path.join(HERE, "cuts.py"), edl13c["out"], "--sheet", sj], text=True, env=env)
+    check(r.returncode != 0 and "--plan" in r.stderr, "cuts: --sheet without --plan is refused in one line", r.stderr[-150:])
     f60 = os.path.join(work, "sixty.mov")
     run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc=s={W}x{H}:r=60:d=3", "-c:v", "libx264", "-preset",
          "ultrafast", "-pix_fmt", "yuv420p", f60])
@@ -639,6 +1037,182 @@ def main():
             mid = None if f_ is None else float(f_[H // 3:2 * H // 3, W // 3:2 * W // 3].mean())
             check(cs_ is not None and min(cs_) > 0.25 * mid, f"photos: a {nm} under a look with a vignette keeps picture in all four corners",
                   err or f"corners {[round(v) for v in cs_]}, middle {mid:.0f}")
+
+    # ---- 15. picture: local face lift, levels of every cell, edges, pre-grade, subject, panels, photo series
+    sys.path.insert(0, HERE)
+    import picture as pic
+    # (a) a face at 37 of 255 in a dim room: lifted over the floor through a soft window; black, the far twin and the
+    # room stay where they were, and the window has no edge (the change falls off by under 3 levels a pixel)
+    dim = np.full((H, W), 170, np.uint8)                        # a lit room, so the whole frame is not lifted
+    dim[40:480, 60:460] = 48                                    # a dark figure; the face box is its middle
+    dim[40:480, 600:900] = 48                                   # a second one, with no face named
+    dim[H - 50:, :50] = 16
+    fb = [200 / W, 150 / H, 320 / W, 330 / H]
+    srcA = os.path.join(work, "dim50.mov")
+    make_frames(srcA, [dim] * 40)
+    ys = {}
+    for nm, face in (("lift_on", fb), ("lift_off", False)):
+        e_ = {"out": os.path.join(work, nm + ".mp4"), "look": "club", "looks": plain, "fps": FPS, "size": [W, H], "pregrade": False,
+              "clips": [{"src": srcA, "in": 0, "out": 0.6, "face": face, "faces": False}]}
+        p_, err = render(e_, nm, work, env, flags=("--no-luts",))
+        ys[nm] = read_full(e_["out"]) if p_ else None
+    if ys["lift_on"] is None or ys["lift_off"] is None:
+        check(False, "local lift: renders", err)
+    else:
+        on, of = ys["lift_on"], ys["lift_off"]
+        floor = json.load(open(os.path.join(os.path.dirname(HERE), "style.json")))["grade"]["face_floor"]
+        fa, fo = float(np.median(on[170:310, 215:305])), float(np.median(of[170:310, 215:305]))
+        d = on - of
+        twin = float(np.median(d[60:460, 620:880]))             # what the frame-wide exposure did to the same dark
+        blk = float(on[H - 40:, :40].mean()), float(of[H - 40:, :40].mean())
+        ring = d[50:470, 70:450]                                # inside the dark figure, face box included
+        sm_ = ring[:420 // 10 * 10, :380 // 10 * 10].reshape(42, 10, 38, 10).mean((1, 3))    # 10 px blocks: 8-bit steps averaged out
+        step = max(float(np.abs(np.diff(sm_, axis=0)).max()), float(np.abs(np.diff(sm_, axis=1)).max())) / 10
+        corner = float(np.median(d[50:70, 70:90]))
+        check(fa >= floor and fa > fo + 6, f"local lift: a dark face ends over the floor of {floor}", f"{fo:.0f} without, {fa:.0f} with")
+        check(fa - fo > twin + 6 and abs(blk[0] - blk[1]) < 1.5 and blk[0] < 12 and corner < twin + 3,
+              "local lift: black and the dark away from the face stay put",
+              f"face +{fa - fo:.0f}, the same dark far away +{twin:.0f}, 150 px from the face +{corner:.0f}; black {blk[1]:.1f} -> {blk[0]:.1f}")
+        check(step < 1.2, "local lift: the window has no edge (no halo line)",
+              f"steepest fall of the lift across the dark around the face {step:.2f} levels a pixel (a lift of {fa - fo:.0f})")
+        lv = run([sys.executable, R, os.path.join(work, "lift_off.json"), e_["out"], "--levels"], text=True, env=env).stdout
+        check("clips[0]" in lv and "face" not in lv.split("clips[0]")[1].split("\n")[0], "levels: \"face\": false with \"faces\": false reads no face", lv[-200:])
+    # (b) "face": false switches the exposure off and nothing else: a listed face is still read, and warned about
+    e_ = {"out": os.path.join(work, "sil.mp4"), "look": "club", "looks": plain, "fps": FPS, "size": [W, H], "pregrade": False,
+          "clips": [{"src": srcA, "in": 0, "out": 0.6, "face": False, "faces": [fb]},
+                    {"burst": [{"src": srcA, "in": 0.1, "face": fb}, {"src": srcA, "in": 0.2}], "frames": 8},
+                    {"split": [{"src": srcA, "in": 0, "face": fb}, {"src": srcA, "in": 0}], "dur": 0.4},
+                    {"grid": [{"src": srcA, "in": 0}] * 4, "dur": 0.4}]}
+    p_, err = render(e_, "sil", work, env, flags=("--no-luts",))
+    if not p_:
+        check(False, "levels: film with burst, split and grid renders", err)
+    else:
+        r = run([sys.executable, R, p_, e_["out"], "--levels"], text=True, env=env)
+        lv = r.stdout + r.stderr
+        rows = [l.split()[0] for l in lv.split("\n") if l.strip().startswith("clips[")]
+        want = ["clips[0]", "clips[1].burst[0]", "clips[1].burst[1]", "clips[2].split[0]", "clips[2].split[1]"] + [f"clips[3].grid[{k}]" for k in range(4)]
+        check(rows == want, "levels: one row per clip, burst entry, split panel and grid cell", str(rows))
+        l0 = next((l for l in lv.split("\n") if l.strip().startswith("clips[0] ")), "")
+        check("other faces" in l0 and any("clips[0]" in l and "listed in \"faces\"" in l for l in lv.split("\n") if l.startswith("warning")),
+              "levels: a face on a clip marked \"face\": false is read and warned about, not lifted", l0.strip()[-80:])
+        check(f"clips[{2}].split[0]" in lv and "face" in next(l for l in lv.split("\n") if l.strip().startswith("clips[2].split[0]")),
+              "levels: the face of a split panel is read inside its panel", "")
+    # (c) black bars and wedges
+    g = np.full((540, 960), 120, np.float32) + np.linspace(-30, 30, 960)[None, :]
+    bar, wedge, vig, dark = g.copy(), g.copy(), g.copy(), g.copy()
+    bar[:, :14] = 2
+    yy, xx = np.mgrid[0:540, 0:960]
+    wedge[(xx < 30 - yy * 30 / 200)] = 3
+    vig *= np.clip(1.15 - 1.3 * (((xx - 480) / 480) ** 2 + ((yy - 270) / 270) ** 2), 0, 1)
+    dark[:, :200] = 4
+    dark[:, 200:260] = np.linspace(4, 110, 60)[None, :]
+    fb_, fw_ = pic.edge_scan(bar), pic.edge_scan(wedge)
+    check(any(x["kind"] == "bar" and x["side"] == "left" for x in fb_) and any(x["kind"] == "wedge" for x in fw_)
+          and not pic.edge_scan(g) and not pic.edge_scan(vig) and not pic.edge_scan(dark),
+          "edges: a black bar and a corner wedge are found; a clean frame, a vignette and a dark side with a soft border pass",
+          f"bar {[(x['kind'], x['side']) for x in fb_]}, wedge {[(x['kind'], x['side']) for x in fw_]}, clean {pic.edge_scan(g)}, "
+          f"vignette {pic.edge_scan(vig)}, dark side {pic.edge_scan(dark)}")
+    barf = np.full((H, W), 120, np.uint8)
+    barf[:, :20] = 2
+    srcB = os.path.join(work, "bar50.mov")
+    make_frames(srcB, [barf] * 40)
+    e_ = {"out": os.path.join(work, "bar.mp4"), "look": "none", "fps": FPS, "size": [W, H], "clips": [{"src": srcB, "in": 0, "out": 0.7}]}
+    p_, err = render(e_, "bar", work, env, flags=())
+    q_ = run([sys.executable, os.path.join(HERE, "qc.py"), e_["out"]], text=True).stdout if p_ else err
+    check(bool(p_) and "warning: edges: clips[0]" in LOG.get("bar", "") + err and any(l.startswith("NOTE  edges") and "bar" in l for l in q_.split("\n")),
+          "edges: render.py warns of a black bar in a clip and qc.py lists it with its times",
+          (LOG.get("bar", "")[-200:] + " | " + "".join(l for l in q_.split("\n") if "edges" in l))[-300:])
+    q_ = run([sys.executable, os.path.join(HERE, "qc.py"), os.path.join(work, "lift_on.mp4")], text=True).stdout
+    check(any(l.startswith("PASS  edges") for l in q_.split("\n")), "edges: qc.py passes a film without bars", "".join(l for l in q_.split("\n") if "edges" in l))
+    # (d) pre-grade: a matte black is measured and the look scaled down; a deep black is left alone; the override wins
+    rgbm = np.repeat(np.clip(rng.normal(90, 40, (3, 90, 160, 1)), 0, 255), 3, axis=3)
+    deep, matte = rgbm.copy(), rgbm * (229 / 255) + 26
+    sd_, sm_ = pic.pregrade_share(pic.pregrade_stats(deep)), pic.pregrade_share(pic.pregrade_stats(matte))
+    check(sd_[0] == 1.0 and sm_[0] <= pic.PREGRADE["keep_min"] + 0.01, "pre-grade: a black floor at 26 scales the look down, a deep black does not",
+          f"deep {sd_}, matte {sm_}")
+    outs = {}
+    for nm, pg in (("pg_auto", None), ("pg_off", False), ("pg_half", 0.5)):
+        e_ = {"out": os.path.join(work, nm + ".mp4"), "look": "club", "fps": FPS, "size": [W, H],
+              "clips": [dict({"src": src8b, "in": 0, "out": 0.6, "face": False}, **({} if pg is None else {"pregrade": pg}))]}
+        json.dump(e_, open(os.path.join(work, nm + ".json"), "w"))
+        outs[nm] = run([sys.executable, R, os.path.join(work, nm + ".json"), "--check", "--no-luts"], text=True, env=env)
+    t_ = {k: v.stdout + v.stderr for k, v in outs.items()}
+    check("pre-grade:" in t_["pg_auto"] and "already graded" in t_["pg_auto"] and "already graded" not in t_["pg_off"]
+          and "50%" in t_["pg_half"], "pre-grade: --check says what it decided; \"pregrade\": false and a share override it",
+          " | ".join(next((l for l in t_[k].split("\n") if "pre-grade" in l), "-")[:110] for k in t_))
+    # photos of one film that disagree: said at --check with the film-level answer; "pregrade": true gives one share
+    pgs = []
+    for nm, arr in (("pgdeep", deep[0]), ("pgmatte", matte[0])):
+        pth_ = os.path.join(work, nm + ".png")
+        run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "160x90", "-i", "-", "-vf", f"scale={W}:{H}:flags=neighbor", "-frames:v", "1", pth_],
+            input=np.clip(arr, 0, 255).astype(np.uint8).tobytes())
+        pgs.append(pth_)
+    outs = {}
+    for nm, pg in (("pgmix_auto", None), ("pgmix_true", True)):
+        e_ = dict({"out": os.path.join(work, nm + ".mp4"), "look": "club", "size": [W, H],
+                   "clips": [{"src": p_, "in": 0, "out": 1.0, "face": False} for p_ in pgs]}, **({} if pg is None else {"pregrade": pg}))
+        json.dump(e_, open(os.path.join(work, nm + ".json"), "w"))
+        v = run([sys.executable, R, os.path.join(work, nm + ".json"), "--check", "--no-luts"], text=True, env=env)
+        outs[nm] = v.stdout + v.stderr
+    check("the photos disagree: 1 of 2" in outs["pgmix_auto"] and "\"pregrade\": true on the film" in outs["pgmix_auto"]
+          and "disagree" not in outs["pgmix_true"] and outs["pgmix_true"].count("already graded (35%)") == 2,
+          "pre-grade: photos of one film that disagree are named at --check; \"pregrade\": true on the film gives every photo one share",
+          " | ".join(next((l for l in outs[k].split("\n") if "disagree" in l or "set:" in l), "-")[:120] for k in outs))
+    e_ = {"out": "x.mp4", "look": "club", "fps": FPS, "size": [W, H], "clips": [{"src": src8b, "in": 0, "out": 0.6, "pregrade": "yes"}]}
+    json.dump(e_, open(os.path.join(work, "pg_bad.json"), "w"))
+    r = run([sys.executable, R, os.path.join(work, "pg_bad.json"), "--check"], text=True, env=env)
+    check(r.returncode != 0 and "pregrade" in r.stderr, "pre-grade: a wrong \"pregrade\" value is refused", r.stderr[-150:])
+    # (e) a punch aims at the face and the subject together; an asked amount that cuts the subject is warned about
+    subj = [0.70, 0.60, 0.95, 0.98]
+    fcs = [0.10, 0.10, 0.30, 0.50]
+    res = {}
+    for nm, mv in (("sub_auto", {"type": "punch", "at": 0.3}), ("sub_big", {"type": "punch", "at": 0.3, "amount": 0.6})):
+        e_ = {"out": "x.mp4", "look": "none", "fps": PF, "size": [W, H],
+              "clips": [{"src": land, "in": 0, "out": 0.8, "face": fcs, "faces": False, "subject": subj, "move": mv}]}
+        json.dump(e_, open(os.path.join(work, nm + ".json"), "w"))
+        r = run([sys.executable, R, os.path.join(work, nm + ".json"), "--check"], text=True, env=env)
+        res[nm] = r.stdout + r.stderr
+    check('cuts the "subject" box' not in res["sub_auto"] and 'cuts the "subject" box' in res["sub_big"],
+          "photos: a punch stays wide enough for the \"subject\" box; an asked amount that cuts it is warned about",
+          next((l for l in res["sub_big"].split("\n") if "subject" in l), res["sub_big"][-200:])[:200])
+    # (f) split panels: the panel slides to hold a photo's face whole; faces too far apart for the panel are said
+    res = {}
+    for nm, fcs_ in (("cell_fit", [[0.04, 0.3, 0.16, 0.6]]), ("cell_wide", [[0.04, 0.3, 0.16, 0.6], [0.80, 0.3, 0.92, 0.6]])):
+        e_ = {"out": os.path.join(work, nm + ".mp4"), "look": "none", "fps": PF, "size": [W, H], "clips": [
+            {"split": [{"src": land, "in": 0, "face": fcs_[0], "faces": fcs_[1:] or False}, {"src": land, "in": 0, "keep": False},
+                       {"src": land, "in": 0, "keep": False}], "dur": 0.4, "bleed": True}]}
+        json.dump(e_, open(os.path.join(work, nm + ".json"), "w"))
+        r = run([sys.executable, R, os.path.join(work, nm + ".json"), "--check"], text=True, env=env)
+        res[nm] = r.stdout + r.stderr
+    check("warning: split:" not in res["cell_fit"] and "warning: split: clips[0].split[0]" in res["cell_wide"] and "With 2 panels" in res["cell_wide"],
+          "split: a panel slides to keep its photo's face whole; faces that cannot fit are warned about with the alternative",
+          next((l for l in res["cell_wide"].split("\n") if "split:" in l), res["cell_wide"][-200:])[:260])
+    # (g) tracks, series and spread
+    tr = pic.link_tracks([[([0.1 + 0.1 * k, 0.2, 0.2 + 0.1 * k, 0.4], 0.9)] for k in range(5)], [0.25 * k for k in range(5)])
+    b_ = pic.track_box(tr[0], 0.375) if tr else None
+    check(len(tr) == 1 and tr[0]["share"] == 1.0 and abs(b_[0] - 0.25) < 1e-6 and pic.match_track(tr, [0.1, 0.2, 0.2, 0.4]) is tr[0],
+          "faces: detections of a moving face are joined into one track and read between sightings", str(b_))
+    def pic_(col, shirt, fx):
+        im = np.zeros((120, 180, 3), np.uint8) + np.array(col, np.uint8)
+        x0 = int(fx * 180)
+        im[4:20, x0 - 4:x0 + 28] = (25, 22, 20)
+        im[20:50, x0:x0 + 24] = (150, 110, 90)
+        im[55:120, x0 - 14:x0 + 38] = shirt
+        return pic.photo_signature(im, [[x0 / 180, 20 / 120, (x0 + 24) / 180, 50 / 120]])
+    sg_ = [pic_((40, 90, 90), (200, 30, 30), 0.3), pic_((41, 91, 90), (200, 30, 30), 0.31), pic_((120, 60, 20), (30, 30, 200), 0.6),
+           pic_((20, 20, 60), (200, 30, 30), 0.7), pic_((90, 90, 90), (30, 200, 40), 0.2)]
+    ser, ppl = pic.find_series(sg_)
+    od, cl = pic.spread_order(list(range(5)), ser, ppl)
+    check([0, 1] in [sorted(s_) for s_ in ser] and any({0, 1, 3} <= set(p_) for p_ in ppl) and cl == 0
+          and all(not ({od[k], od[k + 1]} <= {0, 1, 3}) for k in range(4)),
+          "photos: the same frame again and the same person (by clothes) are grouped, and the spread keeps them apart",
+          f"series {ser}, people {ppl}, order {od}, clashes {cl}")
+
+    # ---- 16. encode, slow motion, end card, sound checks
+    part16(work, env, check, cnt, tex)
+
+    # ---- 17. the documents against the code
+    part17(check)
 
     if keep or fails:
         KEPT.append(1)

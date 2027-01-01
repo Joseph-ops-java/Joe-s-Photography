@@ -11,9 +11,11 @@ PHOTOS (.jpg .png .webp .tif .bmp) among the inputs are ranked on their own, int
 DIR/photos-01.jpg ... (20 a page, main face boxed): sharpness (edge strength over contrast, read at up to 3000 px;
 on the main face when it is 8% of the frame height or more), faces (count, size, brightness) and exposure. Each
 entry: {rank, src, size, orientation, score, sharp (1.0 = the set's median), luma, blown, faces, face, face_h,
-face_luma, focus, flags, series, clip}. flags: soft (under 0.6 of the median), black, blown, face-dark,
+face_luma, focus, flags, series, people, clip}. flags: soft (under 0.6 of the median), black, blown, face-dark,
 face-silhouette, portrait, near-duplicate (a neighbour in the shooting order shows the same frame and scores higher;
-"series" lists the run, which is a ready-made burst). "clip" is an edit-list clip to paste. Same caveat: unvalidated.
+"series" lists the run, which is a ready-made burst). "clip" is an edit-list clip to paste. photos.json also holds "people" (P1, P2...: photos that seem to
+show the same person, by clothes colour under a face: a hint, look first) and "spread" (a running order of the top
+picks in which neighbours share neither a series nor a person). Same caveat: unvalidated.
 
   --top N      how many moments to keep (default 40). Every clip is owed a share of them: half of its share of
                the scored footage, and at least its best moment (so the list can run past N on a big shoot)
@@ -60,6 +62,8 @@ except ImportError:
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import picture as pic                                      # photo signatures: the same person in neighbouring shots
 S = 640                                   # analysis frames are SxS, the picture letterboxed inside
 
 
@@ -399,7 +403,8 @@ def photos(srcs, outdir, faces, top):
                      "sharp_all": edge(y), "sharp_face": fsharp, "luma": float(y.mean()), "p2": float(np.percentile(y, 2)),
                      "p99": float(np.percentile(y, 99)), "blown": float((y >= 250).mean()), "faces": len(fs) if faces.sess is not None else None,
                      "face": main, "face_h": round(main[3] - main[1], 3) if main else (0.0 if faces.sess is not None else None),
-                     "face_luma": fluma, "_tn": (tn - tn.mean()) / (tn.std() + 1e-6), "_all": fs})
+                     "face_luma": fluma, "_tn": (tn - tn.mean()) / (tn.std() + 1e-6), "_all": fs,
+                     "_sig": pic.photo_signature(big[::6, ::6], [b for b in fs if b[3] - b[1] >= 0.06][:6])})
     if not rows:
         sys.exit("selects.py: no photo could be decoded")
     # a face shot is judged on its face: a sharp wall behind a soft face is a miss
@@ -445,7 +450,29 @@ def photos(srcs, outdir, faces, top):
                 if i != best:
                     rows[i]["flags"].append("near-duplicate")
                     rows[i]["score"] = round(rows[i]["score"] - 0.6, 2)
+    # the same person again: clothes of the same colour under a face (nobody changes clothes in one night). A hint,
+    # not recognition: two people in black hoodies are one "person" here, so look before trusting it
+    _, pgroups = pic.find_series([r["_sig"] for r in rows])
+    pgroups.sort(key=lambda g: -len(g))
+    for k, g in enumerate(pgroups, 1):
+        for i in g:
+            rows[i].setdefault("people", []).append(f"P{k}")
+    people = [{"id": f"P{k}", "photos": [os.path.basename(rows[i]["src"]) for i in g]} for k, g in enumerate(pgroups, 1)]
     rows.sort(key=lambda r: -r["score"])
+    # a running order for the picks in which neighbours share neither a series nor a person, best first where free
+    nt = min(len(rows), max(top, 1))
+    sg = {}
+    for i, r in enumerate(rows[:nt]):
+        for name in ([tuple(r["series"])] if r.get("series") else []):
+            sg.setdefault(name, []).append(i)
+    pg = {}
+    for i, r in enumerate(rows[:nt]):
+        for p_ in r.get("people", []):
+            pg.setdefault(p_, []).append(i)
+    order, clashes = pic.spread_order(list(range(nt)), list(sg.values()), list(pg.values()))
+    base_clash = sum(1 for a_, b_ in zip(range(nt), range(1, nt)) if set(rows[a_].get("people", [])) & set(rows[b_].get("people", []))
+                     or (rows[a_].get("series") and rows[a_].get("series") == rows[b_].get("series")))
+    spread = {"order": [os.path.basename(rows[i]["src"]) for i in order], "clashes_left": clashes, "clashes_by_rank": base_clash}
     for k, r in enumerate(rows, 1):
         r["rank"] = k
         r["focus"] = round((r["face"][0] + r["face"][2]) / 2, 3) if r["face"] else None
@@ -455,7 +482,7 @@ def photos(srcs, outdir, faces, top):
         if r["face"] and "face-silhouette" not in r["flags"] and r["face_h"] >= 0.12:
             clip["face"] = r["face"]
         r["clip"] = clip
-        for k_ in ("_tn", "_all", "sharp_all", "sharp_face", "p2", "p99"):
+        for k_ in ("_tn", "_all", "_sig", "sharp_all", "sharp_face", "p2", "p99"):
             r.pop(k_)
     keep = rows[:max(top, 1)] if len(rows) > top else rows
     # contact sheets: 20 a page, rank and name on each tile, the main face boxed
@@ -503,13 +530,24 @@ def photos(srcs, outdir, faces, top):
              "\"series\" is a run of near-identical frames: use its best one, or all of them as a burst."]
     if faces.sess is None:
         notes.insert(0, f"NO FACES: {faces.why}. Ranking uses sharpness and exposure only; pick faces by eye.")
-    json.dump({"photos": rows, "sheets": pages, "notes": notes, "faces_model": bool(faces.sess is not None)},
+    notes.append("\"people\" groups photos that seem to show the same person (same clothes colour under a face: a hint, "
+                 "not recognition; people dressed alike fall into one group). \"spread\" is a running order of the picks "
+                 "in which neighbours share neither a series nor a person where that can be avoided: start the edit "
+                 "list from it, then move shots for the story.")
+    json.dump({"photos": rows, "people": people, "spread": spread, "sheets": pages, "notes": notes, "faces_model": bool(faces.sess is not None)},
               open(os.path.join(outdir, "photos.json"), "w"), indent=1)
     print(f"{len(rows)} photo(s) ranked -> {outdir}/photos.json")
     for r in keep:
         print(f"  #{r['rank']:<3d} {os.path.basename(r['src'])[:28]:28s} score {r['score']:5.2f}  sharp {r['sharp']:.2f} luma {r['luma']:.0f}"
               + (f"  faces {r['faces']} h {r['face_h']:.2f} luma {r['face_luma']:.0f}" if r["faces"] else "  no face" if r["faces"] == 0 else "")
+              + ("  " + "+".join(r["people"]) if r.get("people") else "")
               + ("  [" + ", ".join(r["flags"]) + "]" if r["flags"] else ""))
+    if people:
+        print("same person, by clothes colour (a hint, not recognition; look before trusting it):")
+        for p_ in people[:12]:
+            print(f"  {p_['id']:4s} {len(p_['photos'])} photos: " + " ".join(p_["photos"][:14]) + (" ..." if len(p_["photos"]) > 14 else ""))
+        print(f"suggested spread of the top {nt} (neighbours share no series and no person; {clashes} clash(es) left, "
+              f"{base_clash} in rank order): " + " ".join(spread["order"]))
     for p_ in pages:
         print("sheet: " + p_)
     for n_ in notes:

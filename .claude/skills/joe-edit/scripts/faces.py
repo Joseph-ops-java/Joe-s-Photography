@@ -15,7 +15,10 @@ and the frame's black, and a flag:
 A silhouette or small box is printed but never added to the edit list: the detector is often wrong there (a box
 in a dark corner, a passer-by behind dancing feet), and a wrong box exposes the whole clip for the wrong thing.
 Look at the frame: paste the printed box if it is the person the shot is about, otherwise set "face": false on
-the clip, which means "looked at, no face to expose for" (this script and render.py --check then leave it alone).
+the clip, which means "looked at, no face to expose for". That switches the exposure for a face off and nothing
+else: such clips are still read here, and a face found in one is printed (never written), because a person in
+silhouette that the shot is about would otherwise be invisible to every check. render.py's levels table reads
+them too.
 
   --write FILE  write the edit list with the trusted boxes added (never overwrites the input unless you name it)
   --all         also re-check clips that already have a box, and report where the detector disagrees
@@ -176,11 +179,19 @@ def main():
                 if isinstance(s, dict) and "src" in s and "in" in s:
                     todo.append((f"clips[{i}].{kind}[{j}]", s, float(s["in"]),
                                  float(s["in"]) + float(c.get("dur", 1)) * float(s.get("speed", 1))))
-    added = n_dark = n_off = n_look = 0
+    added = n_dark = n_off = n_look = n_seen = 0
     for where, c, t0, t1 in todo:
         had = c.get("face")
-        if had is False:                                    # looked at by the editor: no face to expose for
-            n_off += 1
+        if had is False:                                    # looked at by the editor: no face to expose for. Still
+            n_off += 1                                      # read, so a person in silhouette is not invisible
+            src = path(c["src"])
+            hit = find(det, src, t0, t1) if os.path.exists(src) else None
+            if hit and not hit["small"]:
+                n_seen += 1
+                print(f"{where} {os.path.basename(src)} {t0:.2f}-{t1:.2f}: marked \"face\": false, but a face is found at "
+                      f"{json.dumps(hit['face'])}  luma {hit['luma']} black {hit['black']}"
+                      + (f"  [{hit['flag']}]" if hit["flag"] else "") + "  NOT ADDED: \"face\": false only switches the "
+                      "exposure for a face off. If the shot is about this person, give it the box")
             continue
         if had and "--all" not in a:
             continue
@@ -209,7 +220,8 @@ def main():
         print(line)
     print(f"{added} box(es) found for clips without one" + (f"; {n_dark} dark or silhouette face(s): read the flags" if n_dark else "")
           + (f"; {n_look} silhouette or small box(es) left out: look yourself" if n_look else "")
-          + (f"; {n_off} clip(s) marked \"face\": false skipped" if n_off else ""))
+          + (f"; {n_off} clip(s) marked \"face\": false left as they are" + (f", {n_seen} of them with a face in "
+             "the frame (listed above)" if n_seen else "") if n_off else ""))
     if out:
         json.dump(edl, open(out, "w"), indent=1)
         print(f"wrote {out}")

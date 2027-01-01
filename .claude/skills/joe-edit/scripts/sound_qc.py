@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""sound_qc.py <film.mp4|wav> [--edl edl.json] [--sections s.json] [--drop T] [--json out.json] : what a listener
+would catch, measured, because nobody here can listen. One line per check: PASS / WARN / FAIL / NOTE; exit 1 on a
+FAIL, 0 otherwise. Run it on every deliverable after qc.py (qc.py covers loudness, true peak, packet gaps, sync).
+
+Reads the sound of the ENCODED file. With --edl it also knows where the cuts, the hole (music "mute"), the
+effects and the spoken clips are, and rebuilds the mix's stems (music, speech, effects) with the renderer's own
+code, so it can say whether an effect is heard over the music and how far a voice stands above it.
+--sections (scripts/sections.py --json) gives the drop time; --drop T sets it by hand (timeline seconds).
+
+  clipping   runs of 3 or more samples at full scale (FAIL), and the sample peak
+  dc         a constant offset in either channel (over 0.3% of full scale: a thump at every start and stop)
+  mono       what is lost when a phone or a club system sums left and right: fold-down loss in dB and the
+             left/right correlation, overall and for the worst second
+  start      the first 30 ms rise from silence (a file that starts at full level clicks)
+  opening    sound above 500 Hz in the first 3 s (a phone speaker plays little below that): its level, and how
+             far under the film's loudest 3 s it sits. A muffled or bass-only opening is silence on a phone
+  clicks     isolated spikes of high-frequency energy 1-2 ms long with nothing before or after them (a drum hit
+             rings on; an edit click does not). With --edl every sound edit point is tested too: the edges of
+             the hole, where a spoken clip starts and stops, where an effect starts, the first and last sample
+  hole       (--edl, per "mute" span) is the gap really silent (its first 30 and last 45 ms are left out: the
+             codec smears the sound either side into it); does a note start in the 80 ms before it
+             (it would be heard as a chopped blip: the line says where to start the mute instead); and where
+             the music's hit lands against the hole's end. The renderer ends a mute early when the hit starts
+             just before the black ends: the line then says by how much
+  gaps       silences of 80 ms or more inside the film: each one a hole from the edit list, or unplanned (WARN)
+  drop       loudness of the 2 s after the drop against the 2 s before, full range and above 500 Hz. Under 4 dB
+             in both the drop does not jump (WARN); a jump in the bass only is a NOTE (it will not land on a
+             phone speaker)
+  effects    (--edl) each effect against the music under it, in the effect's own strongest band and above
+             500 Hz: over -6 dB it is heard, under -15 dB it is masked (WARN: raise its gain or drop it)
+  speech     (--edl, clips with "nat" of 0.5 or more) the voice against the music in the speech band
+             (300-3400 Hz): 10 dB or more is clear, under 6 dB it fights the music (WARN). A line that is part
+             of the music file itself cannot be separated: NOTE
+  ending     how the film stops: the level of the last 60 ms against a second earlier. Still loud = cut dead
+             (WARN, unless the edit asks for a loop with "fade_out": 0)
+
+Limits, stated plainly: these are measurements, not ears. They do not judge whether the music suits the film,
+whether an effect sounds cheap, or whether a word is understood. "clicks" finds spikes, and a very short real
+sound (a rimshot, a vinyl crackle in the track) can look like one: the line gives times to check.
+Needs ffmpeg and python3 with numpy."""
+import json, os, shutil, subprocess, sys
+try:
+    import numpy as np
+except ImportError:
+    sys.exit("sound_qc.py: needs numpy (python3 -m pip install numpy)")
+
+SR = 48000
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def db(v):
+    return 20 * np.log10(max(float(v), 1e-9))
+
+
+def rms(a):
+    return float(np.sqrt(np.mean(np.square(a, dtype=np.float64)))) if len(a) else 0.0
+
+
+def decode(path):
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", path, "-vn", "-f", "f32le", "-ar", str(SR),
+                        "-ac", "2", "-"], capture_output=True)
+    if r.returncode or not r.stdout:
+        sys.exit(f"sound_qc.py: no sound could be read from {path}: {r.stderr.decode('utf-8', 'replace')[-200:].strip()}")
+    return np.frombuffer(r.stdout, np.float32).reshape(-1, 2).copy()
+
+
+def band(x, lo=None, hi=None):
+    """x (mono or stereo) kept between lo and hi Hz: FFT mask with half-octave raised-cosine edges (no hard
+    brick wall, so little ringing)."""
+    n = len(x)
+    if n < 16:
+        return x.copy()
+    X = np.fft.rfft(x, axis=0)
+    f = np.fft.rfftfreq(n, 1 / SR)
+    g = np.ones(len(f))
+    with np.errstate(divide="ignore"):
+        lf = np.log2(np.maximum(f, 1e-6))
+    if lo:
+        g *= np.clip((lf - np.log2(lo)) / 0.5 + 0.5, 0, 1)
+    if hi:
+        g *= np.clip((np.log2(hi) - lf) / 0.5 + 0.5, 0, 1)
+    g = np.sin(g * np.pi / 2) ** 2
+    return np.fft.irfft(X * (g[:, None] if x.ndim == 2 else g), n=n, axis=0).astype(np.float32)
+
+
+def env(x, win, hop):
+    """RMS envelope of mono x: windows of `win` samples every `hop`."""
+    n = (len(x) - win) // hop + 1
+    if n <= 0:
+        return np.zeros(0)
+    c = np.concatenate([[0.0], np.cumsum(np.square(x, dtype=np.float64))])
+    i = np.arange(n) * hop
+    return np.sqrt(np.maximum(c[i + win] - c[i], 0) / win)
+
+
+def loud_ref(x, sec=3.0):
+    """RMS of the loudest `sec` seconds (stereo mean)."""
+    e = env(x.mean(1) if x.ndim == 2 else x, int(sec * SR), SR // 10)
+    return float(e.max()) if len(e) else rms(x)
+
+
+def spikes(m, thresh_db=22.0, floor=2e-4):
+    """Isolated high-frequency spikes in mono m: 1 ms windows of the second difference whose energy stands
+    thresh_db over the 30 ms before AND over the 4-30 ms after. Returns [(time, dB over, level)]."""
+    d2 = np.diff(m, 2)
+    hop = SR // 1000
+    e = env(d2, hop, hop)
+    if len(e) < 80:
+        return []
+    out = []
+    le = 20 * np.log10(np.maximum(e, 1e-9))
+    cand = np.where(e > floor)[0]
+    cand = cand[(cand >= 31) & (cand < len(e) - 31)]
+    if not len(cand):
+        return []
+    # a candidate must be the local maximum of +-3 ms
+    for i in cand:
+        if le[i] < le[i - 3:i + 4].max():
+            continue
+        pre = np.median(le[i - 31:i - 2])
+        post = np.median(le[i + 4:i + 31])
+        near = max(le[i - 2], le[i + 2])                   # a click is over in 2 ms; a hit is not
+        over = le[i] - max(pre, post)
+        if over >= thresh_db and le[i] - near >= 8:
+            out.append(((i + 0.5) * hop / SR, float(over), float(le[i])))
+    return out
+
+
+def edge_click(m, t, side):
+    """High-frequency energy in the 4 ms around an edit point against the loudest 4 ms of the music beside it
+    (the 60 ms before a point where sound stops, the 60 ms after one where it starts). Over +6 dB = a click."""
+    d2 = np.diff(m, 2)
+    w = int(0.004 * SR)
+    i = int(t * SR)
+    a, b = max(i - w // 2, 0), min(i + w // 2, len(d2))
+    if b - a < w // 2:
+        return None
+    here = rms(d2[a:b])
+    lo, hi = (max(i - int(0.064 * SR), 0), max(i - w, 0)) if side == "stop" else (min(i + w, len(d2)), min(i + int(0.064 * SR), len(d2)))
+    if hi - lo < w:
+        return None
+    e = env(d2[lo:hi], w, w // 2)
+    ref = float(e.max()) if len(e) else 0.0
+    if here < 3e-4:
+        return -99.0
+    return db(here) - db(max(ref, 1e-6))
+
+
+def onsets(m, t0, t1):
+    """Times in [t0, t1] where the level jumps 6 dB or more over the 30 ms before it (10 ms windows, 2.5 ms steps)."""
+    a, b = max(int((t0 - 0.05) * SR), 0), min(int((t1 + 0.02) * SR), len(m))
+    win, hop = int(0.010 * SR), int(0.0025 * SR)
+    e = env(m[a:b], win, hop)
+    if len(e) < 20:
+        return []
+    le = 20 * np.log10(np.maximum(e, 1e-7))
+    out = []
+    for i in range(12, len(e)):
+        before = np.mean(le[i - 12:i - 3])
+        if le[i] - before >= 6 and le[i] > -50 and le[i] >= le[max(i - 2, 0):i + 3].max():
+            t = (a + i * hop) / SR + win / SR * 0.5 - 0.005
+            if t0 <= t <= t1 and (not out or t - out[-1][0] > 0.02):
+                out.append((t, float(le[i] - before)))
+    return out
+
+
+def silences(x, min_s=0.08, thr_db=-60.0):
+    m = np.abs(x).max(1)
+    hop = SR // 200
+    n = len(m) // hop
+    if not n:
+        return []
+    pk = m[:n * hop].reshape(n, hop).max(1)
+    q = pk < 10 ** (thr_db / 20)
+    out, i = [], 0
+    while i < n:
+        if q[i]:
+            j = i
+            while j < n and q[j]:
+                j += 1
+            if (j - i) * hop / SR >= min_s:
+                out.append((i * hop / SR, j * hop / SR))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def stems_from_edl(edl_path):
+    """Timeline facts and the mix's stems, from the renderer's own code."""
+    sys.path.insert(0, HERE)
+    import render as R
+    edl = json.load(open(edl_path))
+    r = R.Render(edl, edl_path, draft=False, keep=False, cache=False)
+    r.validate()
+    r.choose_format()
+    r.build_timeline()
+    r.tmp = r.make_tmp()
+    try:
+        r.build_audio()
+    finally:
+        shutil.rmtree(r.tmp, ignore_errors=True)
+    fps = r.fpsf
+    info = {"total": r.total, "fps": fps, "cuts": [it["f0"] / fps for it in r.items][1:], "mute": [list(map(float, s)) for s in (edl.get("music") or {}).get("mute", [])],
+            "music": edl.get("music") or {}, "sfx": [(os.path.basename(s), at, y) for s, at, y in r.stems["sfx_each"]],
+            "speech": [], "nat": [], "card": None, "loop": float((edl.get("music") or {}).get("fade_out", 0.6)) == 0,
+            "guide": bool((edl.get("music") or {}).get("guide")), "mute_eff": r.stems.get("mute_eff", [])}
+    for it in r.items:
+        c = it["c"]
+        if it["kind"] == "clip" and float(c.get("nat", 0) or 0) > 0:
+            a = it["f0"] / fps - float(c.get("a_lead", 0))
+            b = (it["f0"] + it["nf"]) / fps + float(c.get("a_tail", 0))
+            (info["speech"] if float(c["nat"]) >= 0.5 else info["nat"]).append((max(a, 0), min(b, r.total), it["idx"]))
+        if it["kind"] == "black" and c.get("signoff"):
+            info["card"] = it["f0"] / fps
+        if it["kind"] == "clip" and str(c.get("why", "")).lower().startswith("endcard") and it is r.items[-1]:
+            info["card"] = it["f0"] / fps
+    g = 10 ** (float(r.stems.get("gain_db", 0.0)) / 20)
+    st = {k: (v * g if isinstance(v, np.ndarray) else v) for k, v in r.stems.items() if k != "sfx_each"}
+    info["sfx"] = [(n, at, y * g) for n, at, y in info["sfx"]]
+    return info, st
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or "-h" in a or "--help" in a:
+        print(__doc__)
+        return 0
+    if not shutil.which("ffmpeg"):
+        sys.exit("sound_qc.py: ffmpeg not found on PATH")
+    opt, pos, k = {}, [], 0
+    while k < len(a):
+        if a[k] in ("--edl", "--sections", "--drop", "--json"):
+            if k + 1 >= len(a):
+                sys.exit(__doc__.split("\n\n")[0])
+            opt[a[k]] = a[k + 1]
+            k += 2
+        elif a[k].startswith("--"):
+            sys.exit(f"sound_qc.py: unknown option {a[k]}\n" + __doc__.split("\n\n")[0])
+        else:
+            pos.append(a[k])
+            k += 1
+    if len(pos) != 1:
+        sys.exit(__doc__.split("\n\n")[0])
+    film = pos[0]
+    if not os.path.exists(film):
+        sys.exit(f"sound_qc.py: not found: {film}")
+    x = decode(film)
+    N = len(x)
+    dur = N / SR
+    m = x.mean(1)
+    res, fails, data = [], 0, {"file": film, "dur": round(dur, 3)}
+
+    def say(ok, name, text, **kv):
+        nonlocal fails
+        fails += ok is False
+        tag = "PASS" if ok is True else "FAIL" if ok is False else ok          # ok may be "WARN" or "NOTE"
+        res.append(f"{tag}  {name:9s} {text}")
+        data.setdefault("checks", []).append(dict(check=name, result=tag, text=text, **kv))
+
+    info, st = None, None
+    if "--edl" in opt:
+        try:
+            info, st = stems_from_edl(opt["--edl"])
+        except SystemExit:
+            raise
+        except Exception as ex:                             # the film is still checked without the edit list
+            say("NOTE", "edit list", f"could not be read ({type(ex).__name__}: {ex}); checks that need it are skipped")
+            info = None
+    peak = float(np.abs(x).max()) if N else 0.0
+    if peak < 1e-4:
+        say("NOTE", "sound", "the file is silent: nothing to check (a picture lock cut to a guide track?)")
+        print(f"{film}  {dur:.2f} s")
+        print("\n".join(res))
+        return 0
+    loud = loud_ref(x)
+    hi = band(x, lo=500)
+    loud_hi = loud_ref(hi)
+
+    # ---- clipping
+    full = (np.abs(x) >= 0.999).any(1)
+    runs, i = 0, 0
+    idx = np.where(full)[0]
+    if len(idx):
+        brk = np.where(np.diff(idx) > 1)[0]
+        starts = np.concatenate([[0], brk + 1])
+        ends = np.concatenate([brk, [len(idx) - 1]])
+        runs = int(((ends - starts + 1) >= 3).sum())
+        first = idx[starts[np.argmax((ends - starts + 1) >= 3)]] / SR if runs else None
+    say(runs == 0, "clipping", f"sample peak {db(peak):.1f} dBFS, " + (f"{runs} run(s) of 3+ samples at full scale, first at {first:.2f} s"
+                                                                       if runs else "no run of samples at full scale"), runs=runs)
+    # ---- dc
+    dc = x.mean(0)
+    say(True if np.abs(dc).max() < 0.003 else "WARN", "dc", f"offset L {dc[0] * 100:+.2f}% R {dc[1] * 100:+.2f}% of full scale"
+        + ("" if np.abs(dc).max() < 0.003 else ": a constant offset thumps at every start and stop; high-pass the source"))
+    # ---- mono
+    L, Rr = x[:, 0].astype(np.float64), x[:, 1].astype(np.float64)
+    pw = np.sqrt((np.mean(L * L) + np.mean(Rr * Rr)) / 2)
+    fold = db(rms((L + Rr) / 2)) - db(pw)
+    corr = float(np.mean(L * Rr) / max(np.sqrt(np.mean(L * L) * np.mean(Rr * Rr)), 1e-12))
+    w = SR
+    worst, worst_t = 1.0, 0.0
+    for s0 in range(0, N - w + 1, w // 2):
+        l_, r_ = L[s0:s0 + w], Rr[s0:s0 + w]
+        p = np.sqrt(np.mean(l_ * l_) * np.mean(r_ * r_))
+        if p > (loud * 0.05) ** 2:
+            c = float(np.mean(l_ * r_) / p)
+            if c < worst:
+                worst, worst_t = c, s0 / SR
+    ok = True if fold > -4.5 and worst > -0.3 else "WARN"
+    say(ok, "mono", f"summed to mono the film loses {-fold:.1f} dB (0 = identical channels, 3 = unrelated, more = out of phase); "
+        f"left/right correlation {corr:+.2f}, worst second {worst:+.2f} at {worst_t:.1f} s"
+        + ("" if ok is True else ": part of the sound cancels on a phone speaker or a mono club system"), fold_db=round(fold, 2), corr=round(corr, 3))
+    # ---- start
+    first_ms = float(np.abs(x[:48]).max())
+    say(True if first_ms < max(0.02, 0.1 * peak) else "WARN", "start", f"first millisecond peaks at {db(first_ms):.0f} dBFS"
+        + ("" if first_ms < max(0.02, 0.1 * peak) else ": the film starts at level, which clicks; it needs a short fade-in"))
+    # ---- opening on a phone speaker
+    n3 = min(int(3 * SR), N)
+    op = rms(hi[:n3])
+    rel = db(op) - db(loud_hi)
+    full_rel = db(rms(x[:n3])) - db(loud)
+    ok = True if db(op) > -45 and rel > -25 else "WARN"
+    say(ok, "opening", f"first {n3 / SR:.0f} s above 500 Hz: {db(op):.0f} dBFS, {-rel:.0f} dB under the film's loudest 3 s in that band "
+        f"(full range: {-full_rel:.0f} dB under)"
+        + ("" if ok is True else ". On a phone speaker the opening is close to silent: raise \"filter_hz\", let venue sound or a "
+           "spoken line carry it, or start the music unfiltered"), hi_dbfs=round(db(op), 1), rel_db=round(rel, 1))
+    # ---- clicks
+    sp = spikes(m)
+    sp = [s for s in sp if s[2] > db(loud) - 45]
+    pts = []
+    if info:
+        for a_, b_ in info["mute"]:
+            pts += [(a_, "stop", f"hole start {a_:.2f} s"), (b_, "start", f"hole end {b_:.2f} s")]
+        for a_, b_, ci in info["speech"] + info["nat"]:
+            pts += [(a_, "start", f"clips[{ci}] sound in {a_:.2f} s"), (b_, "stop", f"clips[{ci}] sound out {b_:.2f} s")]
+    bad = []
+    for t, side, label in pts:
+        if 0.07 < t < dur - 0.07:
+            v = edge_click(m, t, side)
+            if v is not None and v > 6:
+                bad.append(f"{label} (+{v:.0f} dB)")
+    if bad or sp:
+        txt = []
+        if bad:
+            txt.append("at edit points: " + ", ".join(bad[:6]))
+        if sp:
+            txt.append(f"{len(sp)} isolated spike(s) at " + ", ".join(f"{t:.3f} s (+{o:.0f} dB)" for t, o, _ in sp[:8])
+                       + (" ..." if len(sp) > 8 else ""))
+        say("WARN", "clicks", "; ".join(txt) + ". Listen at those times; a spike in the middle of a shot may be part of the track",
+            spikes=[round(t, 4) for t, _, _ in sp], edges=bad)
+    else:
+        say(True, "clicks", f"no isolated high-frequency spike" + (f"; {len(pts)} sound edit point(s) clean" if pts else
+                                                                   " (give --edl to test the edit points themselves)"))
+    # ---- hole
+    if info and info["mute"]:
+        mu = st.get("music_unmuted") if st else None
+        mm = mu.mean(1) if mu is not None else None
+        for a_, b_ in info["mute"]:
+            # the renderer ends a mute early when the music's own hit starts just before the hole's last frame
+            b_e = next((be for aa, be in info.get("mute_eff", []) if abs(aa - a_) < 1e-6), b_)
+            early = b_e < b_ - 0.001
+            # the codec smears sound across its 43 ms block: the last of the music into the start of the silence and
+            # a loud hit back into its end. Both are left out, so a hole under about 0.1 s cannot be judged
+            i0, i1 = int((a_ + 0.03) * SR), int((b_e - 0.045) * SR)
+            inside = float(np.abs(x[i0:i1]).max()) if i1 > i0 else 0.0
+            bits, ok = [f"{(b_e - a_) * 1000:.0f} ms of silence, " + ("nothing at all inside" if inside < 1e-6 else f"loudest sample inside {db(inside):.0f} dBFS")], True
+            if early:
+                bits.append(f"the renderer ended the mute {1000 * (b_ - b_e):.0f} ms before the black ends, so the music's hit is whole")
+            if inside > 10 ** (-50 / 20):
+                ok = "WARN"
+                bits.append("NOT silent (an effect, a spoken clip or venue sound runs through it)")
+            if mm is not None:
+                on = [o for o in onsets(mm, a_ - 0.08, a_ - 0.006)]
+                if on:
+                    t_on = on[-1][0]
+                    ok = "WARN"
+                    bits.append(f"a note starts {1000 * (a_ - t_on):.0f} ms before the hole and is chopped (a blip): start the mute at "
+                                f"{t_on - 0.012:.3f} s, just before that note, or leave it whole")
+                else:
+                    pre = db(rms(mm[max(int((a_ - 0.03) * SR), 0):int(a_ * SR)])) - db(loud)
+                    bits.append(f"no new note in the 80 ms before it (music there {pre:+.0f} dB against the film's loudest)")
+                on2 = [] if early else onsets(mm, b_ - 0.06, b_ + 0.06)
+                if on2:
+                    big = max(on2, key=lambda o: o[1])
+                    off = (big[0] - b_) * 1000
+                    if -45 <= off < -4:
+                        ok = "WARN"
+                        bits.append(f"the first hit of the music sits {-off:.0f} ms BEFORE the hole ends: its attack is muted. End the "
+                                    f"mute at {big[0] - 0.006:.3f} s (and the black on that frame)")
+                    else:
+                        bits.append(f"the music's hit lands {off:+.0f} ms from the hole's end")
+            say(ok, "hole", f"{a_:.2f}-{b_:.2f} s: " + "; ".join(bits), span=[a_, b_])
+    # ---- gaps
+    sil = [(s0, s1) for s0, s1 in silences(x) if s0 > 0.05 and s1 < dur - 0.05]
+    planned = info["mute"] if info else []
+    unpl = [(s0, s1) for s0, s1 in sil if not any(s0 >= a_ - 0.03 and s1 <= b_ + 0.03 for a_, b_ in planned)]
+    if info and info.get("guide"):
+        say("NOTE", "gaps", f"{len(sil)} silence(s): guide track left out, a picture lock")
+    elif unpl:
+        say("WARN" if info else "NOTE", "gaps", f"{len(unpl)} silence(s) of 80 ms or more"
+            + (" that no \"mute\" asks for" if info else "") + ": "
+            + ", ".join(f"{s0:.2f}-{s1:.2f} s" for s0, s1 in unpl[:6]) + (" ..." if len(unpl) > 6 else "")
+            + ("" if info else " (a hole before the drop is meant; give --edl to tell them apart)"), gaps=unpl)
+    else:
+        say(True, "gaps", "no silence inside the film" + (f" besides the {len(sil)} planned hole(s)" if sil else ""))
+    # ---- drop
+    drop, how = None, ""
+    if "--drop" in opt:
+        drop, how = float(opt["--drop"]), "given"
+    if drop is None and "--sections" in opt and info and info["music"]:
+        try:
+            sj = json.load(open(opt["--sections"]))
+            off = float(info["music"].get("at", 0)) - float(info["music"].get("start", 0))
+            ds = [float(d) + off for d in sj.get("drops", []) if 0.5 < float(d) + off < dur - 0.5]
+            if ds:
+                drop, how = ds[0], "sections.py"
+        except (OSError, ValueError):
+            pass
+    if drop is None and info and info["mute"]:
+        drop, how = info["mute"][0][1], "end of the hole"
+    if drop is None:
+        e1 = env(m, SR, SR // 20)                          # the largest step up between one second and the next
+        if len(e1) > 45:
+            le = 20 * np.log10(np.maximum(e1, 1e-7))
+            step = le[20:] - le[:-20]
+            k_ = int(np.argmax(step))
+            drop, how = (k_ + 20) / 20.0, "largest step up in level"
+    if drop is not None and 0.6 < drop < dur - 0.6:
+        def lv(sig, t0, t1):
+            return db(rms(sig[max(int(t0 * SR), 0):min(int(t1 * SR), N)]))
+        t0 = max(drop - 2.5, 0)
+        c_full = lv(x, drop, drop + 2) - lv(x, t0, drop - 0.5)
+        c_hi = lv(hi, drop, drop + 2) - lv(hi, t0, drop - 0.5)
+        if max(c_full, c_hi) < 4:
+            ok, tail = "WARN", (": the drop barely jumps. Hold the setup quieter (\"filter_until\" up to the drop, venue sound "
+                                "only, or a spoken line)")
+        elif c_hi < 4:                                     # a jump in the bass only: a phone speaker plays little under 500 Hz
+            ok, tail = "NOTE", (": the jump is in the bass. On a phone speaker, which plays little under 500 Hz, the drop "
+                                "rises only that much: it will land on headphones and hardly at all on a phone")
+        elif c_full < 6 and c_hi < 6:
+            ok, tail = "NOTE", ": a small jump"
+        else:
+            ok, tail = True, ""
+        say(ok, "drop", f"at {drop:.2f} s ({how}): the 2 s after are {c_full:+.1f} dB against the 2 s before, {c_hi:+.1f} dB above 500 Hz"
+            + tail, full_db=round(c_full, 1), hi_db=round(c_hi, 1), at=drop)
+    else:
+        say("NOTE", "drop", "no drop time known (give --sections or --drop T)")
+    # ---- effects against the music
+    if info and info["sfx"] and st is not None and st.get("music") is not None:
+        mus = st["music"]
+        edges = [(40, 120), (120, 350), (350, 1000), (1000, 3000), (3000, 9000)]
+        for name, at, y in info["sfx"]:
+            a0 = int(round(at * SR))
+            n = min(len(y), N - a0)
+            if n < 256:
+                continue
+            ym = y[:n].mean(1)
+            e_ = env(ym, 480, 240)
+            if not len(e_) or e_.max() <= 0:
+                continue
+            act = np.where(e_ > e_.max() * 10 ** (-20 / 20))[0]
+            s0, s1 = act[0] * 240, min(act[-1] * 240 + 480, n)
+            seg_s, seg_m = y[s0:s1].mean(1), mus[a0 + s0:a0 + s1].mean(1)
+            if len(seg_m) < len(seg_s):
+                seg_s = seg_s[:len(seg_m)]
+            if rms(seg_m) < 1e-5:
+                say(True, "effects", f"{name} at {at:.2f} s: nothing under it, heard", sfx=name, at=at)
+                continue
+            best, bestb, hi_r = -99.0, None, -99.0
+            for lo_, hi_ in edges:
+                rs, rm = rms(band(seg_s, lo_, hi_)), rms(band(seg_m, lo_, hi_))
+                if rs < rms(seg_s) * 0.1:
+                    continue
+                r_ = db(rs) - db(max(rm, 1e-7))
+                if r_ > best:
+                    best, bestb = r_, (lo_, hi_)
+            hi_r = db(rms(band(seg_s, 500))) - db(max(rms(band(seg_m, 500)), 1e-7))
+            ok = True if best >= -6 else ("WARN" if best < -15 else "NOTE")
+            say(ok, "effects", f"{name} at {at:.2f} s: {best:+.0f} dB against the music in its strongest band "
+                f"({bestb[0]}-{bestb[1]} Hz), {hi_r:+.0f} dB above 500 Hz"
+                + (": masked, nobody hears it. Raise its gain or cut it" if ok == "WARN" else
+                   ": under the music, felt more than heard" if ok == "NOTE" else "")
+                + (" (on a phone speaker it is masked)" if ok is True and hi_r < -12 else ""), sfx=name, at=at, best_db=round(best, 1), hi_db=round(hi_r, 1))
+    # ---- speech against the music
+    if info and info["speech"] and st is not None:
+        for a_, b_, ci in info["speech"]:
+            i0, i1 = int(a_ * SR), int(b_ * SR)
+            sp_ = band(st["speech"][i0:i1].mean(1), 300, 3400)
+            mu_ = band((st["music"][i0:i1] + st["sfx"][i0:i1]).mean(1), 300, 3400) if st.get("music") is not None else np.zeros(1)
+            e_s = env(sp_, 4800, 2400)
+            if not len(e_s) or e_s.max() < 1e-5:
+                say("WARN", "speech", f"clips[{ci}] {a_:.2f}-{b_:.2f} s: marked as speech (\"nat\" 0.5 or more) but nothing sounds in the speech band")
+                continue
+            act = e_s > e_s.max() * 0.25                   # while someone is talking, not in the pauses
+            e_m = env(mu_, 4800, 2400)[:len(e_s)]
+            if len(e_m) < len(e_s):
+                e_m = np.pad(e_m, (0, len(e_s) - len(e_m)))
+            s_l, m_l = float(np.sqrt(np.mean(e_s[act] ** 2))), float(np.sqrt(np.mean(e_m[act] ** 2)))
+            if m_l < 1e-5:
+                say(True, "speech", f"clips[{ci}] {a_:.2f}-{b_:.2f} s: voice at {db(s_l):.0f} dBFS, no music under it")
+                continue
+            d_ = db(s_l) - db(m_l)
+            ok = True if d_ >= 10 else ("WARN" if d_ < 6 else "NOTE")
+            say(ok, "speech", f"clips[{ci}] {a_:.2f}-{b_:.2f} s: the voice is {d_:+.0f} dB against the music in the speech band (300-3400 Hz)"
+                + (": it fights the music. Duck deeper (\"duck\": 14 on the clip) or lower the music there" if ok == "WARN" else
+                   ": readable, not clear; consider \"duck\": 13" if ok == "NOTE" else ""), clip=ci, snr_db=round(d_, 1))
+    elif info and not info["speech"]:
+        say("NOTE", "speech", "no clip is marked as speech (\"nat\" 0.5 or more). A line that is part of the music file itself "
+            "cannot be separated from it: listen")
+    # ---- ending
+    tail = db(rms(x[max(N - int(0.07 * SR), 0):max(N - int(0.012 * SR), 1)]))
+    before = db(rms(x[max(N - int(1.2 * SR), 0):max(N - int(0.7 * SR), 1)]))
+    e2 = env(m, 2400, 1200)
+    le2 = 20 * np.log10(np.maximum(e2, 1e-7))
+    above = np.where(le2 > db(loud) - 12)[0]
+    fade_s = dur - (above[-1] * 1200 + 2400) / SR if len(above) else dur
+    if info and info["loop"]:
+        say("NOTE", "ending", f"\"fade_out\": 0 (a loop): the film stops at {tail:.0f} dBFS on purpose")
+    elif tail > db(loud) - 18 and tail > -40:
+        say("WARN", "ending", f"cut dead: the last 60 ms are at {tail:.0f} dBFS ({before:.0f} a second earlier), only {db(loud) - tail:.0f} dB under "
+            "the film's loudest passage. Give the music a \"fade_out\" (0.6 s or more), or end on the track's own ending", tail_dbfs=round(tail, 1))
+    else:
+        say(True, "ending", f"last 60 ms at {tail:.0f} dBFS ({before:.0f} a second earlier); the sound last stood within 12 dB of the "
+            f"film's loudest passage {max(fade_s, 0):.2f} s before the end", tail_dbfs=round(tail, 1), fade_s=round(max(fade_s, 0), 2))
+    print(f"{film}  {dur:.2f} s" + ("" if info else "  (no --edl: edit points, hole, effects and speech are not tested)"))
+    print("\n".join(res))
+    print("not checked: whether the music suits the film, how an effect sounds, whether a word is understood. Listen.")
+    if "--json" in opt:
+        json.dump(data, open(opt["--json"], "w"), indent=1, default=float)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
