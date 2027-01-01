@@ -20,6 +20,9 @@ One line per check, PASS / WARN / FAIL / NOTE, exit 1 on any FAIL. Checks what a
                tenth of full scale and back), read on every frame. Over 3 a second is a WARN: that is the rate
                photosensitivity guidance warns about. A rough whole-frame measure, not a certified test; a strobe
                run or a burst between dark and bright shots is what trips it. Needs numpy
+  colour flash runs of 1-3 frames that add 40 levels or more to the mean of a colour channel and return to the same
+               picture: a saturated red frame on a dark shot, which `flicker` (brightness) does not see. One is a
+               note, two or more a WARN with their times. Needs numpy
   freeze       (--edl) a picture that stands still for 0.2 s or more INSIDE a moving video shot: a source that
                did not decode, or repeated frames. Only video clips are read (render.py --plan says where they
                are): photos, freezes, blacks and the end card stand still on purpose. A WARN: look at the frames
@@ -52,6 +55,47 @@ def need_ffmpeg(tool):
     if miss:
         sys.exit(f"qc.py: {' and '.join(miss)} not found on PATH. Install ffmpeg (apt-get install ffmpeg, or "
                  "brew install ffmpeg); every script in this skill needs it")
+
+def colour_flashes(f, fps, say, vals):
+    """Frames whose COLOUR jumps and comes straight back: one to three frames that differ from the frame before
+    them by 40 levels or more of ADDED light in the mean of a colour channel, while the frames on either side are the same picture
+    (within 14). A saturated red frame on a dark shot moves the mean brightness by a few levels only, so `flicker`
+    (luma) does not see it; two of them 0.1 s apart are a strobe. One is a note (the film's one flash); two or
+    more are a WARN, with their times."""
+    try:
+        import numpy as np
+    except ImportError:
+        return
+    raw = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", f, "-an", "-vf",
+                          "scale=32:18,scale=in_range=tv:out_range=pc,format=rgb24", "-f", "rawvideo", "-"], capture_output=True).stdout
+    n = len(raw) // 1728
+    if n < 5:
+        return
+    m = np.frombuffer(raw[:n * 1728], np.uint8).reshape(n, 576, 3).astype(float).mean(1)
+    d = lambda a, b: float(np.abs(m[a] - m[b]).max())
+    up = lambda a, b: float((m[a] - m[b]).max())              # light ADDED in a channel: a black strobe insert only takes away
+    hits, k = [], 1
+    while k < n - 1:
+        if up(k, k - 1) >= 40:
+            for r in (1, 2, 3):                               # the run k .. k+r-1, back on the same picture at k+r
+                if k + r < n and d(k + r, k - 1) < 14 and all(up(j, k - 1) >= 40 for j in range(k, k + r)):
+                    hits.append((k, r))
+                    k += r
+                    break
+        k += 1
+    vals["colour_flashes"] = [round(a / fps, 3) for a, _ in hits]
+    if not hits:
+        say(True, "colour flash", "no run of 1-3 frames whose colour jumps and returns to the same picture")
+        return
+    txt = (f"{len(hits)} run(s) of 1-3 frames whose colour jumps by 40 levels or more and returns to the same picture, at "
+           + ", ".join(f"{a / fps:.2f} s" + (f" ({r} frames)" if r > 1 else "") for a, r in hits[:12])
+           + (f" and {len(hits) - 12} more" if len(hits) > 12 else ""))
+    if len(hits) > 1:
+        say("WARN", "colour flash", txt + ": each is a flash the light/dark test can miss (a saturated frame barely moves the "
+            "mean brightness). A film has one flash (rule 3): if these are in the source, trim the clip to leave them out")
+    else:
+        say(None, "colour flash", txt + ": the film's one flash if the edit list asks for one; otherwise a stray frame in a source, look at it")
+
 
 def flicker(f, fps, say, vals):
     """The worst second for whole-picture light/dark alternations. One alternation = mean brightness moving by a
@@ -285,6 +329,7 @@ def main():
     except ImportError:
         say(None, "edges", "not scanned: needs numpy (python3 -m pip install numpy)")
     flicker(f, fps, say, vals)
+    colour_flashes(f, fps, say, vals)
     if edl_path:
         freezes(f, edl_path, fps, say, vals)
     left = ("faces at phone size, title safe area, caption clipping. Sound a listener would catch (clicks, the hole, "

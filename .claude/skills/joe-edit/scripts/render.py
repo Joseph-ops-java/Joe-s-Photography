@@ -72,6 +72,10 @@ Needs ffmpeg and ffprobe on PATH and python3 with numpy. Optional: Node + Playwr
                                                # + "speech": true when a spoken line is PART OF THE MUSIC FILE (a
                                                # recut of an export): the band is then 250-4000 Hz at -3 dB, which
                                                # keeps the consonants (the default thins 1.5-3 kHz by about 20 dB)
+            "hold": {"from": 25.4, "until": 31.9},   # the music held back AGAIN before a later drop (a build): the same
+                                               # filter as "filter" (same options) from "from" (closing over
+                                               # "close_s", default 0.25 s) until "until", where the track is its own
+                                               # again. One object or a list. Not a hole: the music keeps playing
             "filter_until": 6.0,               # shorthand, as before: low-passed until this time, opens over 0.15 s
             "filter_hz": 900,                  # how muffled: cutoff in Hz (default 900; under about 500 a phone
                                                # speaker plays almost nothing)
@@ -399,7 +403,7 @@ EASES = ("auto", "linear", "inout", "in", "out")
 KEY_PLACES = ("top", "clip", "sub", "card", "burst", "panel", "music", "sfx", "title", "captions", "look", "halation",
               "move", "signoff_clip")
 SOUND_KEYS = {"top": {"ambience"},
-              "music": {"filter", "throw", "tail", "duck_mid", "tape_stop_lp", "sfx_level", "licence", "source", "credit"},
+              "music": {"filter", "hold", "throw", "tail", "duck_mid", "tape_stop_lp", "sfx_level", "licence", "source", "credit"},
               "clip": {"duck_mid"},
               "sfx": {"in", "out", "fade_in", "fade_out", "pan", "reverse"}}
 MOTION_KEYS = {"top": {"shutter", "letterbox"},
@@ -898,6 +902,9 @@ class Render:
                 warn(f"{where}: {', '.join(unused)} ignored: an entry of a burst, split or grid takes only "
                      f"{', '.join(sorted(SUB_KEYS | new_keys('sub')))} (its length comes from \"frames\" or \"dur\", it has no sound "
                      "and no transition)")
+        if sub and "in" not in c and isinstance(c.get("src"), str) \
+                and c["src"].lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp")):
+            c["in"] = 0                                    # a photograph in a split or grid has no in-point to give
         if "src" not in c or "in" not in c:
             raise EDLError(f"{where}: needs \"src\" and \"in\"")
         if not isinstance(c["src"], str):
@@ -1431,6 +1438,30 @@ class Render:
                     warn(f"music.filter: \"until\" ({f['until']}) is not after the music starts; nothing is filtered")
                 if m.get("filter_until") is not None:
                     warn("music: both \"filter\" and \"filter_until\" are set; \"filter\" is used")
+            for i_, h in enumerate(self.holds(m, strict=True)):
+                wh = "music.hold" + (f"[{i_}]" if isinstance(m.get("hold"), list) else "")
+                shape = (wh + ": must be {\"from\": a, \"until\": b} with optional \"type\" (\"band\", \"lp\" or \"hp\"), "
+                         "\"from_hz\", \"to_hz\", \"open_s\", \"close_s\" and \"db\"")
+                if not isinstance(h, dict) or set(h) - {"type", "from_hz", "to_hz", "from", "until", "open_s", "close_s", "db"}:
+                    raise EDLError(shape)
+                if h.get("type", "band") not in ("band", "lp", "hp"):
+                    raise EDLError(shape + f" (got type {json.dumps(h.get('type'))[:30]})")
+                a_ = self.num(h, "from", wh, need=True, lo=0)
+                b_ = self.num(h, "until", wh, need=True)
+                lo = self.num(h, "from_hz", wh, lo=20, hi=8000)
+                hi = self.num(h, "to_hz", wh, lo=100, hi=20000)
+                self.num(h, "open_s", wh, lo=0, hi=10)
+                self.num(h, "close_s", wh, lo=0, hi=5)
+                self.num(h, "db", wh, lo=-24, hi=0)
+                if b_ - a_ < 0.5:
+                    raise EDLError(f"{wh}: \"until\" ({b_:g}) must be at least 0.5 s after \"from\" ({a_:g})")
+                if h.get("type", "band") == "band" and (lo or 250) >= (hi or 1500):
+                    raise EDLError(f"{wh}: from_hz must be under to_hz (the band the build keeps)")
+                fu_ = (f or {}).get("until", m.get("filter_until")) if isinstance(f, dict) or f is None else None
+                if fu_ is not None and a_ < float(fu_):
+                    warn(f"{wh}: \"from\" ({a_:g}) is before the setup filter ends ({float(fu_):g}); the setup filter already holds that part")
+                if b_ - a_ > 16:
+                    warn(f"{wh}: the music is held back for {b_ - a_:.1f} s; a build is a few bars, and a film filtered that long sounds thin")
             for k_ in ("throw", "tape_stop_lp", "sfx_level"):
                 if not isinstance(m.get(k_, False), bool):
                     raise EDLError(f"music: {k_} must be true or false")
@@ -4689,6 +4720,47 @@ class Render:
         fr = np.fft.rfftfreq(len(v), 1 / SR)
         return 10 * math.log10(max(float(pw[(fr >= lo) & (fr < hi)].sum()) / len(v) ** 2, 1e-20))
 
+    @staticmethod
+    def holds(m, strict=False):
+        """The "hold" spans of the music as a list of objects (one object or a list in the edit list). strict: as written,
+        for the check; otherwise only the usable ones."""
+        h = (m or {}).get("hold")
+        hs = [] if h is None else h if isinstance(h, list) else [h]
+        if strict:
+            return hs
+        return [x for x in hs if isinstance(x, dict) and isinstance(x.get("from"), (int, float)) and isinstance(x.get("until"), (int, float))
+                and x["until"] > x["from"]]
+
+    def hold_spec(self, h):
+        """One hold as sweep_filter's (type, from_hz, to_hz, until, open_s, db): the setup filter's defaults."""
+        sd = STYLE["sound"].get("setup_filter", {})
+        kind = h.get("type", sd.get("type", "band"))
+        bt = self.edl.get("beat")
+        beat = float(bt.get("period", 0) if isinstance(bt, dict) else bt or 0)
+        open_s = float(h.get("open_s", beat if 0.2 <= beat <= 1.0 else sd.get("open_s", 0.4)))
+        lo = float(h.get("from_hz", sd.get("from_hz", 250))) if kind in ("band", "hp") else None
+        hi = float(h.get("to_hz", 900 if kind == "lp" else sd.get("to_hz", 1500))) if kind in ("band", "lp") else None
+        return kind, lo, hi, float(h["until"]), open_s, float(h.get("db", sd.get("db", 0)))
+
+    def hold_music(self, x, at, h):
+        """The music held back again over one "hold" span: x (stereo, first sample at timeline second `at`) is the
+        track's own up to "from", crosses onto the filtered sound over close_s, stays in the band and opens into
+        "until" exactly as the setup filter does; from "until" on the samples are untouched."""
+        a, spec = float(h["from"]), self.hold_spec(h)
+        na = int(round((a - at) * SR))
+        if na >= len(x) or spec[3] <= max(a, at):
+            return x
+        na = max(na, 0)
+        pre = min(int(0.1 * SR), na)                       # a run-in, so the filter does not start on a step
+        y = self.sweep_filter(x[na - pre:], at + (na - pre) / SR, spec)[pre:]
+        n_end = min(int(round((spec[3] - at) * SR)), len(x)) - na
+        r = max(min(int(float(h.get("close_s", 0.25)) * SR), n_end // 2), 1)
+        w = np.linspace(0, 1, r, dtype=np.float32)[:, None]
+        res = x.copy()
+        res[na:] = y
+        res[na:na + r] = x[na:na + r] * (1 - w) + y[:r] * w
+        return res
+
     def filter_spec(self):
         """The setup filter of the music as (type, from_hz, to_hz, until, open_s, db), or None. "filter" is the full
         form; "filter_until" alone is the old low-pass (at "filter_hz", opening over 0.15 s) and stays as it was."""
@@ -5127,6 +5199,17 @@ class Render:
                 tt = np.arange(nmin, dtype=np.float32) / SR + at
                 mixv = np.clip((tt - float(m["filter_until"])) / 0.15 + 1, 0, 1)[:, None]
                 x = lp * (1 - mixv) + x * mixv
+            for h in self.holds(m):
+                if float(h["until"]) > at:
+                    nx = len(x)
+                    x = self.hold_music(x, at, h)[:nx]
+                    hs = self.hold_spec(h)
+                    i0h, i1h = max(int(round((float(h["from"]) + 0.3 - at) * SR)), 0), max(int(round((hs[3] - hs[4] - at) * SR)), 0)
+                    costh = self.band_db(x[i0h:i1h], 1500, 3000) - self.band_db(xt[i0h:i1h], 1500, 3000) if i1h - i0h > SR // 4 and len(xt) >= i1h else None
+                    notes.append("hold: the music held to %s%s from %g to %g s, opening over %.2f s" % (
+                        f"{hs[1]:g}-{hs[2]:g} Hz" if hs[0] == "band" else f"under {hs[2]:g} Hz" if hs[0] == "lp" else f"over {hs[1]:g} Hz",
+                        f" at {hs[5]:+g} dB" if hs[5] else "", float(h["from"]), hs[3], hs[4])
+                        + ("" if costh is None else f"; at 1.5-3 kHz it is {costh:+.1f} dB against the unfiltered track"))
             a0 = int(round(at * SR))
             end = max(min(a0 + len(x), N), 0)                  # fade out where the music stops: film end or track end
             fo = min(int(float(m.get("fade_out", 0.6)) * SR), max(end - max(a0, 0), 0))
@@ -5243,6 +5326,7 @@ class Render:
                 spec = self.filter_spec()
                 protect = [float(m.get("at", 0))] + [b for _, b in mute_eff] + [float(b) for _, b in m.get("mute", [])]
                 protect += [spec[3]] if spec else [float(m["filter_until"])] if m.get("filter_until") else []
+                protect += [float(h["until"]) for h in self.holds(m)]
                 duck_db, mid_db = self.duck_env(lines, N, protect)
                 if duck_db.any():
                     music *= (10 ** (duck_db / 20))[:, None]
@@ -5269,6 +5353,7 @@ class Render:
         spec_ = self.filter_spec() if m else None
         drops_at = sorted({float(b) for _, b in (m.get("mute", []) if m else [])}
                           | ({float(spec_[3])} if spec_ else {float(m["filter_until"])} if m and m.get("filter_until") else set()))
+        drops_at = sorted(set(drops_at) | {float(h["until"]) for h in self.holds(m)})
         for x in e.get("sfx", []):
             if x["at"] >= self.total:
                 warn(f"sfx at {x['at']}s is after the end of the film ({self.total:.2f}s)")
@@ -5482,11 +5567,15 @@ class Render:
         held = fu is not None and (not drops or any(abs(float(fu) - d) < 0.5 for d in drops))      # filtered up to this drop
         if fu is not None and not drops:
             drops.append(float(fu))
+        hold_ends = [float(h["until"]) for h in self.holds(m)]         # a hold ends on a later drop: measured like the first
+        drops += [h for h in hold_ends if not any(abs(h - d) < 0.5 for d in drops)]
+        held0 = held
         drops = [d for d in sorted(drops) if 0.6 < d < self.total - 0.6]
         if drops:
             hi = self.band(mix, lo=500)
             bed = bed_hi = None
             for d in drops:
+                held = any(abs(h - d) < 0.5 for h in hold_ends) or (held0 and (fu is None or abs(float(fu) - d) < 0.5 or d == drops[0]))
                 i0, i1, j0, j1 = int(max(d - 2.5, 0) * SR), int((d - 0.5) * SR), int(d * SR), min(int((d + 2) * SR), N)
                 # a spoken line in the setup is levelled to be heard, so the whole mix there can be as loud above
                 # 500 Hz as the drop: what has to jump is the music (and effects) under and after the line
@@ -5522,7 +5611,8 @@ class Render:
                 elif top < least:
                     warn(f"drop at {d:g} s: the sound above 500 Hz rises only {top:+.1f} dB ({full:+.1f} dB full range) over the 2 s "
                          f"before it, under {least:g} dB: on a phone the drop does not land. Hold the setup back: "
-                         f"\"music\": {{\"filter\": {{\"until\": {d:g}}}}} keeps it at 250-1500 Hz until the drop"
+                         + (f"\"music\": {{\"filter\": {{\"until\": {d:g}}}}} keeps it at 250-1500 Hz until the drop" if d == drops[0] else
+                            f"\"music\": {{\"hold\": {{\"from\": <where the build starts>, \"until\": {d:g}}}}} keeps the build at 250-1500 Hz until this drop")
                          if not held else
                          f"drop at {d:g} s: the sound above 500 Hz rises only {top:+.1f} dB ({full:+.1f} dB full range) over the 2 s "
                          f"before it, under {least:g} dB, with the setup already filtered: on a phone the drop does not land. "

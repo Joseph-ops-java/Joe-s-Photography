@@ -715,10 +715,15 @@ class Checker:
     def r0_selects(self):
         L, S = LIMITS, self.selects_raw
         rows = (S.get("moments") or S.get("photos") or []) if isinstance(S, dict) else []
+        # a hand-made picks file (a recap's selects.json) carries the tool's rank as "sel_rank": read it as the rank
+        num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+        rows = [dict(m, rank=m["sel_rank"]) if isinstance(m, dict) and not num(m.get("rank")) and num(m.get("sel_rank")) else m
+                for m in rows]
         ranked = sorted((m for m in rows if isinstance(m, dict) and isinstance(m.get("rank"), (int, float))), key=lambda m: m["rank"])
         topn = ranked[:L["selects_top"]]
         if not topn:
-            self.add("0.selects", "Screen time from the top selects", "WARN", "the --selects file holds no ranked moments or photos")
+            self.add("0.selects", "Screen time from the top selects", "WARN", "the --selects file holds no ranked moments or photos (no entry of its \"moments\" or \"photos\" has a "
+                     "numeric \"rank\" or \"sel_rank\"): the share of the best picks is not reported")
             return
         key = lambda p: os.path.basename(str(p)).lower()
         from_top = on = 0.0

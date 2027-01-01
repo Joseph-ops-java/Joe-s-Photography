@@ -141,6 +141,11 @@ def level_blocks(rows, clips, have=()):
         top = clips[ci] if isinstance(ci, int) and 0 <= ci < len(clips) and isinstance(clips[ci], dict) else {}
         fx = top.get("fx") or []
         fx = [fx] if isinstance(fx, str) else fx
+        # a burst piece carries its own "face" / "faces" (render.py refuses them on the burst itself): read the entry's
+        part, ent = row.get("part"), top
+        if isinstance(part, str) and part[:1] == "b" and part[1:].isdigit() and isinstance(top.get("burst"), list) \
+                and int(part[1:]) < len(top["burst"]) and isinstance(top["burst"][int(part[1:])], dict):
+            ent = top["burst"][int(part[1:])]
         where = f"levels: {row.get('label') or 'clips[%s]' % ci} at {row.get('t')}s (look {row.get('look')})"
 
         def once(kind, text):
@@ -156,14 +161,16 @@ def level_blocks(rows, clips, have=()):
         for f in row.get("faces") or []:
             # by HEIGHT: a face 0.59 of the named face's height is a second subject, and only 0.35 of its area
             if f.get("role") == "found" and num(f.get("luma")) and f["luma"] < 40 and big > 0 \
-                    and (tall(f) >= 0.5 * high - 1e-6 or area(f) >= big) and top.get("faces") is not False:
+                    and (tall(f) >= 0.5 * high - 1e-6 or area(f) >= big) and top.get("faces") is not False \
+                    and ent.get("faces") is not False:
                 once("face", f"{where}: a face the detector finds at {json.dumps(f.get('src_box'))} of the source is {f['luma']:.0f} "
                              f"of 255 and {tall(f) / max(high, 1e-6):.2f} of the named face's height (half or more blocks): a second subject nobody can read. Add it to "
                              "\"faces\", use another take, or set \"faces\": false if it is not a person the shot is about")
             # no face named in the frame at all: a dark found face that is a third of the frame's height is the shot's
             # subject, and nothing else in the gate would hold it to anything
             elif f.get("role") == "found" and num(f.get("luma")) and f["luma"] < 40 and big <= 0 and tall(f) >= LONE_FACE \
-                    and top.get("faces") is not False and top.get("face") is not False:
+                    and top.get("faces") is not False and top.get("face") is not False \
+                    and ent.get("faces") is not False and ent.get("face") is not False:
                 once("face", f"{where}: a face the detector finds at {json.dumps(f.get('src_box'))} of the source is {f['luma']:.0f} "
                              f"of 255 and {tall(f):.2f} of the frame's height, and the clip names no face: the shot's subject, and nobody can "
                              "read it. Name it with \"face\" (it is then lifted), use another take, or set \"face\": false if it is not a person")

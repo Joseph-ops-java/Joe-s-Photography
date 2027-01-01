@@ -51,6 +51,7 @@ in the working directory, then beside the edit list; a relative `"out"` is writt
 | `sfx_duck` | true | 2.5 dB dip for about 0.1 s under the attack of a hit; never under a riser, whoosh or tail. |
 | `mute` | none | `[[from, to]]` drop-outs (the hole). 5 ms down-ramp on the start, full level on the end. When the track's own hit starts up to 45 ms before the end, the mute ends just before the hit and the render says so. |
 | `filter` | none | The setup filter: `{"until": t, "type": "band", "from_hz": 250, "to_hz": 1500, "db": -4, "open_s"}`. `type` is `band`, `lp` (under `to_hz`) or `hp` (over `from_hz`); `db` holds the setup that much down; over the last `open_s` (one `beat`, else 0.4 s) before `until` the band and the level open, and from `until` the track is untouched. The render prints the drop's jump (section 6). `"speech": true` (band only) says a spoken line is INSIDE the music file (no speech clip of its own): the defaults become 250-4000 Hz at -3 dB (`sound.setup_filter_speech` in `style.json`), which keeps the consonants. The note `setup filter: ...` names the band in use and what the setup loses at 1.5-3 kHz against the unfiltered track. |
+| `hold` | none | The music held back again before a LATER drop: `{"from": a, "until": b}` (one object or a list) with the options of `filter` (`type`, `from_hz`, `to_hz`, `db`, `open_s`) and `close_s` (0.25 s: how fast the band closes at `from`). The track is its own up to `from` and again from `until`; put `from` on the start of the build and `until` on the drop. Use it when the render or `sound_qc.py` says a second drop rises under 6 dB above 500 Hz. The note `hold: ...` names the band and what the build loses at 1.5-3 kHz; the drop at `until` is measured like the first. Not a hole (the music keeps playing), so it does not count against the one hole. Nobody has heard one. |
 | `filter_until` | none | Shorthand kept as it was: low-passed at `filter_hz` until this time, opening over 0.15 s. |
 | `filter_hz` | 900 | How muffled: cutoff in Hz, 200-4000. Under about 500 a phone speaker plays almost nothing, so the opening is silent on a phone; `sound_qc.py` `opening` measures it. |
 | `tape_stop` | none | `{"at", "dur": 0.6, "resume"}`: slows to a stop, silent, optionally back in at `resume`. |
@@ -648,6 +649,12 @@ within two frames in shooting order with a person in common).
 (photos, freezes, blacks and the end card are left out; read blind, a photo film gives a hit on every photo).
 `flicker` is always measured: the worst second for whole-picture light/dark alternations, WARN over 3. The
 mono fold-down is measured by `sound_qc.py` (`mono`), not here.
+
+`colour flash` is measured beside it: runs of 1-3 frames that add 40 levels or more to the mean of a colour channel
+and return to the same picture (a saturated red frame on a dark shot moves the mean brightness too little for
+`flicker`). One run is a note, two or more a WARN with their times: strobe frames baked into a source; trim the
+clip to leave them out. In a burst piece the gate reads that piece's own `"face": false`; `rules_check.py
+--selects` also reads a picks file ranked by `"sel_rank"`; a photograph in a split needs no `"in"`.
 
 **`review.py --beats b.json`** draws beat ticks and bar-one marks on the ruler, adds a Click button (off
 until pressed; key C) and one question under the viewer. Each answer writes a line into Notes:
