@@ -9,20 +9,28 @@ code, so it can say whether an effect is heard over the music and how far a voic
 --sections (scripts/sections.py --json) gives the drop time; --drop T sets it by hand (timeline seconds).
 
   clipping   runs of 3 or more samples at full scale (FAIL), and the sample peak
+  flat-tops  flat-topped peaks under full scale (clipped, then turned down: WARN), in the film and with --edl
+             in the music file itself; the line is only printed when they are found
+  channels   one side silent or more than 20 dB under the other (WARN)
   dc         a constant offset in either channel (over 0.3% of full scale: a thump at every start and stop)
   mono       what is lost when a phone or a club system sums left and right: fold-down loss in dB and the
-             left/right correlation, overall and for the worst second
+             left/right correlation, overall, for the worst second and the worst quarter second
   start      the first 30 ms rise from silence (a file that starts at full level clicks)
   opening    sound above 500 Hz in the first 3 s (a phone speaker plays little below that): its level, and how
              far under the film's loudest 3 s it sits. A muffled or bass-only opening is silence on a phone
   clicks     isolated spikes of high-frequency energy 1-2 ms long with nothing before or after them (a drum hit
              rings on; an edit click does not). With --edl every sound edit point is tested too: the edges of
-             the hole, where a spoken clip starts and stops, where an effect starts, the first and last sample
+             the hole, where a spoken clip starts and stops, where an effect starts, the first and last sample.
+             Also single samples that tower over the sound around them (a click inside loud music, found when
+             it is 4 times its surroundings: a smaller one hides in the music and is not found) and dead spots
+             of 2-80 ms with sound either side (a lost buffer)
   hole       (--edl, per "mute" span) is the gap really silent (its first 30 and last 45 ms are left out: the
              codec smears the sound either side into it); does a note start in the 80 ms before it
              (it would be heard as a chopped blip: the line says where to start the mute instead); and where
              the music's hit lands against the hole's end. The renderer ends a mute early when the hit starts
              just before the black ends: the line then says by how much
+  mix        (--edl) the film's sound against the mix the edit list builds, second by second: a constant offset
+             (over 12 ms = out of step) and places where it slips (sound cut out or repeated: a splice)
   gaps       silences of 80 ms or more inside the film: each one a hole from the edit list, or unplanned (WARN)
   drop       loudness of the 2 s after the drop against the 2 s before, full range and above 500 Hz. Under 4 dB
              in both the drop does not jump (WARN); a jump in the bass only is a NOTE (it will not land on a
@@ -94,10 +102,73 @@ def env(x, win, hop):
     return np.sqrt(np.maximum(c[i + win] - c[i], 0) / win)
 
 
+def power(x):
+    """Per-sample level of a stereo signal as the root of the mean channel power. Unlike the mono sum it does not
+    vanish when the two channels are out of phase."""
+    return np.sqrt(np.mean(np.square(x, dtype=np.float64), axis=1)) if x.ndim == 2 else np.abs(x)
+
+
 def loud_ref(x, sec=3.0):
-    """RMS of the loudest `sec` seconds (stereo mean)."""
-    e = env(x.mean(1) if x.ndim == 2 else x, int(sec * SR), SR // 10)
+    """RMS of the loudest `sec` seconds (mean channel power, so an out-of-phase file still has a level)."""
+    e = env(power(x), int(sec * SR), SR // 10)
     return float(e.max()) if len(e) else rms(x)
+
+
+def impulses(ch, ratio=4.0, floor=0.08):
+    """Single-sample clicks inside sound, also loud sound: samples whose second difference stands `ratio` times
+    over the largest second difference in the 10 ms either side (the 1 ms around the sample left out). Music has
+    fast edges, but they come in runs (a cymbal, a snare): one sample alone that towers over its own
+    neighbourhood is a bad edit, a dropped buffer or a digital glitch. Returns [(time, times over)]."""
+    d2 = np.abs(np.diff(ch.astype(np.float64), 2))
+    if len(d2) < SR // 10:
+        return []
+    out = []
+    idx = np.where(d2 > floor)[0]
+    idx = idx[(idx > 600) & (idx < len(d2) - 600)]
+    last = -10 ** 9
+    for i in idx:
+        if i - last < 96 or d2[i] < d2[i - 3:i + 4].max():
+            continue
+        around = max(d2[i - 480:i - 24].max(), d2[i + 24:i + 480].max())
+        if d2[i] >= ratio * max(around, 1e-6):
+            out.append(((i + 1) / SR, float(d2[i] / max(around, 1e-6))))
+            last = i
+    return out
+
+
+def dropouts(x, min_ms=2.0, max_ms=80.0):
+    """Short dead spots inside sound: every sample of both channels under -66 dBFS for 2-80 ms while the 20 ms
+    before and after are above -40 dBFS (a lost buffer, a bad splice). Longer ones are "gaps". Returns [(t0, t1)]."""
+    quiet = (np.abs(x).max(1) < 5e-4).astype(np.int8)
+    d = np.diff(np.concatenate([[0], quiet, [0]]))
+    s, e = np.where(d == 1)[0], np.where(d == -1)[0]
+    w = int(0.02 * SR)
+    out = []
+    for a, b in zip(s, e):
+        n = b - a
+        if n < min_ms * SR / 1000 or n > max_ms * SR / 1000 or a < w or b > len(x) - w:
+            continue
+        if rms(x[a - w:a]) > 0.01 and rms(x[b:b + w]) > 0.01:
+            out.append((a / SR, b / SR))
+    return out
+
+
+def flat_tops(x, run=4, least=0.2):
+    """Clipping that was turned down afterwards: runs of `run` or more equal samples at a local extreme, away
+    from silence. A clipped track that is then levelled to -14 LUFS never reaches full scale, but its tops are
+    still flat. Returns (number of runs, the level most of them sit at, time of the first)."""
+    n_runs, levels, first = 0, [], None
+    for c in range(x.shape[1]):
+        v = x[:, c]
+        same = (np.abs(np.diff(v)) < 1e-6) & (np.abs(v[1:]) > least)
+        d = np.diff(np.concatenate([[0], same.astype(np.int8), [0]]))
+        s, e = np.where(d == 1)[0], np.where(d == -1)[0]
+        keep = (e - s) >= run - 1
+        n_runs += int(keep.sum())
+        levels += [abs(float(v[i])) for i in s[keep][:2000]]
+        if keep.any() and (first is None or s[keep][0] / SR < first):
+            first = s[keep][0] / SR
+    return n_runs, (float(np.median(levels)) if levels else 0.0), first
 
 
 def spikes(m, thresh_db=22.0, floor=2e-4):
@@ -217,7 +288,7 @@ def stems_from_edl(edl_path):
         if it["kind"] == "clip" and str(c.get("why", "")).lower().startswith("endcard") and it is r.items[-1]:
             info["card"] = it["f0"] / fps
     g = 10 ** (float(r.stems.get("gain_db", 0.0)) / 20)
-    st = {k: (v * g if isinstance(v, np.ndarray) else v) for k, v in r.stems.items() if k != "sfx_each"}
+    st = {k: (v * g if isinstance(v, np.ndarray) and k != "music_src" else v) for k, v in r.stems.items() if k != "sfx_each"}
     info["sfx"] = [(n, at, y * g) for n, at, y in info["sfx"]]
     return info, st
 
@@ -290,6 +361,18 @@ def main():
         first = idx[starts[np.argmax((ends - starts + 1) >= 3)]] / SR if runs else None
     say(runs == 0, "clipping", f"sample peak {db(peak):.1f} dBFS, " + (f"{runs} run(s) of 3+ samples at full scale, first at {first:.2f} s"
                                                                        if runs else "no run of samples at full scale"), runs=runs)
+    # clipped, then turned down: flat tops under full scale, in the film or (with --edl) in the music file itself
+    for what, sig in (("the film", x),) + ((("the music file", st["music_src"]),) if st and st.get("music_src") is not None else ()):
+        ft_n, ft_lv, ft_t = flat_tops(sig)
+        if ft_n >= 20:
+            say("WARN", "flat-tops", f"{what} has {ft_n} flat-topped peaks (4 or more equal samples in a row) near {db(ft_lv):.1f} dBFS, "
+                f"first at {ft_t:.2f} s: it was clipped before it was turned down, which sounds as distortion. Use a clean "
+                "copy of the track", flat=ft_n)
+    # ---- one channel dead or far down
+    lv_l, lv_r = db(rms(x[:, 0])), db(rms(x[:, 1]))
+    if abs(lv_l - lv_r) > 20:
+        say("WARN", "channels", f"left {lv_l:.0f} dBFS, right {lv_r:.0f} dBFS: one side is {'silent' if min(lv_l, lv_r) < -80 else 'far down'}. "
+            "On headphones the film plays in one ear: check the source track and the export", left=round(lv_l, 1), right=round(lv_r, 1))
     # ---- dc
     dc = x.mean(0)
     say(True if np.abs(dc).max() < 0.003 else "WARN", "dc", f"offset L {dc[0] * 100:+.2f}% R {dc[1] * 100:+.2f}% of full scale"
@@ -308,10 +391,21 @@ def main():
             c = float(np.mean(l_ * r_) / p)
             if c < worst:
                 worst, worst_t = c, s0 / SR
-    ok = True if fold > -4.5 and worst > -0.3 else "WARN"
+    # a quarter second is enough to hear a hole on a mono speaker: the same test in 0.25 s windows
+    w4 = SR // 4
+    short, short_t = 1.0, 0.0
+    for s0 in range(0, N - w4 + 1, w4 // 2):
+        l_, r_ = L[s0:s0 + w4], Rr[s0:s0 + w4]
+        p = np.sqrt(np.mean(l_ * l_) * np.mean(r_ * r_))
+        if p > (loud * 0.1) ** 2:
+            c = float(np.mean(l_ * r_) / p)
+            if c < short:
+                short, short_t = c, s0 / SR
+    ok = True if fold > -4.5 and worst > -0.3 and short > -0.8 else "WARN"
     say(ok, "mono", f"summed to mono the film loses {-fold:.1f} dB (0 = identical channels, 3 = unrelated, more = out of phase); "
-        f"left/right correlation {corr:+.2f}, worst second {worst:+.2f} at {worst_t:.1f} s"
-        + ("" if ok is True else ": part of the sound cancels on a phone speaker or a mono club system"), fold_db=round(fold, 2), corr=round(corr, 3))
+        f"left/right correlation {corr:+.2f}, worst second {worst:+.2f} at {worst_t:.1f} s, worst quarter second {short:+.2f} at {short_t:.2f} s"
+        + ("" if ok is True else ": part of the sound cancels on a phone speaker or a mono club system"), fold_db=round(fold, 2), corr=round(corr, 3),
+        worst_quarter=round(short, 2))
     # ---- start
     first_ms = float(np.abs(x[:48]).max())
     say(True if first_ms < max(0.02, 0.1 * peak) else "WARN", "start", f"first millisecond peaks at {db(first_ms):.0f} dBFS"
@@ -329,6 +423,10 @@ def main():
     # ---- clicks
     sp = spikes(m)
     sp = [s for s in sp if s[2] > db(loud) - 45]
+    # single samples that tower over loud sound too (the test above needs quiet either side), on each channel
+    imp = sorted({round(t, 4): o for c_ in range(2) for t, o in impulses(x[:, c_])}.items())
+    imp = [(t, o) for t, o in imp if not any(abs(t - s[0]) < 0.003 for s in sp)]
+    drp = dropouts(x - x.mean(0))
     pts = []
     if info:
         for a_, b_ in info["mute"]:
@@ -341,15 +439,21 @@ def main():
             v = edge_click(m, t, side)
             if v is not None and v > 6:
                 bad.append(f"{label} (+{v:.0f} dB)")
-    if bad or sp:
+    if bad or sp or imp or drp:
         txt = []
         if bad:
             txt.append("at edit points: " + ", ".join(bad[:6]))
+        if imp:
+            txt.append(f"{len(imp)} single-sample jump(s) inside the sound at " + ", ".join(f"{t:.3f} s (x{o:.0f} over its surroundings)"
+                                                                                           for t, o in imp[:8]) + (" ..." if len(imp) > 8 else ""))
+        if drp:
+            txt.append(f"{len(drp)} dead spot(s) of 2-80 ms inside the sound at " + ", ".join(f"{a_:.3f} s ({(b_ - a_) * 1000:.0f} ms)"
+                                                                                            for a_, b_ in drp[:8]) + (" ..." if len(drp) > 8 else ""))
         if sp:
             txt.append(f"{len(sp)} isolated spike(s) at " + ", ".join(f"{t:.3f} s (+{o:.0f} dB)" for t, o, _ in sp[:8])
                        + (" ..." if len(sp) > 8 else ""))
         say("WARN", "clicks", "; ".join(txt) + ". Listen at those times; a spike in the middle of a shot may be part of the track",
-            spikes=[round(t, 4) for t, _, _ in sp], edges=bad)
+            spikes=[round(t, 4) for t, _, _ in sp], edges=bad, impulses=[t for t, _ in imp], dropouts=[[round(a_, 4), round(b_, 4)] for a_, b_ in drp])
     else:
         say(True, "clicks", f"no isolated high-frequency spike" + (f"; {len(pts)} sound edit point(s) clean" if pts else
                                                                    " (give --edl to test the edit points themselves)"))
@@ -392,8 +496,46 @@ def main():
                     else:
                         bits.append(f"the music's hit lands {off:+.0f} ms from the hole's end")
             say(ok, "hole", f"{a_:.2f}-{b_:.2f} s: " + "; ".join(bits), span=[a_, b_])
+    # ---- the film's sound against the mix the edit list builds
+    if info and st is not None and not info.get("guide"):
+        parts = [st[k_] for k_ in ("music", "speech", "amb", "sfx") if isinstance(st.get(k_), np.ndarray)]
+        ref = sum(p_[:min(len(q) for q in parts)] for p_ in parts).mean(1) if parts else None
+        if ref is not None and len(ref) > SR:
+            w1, lagmax = SR, int(0.25 * SR)
+            lags, low = [], []
+            for s0 in range(0, min(len(ref), N) - w1 - lagmax, w1):
+                a_ = ref[s0:s0 + w1].astype(np.float64)
+                if rms(a_) < 10 ** (-45 / 20):
+                    continue
+                b_ = m[max(s0 - lagmax, 0):s0 + w1 + lagmax].astype(np.float64)
+                nfft = 1 << int(np.ceil(np.log2(len(a_) + len(b_))))
+                cc = np.fft.irfft(np.fft.rfft(b_, nfft) * np.conj(np.fft.rfft(a_, nfft)), nfft)[:len(b_) - len(a_) + 1]
+                k_ = int(np.argmax(cc))
+                e_b = np.sqrt(max(float(np.sum(b_[k_:k_ + w1] ** 2)), 1e-12))
+                c_ = float(cc[k_] / (np.sqrt(float(np.sum(a_ ** 2))) * e_b))
+                lag = (k_ - min(s0, lagmax)) / SR * 1000
+                (lags if c_ >= 0.5 else low).append((s0 / SR, lag, c_, s0))
+            if lags:
+                med_ = float(np.median([l_[1] for l_ in lags]))
+                def at_lag(s0, lag_ms):                     # how well a window matches at a given lag
+                    k0 = s0 + int(round(lag_ms * SR / 1000))
+                    if k0 < 0 or k0 + w1 > N:
+                        return 0.0
+                    a_, b_ = ref[s0:s0 + w1].astype(np.float64), m[k0:k0 + w1].astype(np.float64)
+                    return float(np.sum(a_ * b_) / max(np.sqrt(np.sum(a_ ** 2) * np.sum(b_ ** 2)), 1e-12))
+                # a steady tone matches at many lags: a window only "slips" when it fits clearly worse where the rest sit
+                off = [l_ for l_ in lags if abs(l_[1] - med_) > 4 and at_lag(l_[3], med_) < l_[2] - 0.15]
+                ok = True if not off and abs(med_) <= 12 and len(low) <= max(1, len(lags) // 5) else "WARN"
+                say(ok, "mix", f"the film's sound sits {med_:+.1f} ms from the mix the edit list builds, over {len(lags)} one-second "
+                    "windows" + (f"; it slips at " + ", ".join(f"{t:.0f} s ({l_ - med_:+.0f} ms)" for t, l_, _, _ in off[:6])
+                                 + ": sound was cut out or repeated there (a splice)" if off else "")
+                    + (f"; {len(low)} window(s) do not match the mix at all (first at {low[0][0]:.0f} s)" if len(low) > max(1, len(lags) // 5) else "")
+                    + ("" if abs(med_) <= 12 else ": the sound is out of step with the edit list by more than half a frame"),
+                    offset_ms=round(med_, 1), slips=[[round(t, 1), round(l_ - med_, 1)] for t, l_, _, _ in off])
+            else:
+                say("WARN", "mix", "the film's sound does not match the mix the edit list builds anywhere: is this the film of this edit list?")
     # ---- gaps
-    sil = [(s0, s1) for s0, s1 in silences(x) if s0 > 0.05 and s1 < dur - 0.05]
+    sil = [(s0, s1) for s0, s1 in silences(x - x.mean(0)) if s0 > 0.05 and s1 < dur - 0.05]    # an offset is not sound
     planned = info["mute"] if info else []
     unpl = [(s0, s1) for s0, s1 in sil if not any(s0 >= a_ - 0.03 and s1 <= b_ + 0.03 for a_, b_ in planned)]
     if info and info.get("guide"):
@@ -421,7 +563,7 @@ def main():
     if drop is None and info and info["mute"]:
         drop, how = info["mute"][0][1], "end of the hole"
     if drop is None:
-        e1 = env(m, SR, SR // 20)                          # the largest step up between one second and the next
+        e1 = env(power(x), SR, SR // 20)                   # the largest step up between one second and the next
         if len(e1) > 45:
             le = 20 * np.log10(np.maximum(e1, 1e-7))
             step = le[20:] - le[:-20]
@@ -478,11 +620,15 @@ def main():
                     best, bestb = r_, (lo_, hi_)
             hi_r = db(rms(band(seg_s, 500))) - db(max(rms(band(seg_m, 500)), 1e-7))
             ok = True if best >= -6 else ("WARN" if best < -15 else "NOTE")
+            phone = ok is True and hi_r < -12               # heard on headphones, lost on a phone: not a plain PASS
+            if phone:
+                ok = "NOTE"
             say(ok, "effects", f"{name} at {at:.2f} s: {best:+.0f} dB against the music in its strongest band "
                 f"({bestb[0]}-{bestb[1]} Hz), {hi_r:+.0f} dB above 500 Hz"
                 + (": masked, nobody hears it. Raise its gain or cut it" if ok == "WARN" else
-                   ": under the music, felt more than heard" if ok == "NOTE" else "")
-                + (" (on a phone speaker it is masked)" if ok is True and hi_r < -12 else ""), sfx=name, at=at, best_db=round(best, 1), hi_db=round(hi_r, 1))
+                   ": under the music, felt more than heard" if ok == "NOTE" and not phone else "")
+                + (": heard on headphones or a club system, masked on a phone speaker (it has little above 500 Hz: raise its gain, "
+                   "pick a brighter effect, or accept it)" if phone else ""), sfx=name, at=at, best_db=round(best, 1), hi_db=round(hi_r, 1))
     # ---- speech against the music
     if info and info["speech"] and st is not None:
         for a_, b_, ci in info["speech"]:
@@ -512,7 +658,7 @@ def main():
     # ---- ending
     tail = db(rms(x[max(N - int(0.07 * SR), 0):max(N - int(0.012 * SR), 1)]))
     before = db(rms(x[max(N - int(1.2 * SR), 0):max(N - int(0.7 * SR), 1)]))
-    e2 = env(m, 2400, 1200)
+    e2 = env(power(x), 2400, 1200)
     le2 = 20 * np.log10(np.maximum(e2, 1e-7))
     above = np.where(le2 > db(loud) - 12)[0]
     fade_s = dur - (above[-1] * 1200 + 2400) / SR if len(above) else dur

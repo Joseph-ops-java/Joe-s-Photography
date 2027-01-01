@@ -64,7 +64,7 @@ in the working directory, then beside the edit list; a relative `"out"` is writt
 | `focus`, `focus_y` | 0.5 | Crop centre 0..1 when the frame is cropped (9:16, panels). |
 | `look` | film's | Per-clip look. |
 | `face` | none | `[x0, y0, x1, y1]`, 0..1 of the SOURCE frame: the clip is exposed for it. `false` = looked at, nothing to expose for; faces are still found, read and warned about. |
-| `faces` | detector | More boxes the shot is about; each gets its own local lift. `false` = only `face`. |
+| `faces` | detector | More boxes the shot is about; each gets its own local lift (also on a `"face": false` clip), and a photo move keeps them in frame. `false` = only `face`. `faces.py --all` prints candidates. |
 | `pregrade` | `"auto"` | `"auto"`, `false` (camera original, full look), `true` (graded, smallest share) or a share 0..1. |
 | `scene` | none | Clips with the same label share one exposure. Same room and light only. |
 | `denoise` | by look | `off`, `light`, `strong`, `hero`. |
@@ -151,9 +151,15 @@ A still (`.jpg .png .webp .tif .bmp`) is a clip on screen for `out - in` seconds
 ## 3. Looks and grade
 
 One grade, applied by the renderer. Chain per clip: BT.709 → denoise → black point (darkest 0.5% pulled toward
-8/255, never raised) → face lift (mid-tones, black pinned, hue kept) → LUT at `strength` → halation → black
-trim and a soft ceiling at 245 → local face lift → saturation → sharpen → grain → vignette (not on split or grid
+8/255, never raised) → face lift (mid-tones, black pinned, hue kept) → local face lift → LUT at `strength` →
+halation → black trim and a soft ceiling at 245 → saturation → sharpen → grain → vignette (not on split or grid
 cells). `"look": "none"` skips all of it.
+
+The local face lift is an exposure gain of at most 1.6 (`grade.spot`) through a feathered oval, less where the
+ring round the face would rise more than 8 levels (`grade.halo_max`): a face at 27 ends near 44 and is warned
+about, since more lift fogged the face and lit the wall behind it. A listed box the detector never confirms on
+video is lifted at half strength. To lift one small face without brightening the whole picture for it, list
+its box in `"faces"` and set `"face": false`.
 
 | Look | For | strength | saturation | face_target | halation thr / opacity | sharpen |
 |---|---|---|---|---|---|---|
@@ -226,17 +232,23 @@ A spoken clip cannot be slowed: it drops frames or takes `"fps_mode": "blend"`.
 twice. `--check` reads each slowed clip: whether the file's frame rate is real (pictures repeated, or 60 fps
 already converted to 50: a heuristic), a test of optical flow on the clip itself (real frames rebuilt from
 neighbours; limits 0.3% torn 16 px blocks overall, 1% on the worst frame, 1% in the face box), and
-`Best here: ...`. Options: `"fps_mode": "flow"` only where it measured clean (it failed on three of the first
-four real clips); the film at `"fps"` 25/30; or keep the doubled frames and say so in the `why`. The lower rate
-is film-wide: full-speed shots show every second frame (a 50 fps export that was once 60 fps then steps
-unevenly, 2-3-2), a burst's `frames` halve, and a hole or clip of an odd number of 50 fps frames must be re-set
-to whole frames (`--check` prints `whole frames:` where it rounded). `rules_check.py` still counts the clip as
-slow motion. A sound that leads into a hole (a swell) ends on the hole's start, not on the hit.
+`Best here: ...`. Options: keep the doubled frames and say so in the `why` (the usual answer: a frame shown
+twice at 50 fps moves exactly like that shot in a 25 fps film); or `"fps_mode": "flow"` only where it measured
+clean (it failed on three of the first four real clips; at speed 1 or more it does nothing and is warned; a
+clip it cannot test is called UNTESTED). Do not lower the film's `"fps"` for a slowed clip: tried on one
+film, the slowed shot looked the same and every full-speed shot lost half its frames (largest step in a pan
+1.5 times bigger; a 50 fps export that was once 60 fps then steps 2-3-2). Where Joe asks for another rate
+anyway: a burst's `frames` halve, and every hole and clip length must be a whole number of the new frames.
+The renderer rounds each segment to whole frames and prints `whole frames:` where it did; re-set the lengths
+yourself so the drop stays on its frame. `rules_check.py` counts the clip as slow motion at either rate. A
+sound that leads into a hole (a swell) ends on the hole's start, not on the hit.
 
 ## 5. Photo films
 
-- **Selects.** `selects.py <photos...> --out dir` writes `photos.json` and `photos-NN.jpg` (20 a page): rank by
-  sharpness on the face, faces, exposure. Flags: `soft`, `black`, `blown`, `face-dark`, `face-silhouette`,
+- **Selects.** `selects.py <photos...> --out dir` writes `photos.json` and `photos-NN.jpg` (20 a page, every
+  photo up to 200): rank by sharpness on the face, faces, exposure. Each photo carries `face` (the main one)
+  and `face_boxes` (every face found, with its luma: paste the others into `"faces"`). It names the photos
+  with no face found: look at them, a back-lit profile is not seen as a face and gets no flag. Flags: `soft`, `black`, `blown`, `face-dark`, `face-silhouette`,
   `portrait`, `near-duplicate`. It prints `series` (the same frame taken again: a ready-made burst), `people`
   (P1, P2...: photos that seem to show the same person, judged by clothes colour under a face, so people
   dressed alike share a group: a hint) and a `spread`: a running order in which neighbours share neither.
@@ -244,20 +256,26 @@ slow motion. A sound that leads into a hole (a swell) ends on the hole's start, 
   `{"type", "amount", "dir", "from", "to", "tight", "rotate", "ease", "at"}`. `from`/`to` take `"full"`,
   `"face"`, `"center"` or a box and make a path. Default amount: 3% a second + 2%, between 4% and 14%, lowered
   where it would cut a head. `punch` stands, then jumps in at `"at"` seconds (default half way, size 0.15): at
-  most two per film, on the drop. Under 0.8 s, hold.
+  most two per film, on the drop. Under 0.8 s, hold. Every move but `hold` crops: a photo whose subject
+  reaches two opposite edges (a hood at the top, a bottle at the bottom) holds, and the punch goes to a
+  neighbour. On a held photo in a frame of its own shape a `subject` box changes nothing (`--check` says so).
 - **Framing.** Heads stay in frame with room above for a hat or hood (`keep` overrides). With a `subject` box,
   punch and push aim at faces and subject together and stay wide enough for both. `--check` prints each move
-  (`push 1.00>1.08x ...`) and warns where a face, `keep` or `subject` box is cut, headroom is lost, a pan has
+  (`push 1.00>1.08x ...`) and warns where a face, `faces`, `keep` or `subject` box is cut, headroom is lost, a pan has
   no room, or a framing is `upscaled`. Look at those stills.
 - **Split and grid panels** are narrow. A photo panel slides to hold the most faces whole; a video panel
   centres on `face`/`faces`. When faces cannot fit, `--check` warns `split: ... 2 kept whole, 1 cut` and says
-  whether fewer panels would hold them: swap the photo for one of a single person, or drop a panel. `focus`
+  whether fewer panels would hold them, with the boxes it counted as faces (check them on the photo: the
+  detector can see one where there is none): swap the photo for one of a single person, or drop a panel. `focus`
   overrides and is named when it causes the cut. In a photo film give the split `"bleed": true`: the default
   black borders read as a template.
 - **Portrait photo in a landscape film:** whole on a blurred fill (`"fit": "blur"`, default), `"pillar"`, or
   `"cover"` (cropped). Never stretched.
 - **Stutter** = a `burst` of stills.
 - Photo-only films run at 25 fps in the photos' shape (3:2 gives 2160x1440; `"fps": 30` among 30 fps material).
+  "Native" is the shape most of the screen time has: in a film mostly of portrait photos a split turns into
+  rows; set `"size"` to fix the frame. A 30 s photo film renders in about 3 minutes. Grain runs at full
+  strength on photos whatever the pre-grade share, so a held photo is not a frozen picture.
   Photos Joe already edited carry his grade: `"pregrade": true` on the film, so every photo gets the same small
   share of the look and dark faces are still lifted. Left on `"auto"` only the photos with a lifted black are
   found (8 of 30 on one set) and `--check` says the photos disagree. `"look": "none"` skips the face lifts too.
@@ -272,12 +290,16 @@ slow motion. A sound that leads into a hole (a swell) ends on the hole's start, 
   just before the track's own hit, fades the first 30 ms and last 10 ms, limits only when the encoded peak
   would pass -1 dBTP.
 - **`sound_qc.py`** reads the encoded file; with `--edl` it rebuilds the mix's parts (music, speech, effects)
-  with the renderer's own code to compare them. Exit 1 on a FAIL. Checks: `clipping` (3+ samples at full scale: FAIL), `dc` (offset over 0.3%), `mono`
-  (fold-down loss, correlation), `start`, `opening` (sound above 500 Hz in the first 3 s), `clicks` (and, with
-  `--edl`, every sound edit point), `hole` (really silent; a note chopped in the 80 ms before it; where the hit
-  lands), `gaps` (silences of 80 ms or more not in the edit list), `drop` (2 s after against 2 s before, full
+  with the renderer's own code to compare them. Exit 1 on a FAIL. Checks: `clipping` (3+ samples at full scale: FAIL), `flat-tops` (clipped, then
+  turned down: WARN; with `--edl` also in the music file), `dc` (offset over 0.3%), `channels` (one side over
+  20 dB down), `mono` (fold-down loss, correlation, and the worst quarter second), `start`, `opening` (sound
+  above 500 Hz in the first 3 s), `clicks` (single-sample clicks at 4 times their surroundings or more, also
+  inside loud music; dead spots of 2-80 ms; with `--edl`, every sound edit point), `mix` (`--edl` only: the
+  film's sound against the rebuilt mix second by second, so a splice or a slip of over 12 ms shows), `hole`
+  (really silent; a note chopped in the 80 ms before it; where the hit lands), `gaps` (silences of 80 ms or
+  more not in the edit list), `drop` (2 s after against 2 s before, full
   range and above 500 Hz: under 4 dB in both = WARN, bass only = NOTE), `effects` (each against the music:
-  over -6 dB heard, under -15 dB masked), `speech` (voice against music at 300-3400 Hz: 10 dB clear, under
+  over -6 dB heard, under -15 dB masked: a NOTE, since the effect is then not heard on a phone), `speech` (voice against music at 300-3400 Hz: 10 dB clear, under
   6 dB WARN), `ending` (cut dead = WARN unless `fade_out: 0`). `--sections` gives the drop; `--drop T` sets it.
 - **Tell Joe once:** his exports are louder than platforms play them (-8.7 to -12.8 LUFS) and three of four
   peak above 0 dBTP, which can distort on Instagram.
@@ -289,7 +311,9 @@ in the render summary). Fix, or say in the report why it stays.
 
 | Line starts | Means | Do |
 |---|---|---|
-| `exposure: ... face 34>53` | Face before and after the grade; `+local lift on N face(s) (41>60 found)`. | Read. |
+| `exposure: ... face 34>53` | Face before and after the grade; `+local lift on N face(s) (41>60 found, 27>44 at full strength)`; `whole picture x1.32` = the frame-wide lift. | Read. |
+| `exposure: ... the whole picture is brightened N%` | Done for a `face` box under 1.2% of the frame. | Box to `"faces"`, `"face": false`. |
+| `faces: ... the detector never finds a face in the listed box` | The box may be a guess: lifted at half strength, standing still. | Look at the still; fix or drop the box. |
 | `BLACK EASED` | A face sat on the frame's black; black stays raised on that shot. | Prefer another take. |
 | `levels: ... darkest 1% is N` | Milky blacks (over 20). | Check `pregrade`, the look, the take. |
 | `levels: ... brightest 1% is N` | Clipped (over 250). | Lower strength; `"look": "none"` only for a flash. |
@@ -306,6 +330,8 @@ in the render summary). Fix, or say in the report why it stays.
 | `title "...": the picture under it is bright` | | Move with `"y"`. |
 | `nat:` / `captions:` | Sound or captions that will not be made, and why. | Fix the clip. |
 | `end card at T s ...` | How the sign-off arrives and why. | `signoff_in` to override. |
+| `end card: ... its last N s are cut off` / `"signoff_clip" is set on the film but no clip is a sign-off card` | The tag is longer than its card / never shown. | Lengthen the black; add `"signoff"`. |
+| `"subject" changes nothing here` | The photo is held whole. | Nothing, or give it a move. |
 | `sign-off has no impact sound` | No kit found. | Set `sfx_dir`. |
 | `hole a-b s: the music's hit starts N ms before` | The mute was ended early to keep the hit whole. | Nothing; or move the hole. |
 | `a constant offset of N% ... taken out` | The track carried an offset. | Nothing. |
@@ -313,7 +339,10 @@ in the render summary). Fix, or say in the report why it stays.
 | `LUT not found` | `JOE_LUTS` unset or wrong; a full render stops. | `luts_fetch.sh`. `--no-luts` is never delivered. |
 | `faces:` / `photo framing:` | The detector is unavailable: no tracking, no found faces, photos framed on centre. | Install onnxruntime or give boxes. |
 
-`qc.py` and `sound_qc.py` print PASS / WARN / FAIL / NOTE lines of their own (exit 1 on a FAIL).
+`qc.py` and `sound_qc.py` print PASS / WARN / FAIL / NOTE lines of their own (exit 1 on a FAIL). `qc.py`
+`WARN edges`: a black bar of any depth (matte too) along a whole side on most of the film, a letterbox; a bar
+on a few frames is a NOTE. "Tasteful" for the end card means the automatic choice: no pop after a quiet ending.
+`cuts.py --sheet` shows the card where it stands, not its fade.
 
 ## 8. Environment
 
@@ -349,3 +378,9 @@ The looks on raw footage; S-Log3, HLG/PQ; the speech clean-up, captions and duck
 tapped beats; the local face lift on a face that moves (never watched in motion); the face floor on a phone;
 `signoff_clip` with Joe's real tag (synthetic tags only); the `instagram` and `youtube` presets on a real
 upload; the pre-grade thresholds against camera originals; the frame-rate heuristic at `--check`.
+
+Known blind spots of the checks: `sound_qc.py` does not find a click under 4 times its surroundings inside loud
+music, nor a splice without `--edl`; the pre-grade measure cannot tell haze from a matte grade (a camera-tagged
+file gets half the reduction and the line says it is a guess); `rules_check.py` sees no burned-in title; the
+`people` groups go by clothes colour and miss the same person in other clothes or light, so check neighbours
+on the sheet; `levels` reads a listed box that the detector never confirms where the box was drawn.

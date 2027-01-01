@@ -19,7 +19,7 @@ The timeline, cut list and first inspector are written as static HTML so the pag
 script adds the playhead, scrubbing, zoom, selection and keyboard (Space, arrows, J/K/L). Cut points start from the EDL
 and are then checked against the rendered film: each one is moved to the frame where the picture really changes when
 that is within a couple of frames, so the markers match what the viewer shows."""
-import array, base64, hashlib, html, json, math, os, re, subprocess, sys, tempfile
+import array, atexit, base64, hashlib, html, json, math, os, re, shutil, subprocess, sys, tempfile
 
 BUDGET = 10e6   # target page size in bytes; the proxy bitrate is chosen to fit
 LOOKS = {"club": "#c9486c", "room": "#3d9d96", "street": "#c99a3e", "none": "#7b8494", "gap": "#3a3d44"}
@@ -208,6 +208,7 @@ def main():
     if rules is not None and not isinstance(rules.get("checks"), list):
         sys.exit("review.py: --rules must be the output of rules_check.py --json")
     tmp = tempfile.mkdtemp(prefix="joe-review-")
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)    # also on an error exit: nothing is left behind
     st = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                                     "stream=r_frame_rate,width,height,nb_frames:format=duration", "-of", "json", film],
                                    capture_output=True, text=True).stdout)
@@ -387,6 +388,14 @@ def main():
                     sections.append({"f": fa, "nf": fb - fa, "label": str(x.get("label", "section")), "energy": x.get("energy"),
                                      "band": "%g–%g s a shot" % (band[0], band[1]) if isinstance(band, list) and len(band) == 2 else "",
                                      "txt": str(x.get("label", "section"))})
+            # a sliver (under half a second, such as the last frames of the track) is no section to read: it joins
+            # the section before it, so the ruler has no 2 px block with a label hanging out of it
+            k_ = 1
+            while k_ < len(sections):
+                if sections[k_]["nf"] < 0.5 * fps and sections[k_]["f"] == sections[k_ - 1]["f"] + sections[k_ - 1]["nf"]:
+                    sections[k_ - 1]["nf"] += sections.pop(k_)["nf"]
+                else:
+                    k_ += 1
             drops = sorted({fr0(float(d) + off, fps, nf) for d in src_sec.get("drops") or [] if 0 <= float(d) + off < total})
         except (KeyError, TypeError, ValueError):
             sys.exit("review.py: --sections must be the output of sections.py (sections with start, end, label; drops)")
@@ -560,7 +569,7 @@ button.tc:hover{background:var(--panel2)}input.tc{width:128px;background:#000;bo
 .fx.rt .lb{position:absolute;left:auto;right:100%;top:0;border-radius:3px 0 0 3px}.fx.sel .lb{background:var(--accent);color:#111}.fx{background:var(--sfx);color:#fff;overflow:visible;border-left:2px solid #b6f0bf;border-radius:0 3px 3px 0}
 .fx .lb{padding:0 5px 0 4px;background:var(--sfx);border-radius:0 3px 3px 0;left:0}.fx.miss{background:repeating-linear-gradient(45deg,#6b3b3b,#6b3b3b 4px,#4b2a2a 4px,#4b2a2a 8px)}.fx.miss .lb{background:#6b3b3b}
 .mu{background:var(--mu);color:#bfe9e3}.mu svg{position:absolute;inset:0;width:100%;height:100%}.mu path{fill:var(--wave)}.mu .lb{position:sticky;background:rgba(18,40,38,.8);border-radius:3px;margin:2px 0;line-height:14px;font-size:10px}
-.hsg,.tsg{height:24px}.sg{color:#fff;opacity:.92}.sg .lb{font-size:10px;line-height:18px;text-transform:uppercase;letter-spacing:.05em}
+.hsg,.tsg{height:24px}.sg{color:#fff;opacity:.92}.sg .lb{font-size:10px;line-height:18px;text-transform:uppercase;letter-spacing:.05em;white-space:nowrap}.sg{overflow:hidden}.sg .lb.nofit{visibility:hidden}
 .dp{position:absolute;top:0;bottom:0;width:0;border-left:2px dashed #ff6b5e;z-index:5;pointer-events:none}.dp:before{content:"DROP";position:absolute;left:2px;top:30px;font-size:8px;font-weight:700;line-height:9px;color:#111;background:#ff6b5e;padding:0 3px;border-radius:0 2px 2px 0}
 .tv1 .clip.rf:after,.tv1 .clip.rw:after{content:"";position:absolute;left:0;right:0;top:0;height:5px;background:#ff5a5f}.tv1 .clip.rw:after{background:#f5d547}
 .rs,.rm{display:inline-block;padding:0 6px;border-radius:3px;font-weight:700;font-size:10px;color:#111;background:#6fcf7f;flex:none}.sFAIL .rs,.rm.sFAIL{background:#ff5a5f}.sWARN .rs,.rm.sWARN{background:#f5d547}
@@ -774,7 +783,10 @@ document.addEventListener('keydown',e=>{if(e.target===tci||e.ctrlKey||e.metaKey|
 const fz=()=>R.classList.toggle('nofocus',!document.hasFocus());addEventListener('focus',fz);addEventListener('blur',fz);fz();
 document.addEventListener('pointerdown',()=>{if(!document.hasFocus())window.focus();setTimeout(fz,0)},true);
 
-tab('i');ruler();hdr();render();inspect();band();
+/* a section label that is wider than its section is hidden (its name stays in the tooltip and the side panel) */
+function sgFit(){document.querySelectorAll('.clip.sg').forEach(el=>{const lb=el.querySelector('.lb');if(!lb)return;lb.classList.remove('nofit');lb.classList.toggle('nofit',lb.offsetWidth+6>el.clientWidth)})}
+addEventListener('resize',sgFit);new ResizeObserver(sgFit).observe(inner);
+tab('i');ruler();hdr();render();inspect();band();sgFit();
 })();
 </script></body></html>"""
 

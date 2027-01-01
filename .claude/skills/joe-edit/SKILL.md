@@ -48,7 +48,7 @@ vertical, never a forced frame rate, unless Joe asks.
 | `snap.py <edl> <beats.json>` | Reports each cut's distance from the beat grid; moves only cuts marked `"snap": true`. |
 | `review.py <edl> <film> <out.html> --stage "<name>" [--sections s.json] [--rules r.json]` | The editor view Joe watches in Claude Code. |
 | `qc.py <film.mp4> [--guide] [--draft]` | Delivery checks on an encoded file: loudness, true peak, silence, audio gaps, sync, tags, black bars or wedges at the frame edges. |
-| `sound_qc.py <film> [--edl edl] [--sections s.json] [--drop T]` | What a listener would catch, measured: clicks, the hole, clipping, offset, mono, the opening on a phone speaker, the drop's jump, masked effects, speech against music, the ending. |
+| `sound_qc.py <film> [--edl edl] [--sections s.json] [--drop T]` | What a listener would catch, measured: clicks, dropouts, the hole, clipping, a dead channel, offset, mono, sound out of step with the edit list, the opening on a phone speaker, the drop's jump, masked effects, speech against music, the ending. |
 | `cuts.py <film> [--json f] [--plan edl [--sheet s.jpg]]` | Cut and flash times of an edited film (not camera files; dissolves are not found; a burst is one flash event); `--plan <edl>` checks a rendered film against its edit list; with `--sheet`, a contact sheet of one frame per shot. |
 | `to_resolve_lua.py`, `to_resolve.py` | Resolve hand-off, only if he asks (reference.md 10). |
 | `selftest.py [--part N]` | Regression tests on synthetic footage (two to three minutes). Run after changing any script. |
@@ -100,18 +100,19 @@ Do them in this order. Each step names what it hands to the next.
    clip, burst entry, split panel and grid cell: darkest 1%, brightest 1%, face median, other faces found) and
    every warning. The ones that matter most: milky (darkest 1% above 20), clipped (above 250), a face under the
    floor of 50, under 40 or a silhouette, `edges:`, `split:`, `BLACK EASED`, a title on a bright background,
-   music ends early. Fix and redraft; unchanged clips come from a cache (`$JOE_CACHE`; environment variables: reference.md 8), so a redraft takes 20-40 s. Grain does
-   not survive the draft encode. Look at a still of every face shot.
+   music ends early. Fix and redraft; unchanged clips come from a cache (`$JOE_CACHE`; reference.md 8), so a
+   redraft takes 20-40 s. Grain does not survive the draft encode. Look at every face shot:
+   `cuts.py <draft> --plan <edl> --sheet s.jpg --tile 960 --cols 3`.
 9. **Review page.** `review.py <edl> <draft> <out.html> --stage "Rough cut" --sections s.json --rules r.json`
    and send it (see "Showing the work"). Take Joe's notes; repeat 5-9.
-10. **Full render.** `render.py <edl>` (5-15 min for a 25 s 1080p50 film with two files; longer on a busy machine). Never deliver a draft. Format is `"native"` unless
+10. **Full render.** `render.py <edl>` (2-15 min). Never deliver a draft. Format is `"native"` unless
     Joe asks for a 9:16 `"reel"`. For Instagram add `"deliver": ["master", "instagram"]` (16:9 stays 1920x1080);
     `"youtube"` is the third preset (reference.md 4). The render stops when a look's LUT is missing: fix
     `JOE_LUTS`. `--no-luts` output is not the look and is never delivered.
 11. **Delivery checks, in this order.**
     1. `qc.py <film>` on **every** deliverable (master, `.instagram.mp4`, `.youtube.mp4`): loudness within
        0.5 LU of -14 LUFS, true peak at or under -1 dBTP, no audio gaps, video starts at 0, no black bars at
-       the edges. `--guide` for a picture lock.
+       the edges (a letterbox is a WARN). `--guide` for a picture lock.
     2. `sound_qc.py <master> --edl <edl> --sections s.json`: nobody here can listen, so it measures what a
        listener would catch. A FAIL is not delivered. Fix every WARN or say in the report why it stays.
     3. `probe.sh <film> <dir>`, and `cuts.py <film> --plan <edl> --sheet <sheet.jpg>` for one frame of every
@@ -120,8 +121,7 @@ Do them in this order. Each step names what it hands to the next.
     4. `cuts.py <film> --plan <edl>`: planned cuts the picture does not show, and picture changes away from
        any planned cut (a pan, a strobe).
 12. **Deliver** the film and the editor view of the final (`review.py ... --stage "Final"` on the master). Say
-    what you chose and why, what was measured, and that nothing was watched in motion or heard. A film cut to a
-    guide is delivered as "picture lock, no music yet".
+    what you chose and why, what was measured, and that nothing was watched in motion or heard.
 
 ## Edit rules (his style; numbers are in `rules.md`)
 
@@ -146,11 +146,11 @@ Do them in this order. Each step names what it hands to the next.
 - **One texture device per film** (rule 6): a B&W run, or lo-fi inserts, or one of his devices: `split`,
   `grid`, `{"bars": 0.3}`, `"fit": "fisheye"`.
 - **Slow motion** only from 50/60 fps footage, `speed` 0.5-0.8, at most 2 clips. Follow the `Best here:` line
-  `--check` prints for each slowed clip: usually the film at `"fps"` 25, since optical flow (`"fps_mode":
-  "flow"`) is allowed only where it measured clean on that clip. Never frame-blend to slow. A lower film rate is
-  the one case where the delivery default gives way: every full-speed shot then shows every second frame, and
-  burst `frames`, the hole and every clip length must be re-set to whole frames. Tell Joe.
-- **Text.** One title (name left, date or place right) in the first 3 s for at most 4 s. Captions only for
+  `--check` prints for each slowed clip. Half speed of 50 fps footage stays in a 50 fps film: each frame shown
+  twice moves exactly like a 25 fps film would. Never lower the film's rate
+  for one slowed clip, never frame-blend to slow; optical flow (`"fps_mode": "flow"`) only where it measured
+  clean.
+- **Text.** One title or none (name left, date or place right) in the first 3 s for at most 4 s. Captions only for
   spoken lines that carry a joke or the story, on clips with `"nat": 1`.
 - **Beat.** Do not bend a good moment to a beat. Snap only cuts with nothing to protect, never the drop cut
   (reference.md 2).
@@ -189,9 +189,11 @@ via `"look"`. Detail and numbers: reference.md 3; limits: `rules.md` rule 4.
   face shot a `"face"` box (from `selects.json` or `faces.py`): the clip is exposed for that face. A wrong box
   exposes the shot for the wrong thing, so check them. Shots in the same room and light share a `"scene"`.
 - **Every face, not one.** A face that would still end under 60 gets a soft local lift, tracked through video:
-  the clip's `"face"`, the boxes in `"faces"` (list the people a group shot is about) and faces the detector
-  finds. `levels` warns under 50. `"face": false` switches the exposure off only: people in such a shot are
-  still read and warned about. A silhouette or "under 40" means the take is too dark: use another take.
+  the clip's `"face"`, the boxes in `"faces"` (a group: `faces.py --all` prints them) and faces the detector
+  finds. The lift is a gain of at most 1.6, less where the wall round the face would glow, so a face under
+  about 35 stays under the floor: `levels` warns under 50, and a silhouette or "under 40" means another take.
+  `"face": false` switches the frame-wide exposure off only: people are still read, and listed `"faces"` keep
+  their lift. Use that pair when `exposure` warns of a whole picture brightened for a small face.
 - **Graded sources.** The look assumes camera originals. Read the `pre-grade:` lines: a matte export gets a
   smaller share of the look. Override with `"pregrade"` (`false` = full look, `true` or a share) on a clip or
   the film. A grade with deep blacks cannot be detected: say `"pregrade": true`.
@@ -206,11 +208,13 @@ via `"look"`. Detail and numbers: reference.md 3; limits: `rules.md` rule 4.
 A photo is a clip: `{"src": "a.jpg", "in": 0, "out": 1.5, "move": "push"}` shows it for `out - in` seconds.
 Every step above applies; reference.md 5 has the moves, framing and panel rules.
 
-- **Selects.** `selects.py <photos...> --out dir` ranks stills into `photos.json` and sheets, then `faces.py`.
+- **Selects.** `selects.py <photos...> --out dir` ranks stills into `photos.json` and sheets (look at the
+  photos it names as "no face found": a back-lit profile is one), then `faces.py`.
   Start the edit list from the `spread` it prints, so one person does not fill three shots in a row; its
   `people` groups go by clothes colour and are a hint: look first.
 - **Moves** are slow (3-4% a second); under 0.8 s, hold. `punch` is the photo film's hit: at most two, on the
-  drop. Give a `"subject"` box when the shot is about a thing as well as a face.
+  drop. A punch always crops: a photo whose subject fills its frame holds instead. Give a `"subject"` box when
+  the shot is about a thing as well as a face.
 - **Check stills** wherever `--check` warns that a face, `keep` or `subject` box is cut, headroom is lost, a
   `split:` panel cannot hold its faces, or a framing is upscaled.
 - Give a split `"bleed": true`. A portrait photo is shown whole on a blurred fill, never stretched.
@@ -223,7 +227,7 @@ Every step above applies; reference.md 5 has the moves, framing and panel rules.
 When the only source is one of his finished films: `selects.py <film> --cuts --out dir`, take in/out points
 from the cut list it prints, and check a pick with `probe.sh --dense 10 --from S --to S`. Expect matte blacks,
 a reduced `pre-grade:` share, "flat picture" and faces near black: say so to Joe. Look for burned-in text and
-subtitles (`"subs_in_picture"`). Full notes: reference.md 9.
+subtitles (`"subs_in_picture"`); a burned-in title counts for rule 5 though no check sees it. reference.md 9.
 
 ## Showing the work inside Claude Code (Joe's preference)
 

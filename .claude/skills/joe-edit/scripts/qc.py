@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """qc.py <film.mp4> [--lufs -14] [--tp -1] [--draft] [--guide] : delivery checks on the ENCODED file, before Joe sees it.
 
-One line per check, PASS / FAIL / NOTE, exit 1 on any FAIL. Checks what a file can show:
+One line per check, PASS / WARN / FAIL / NOTE, exit 1 on any FAIL. Checks what a file can show:
   loudness     integrated loudness within 0.5 LU of the target (ebur128)
   true peak    at or below the ceiling, measured on the encoded audio (AAC overshoots the mix it was made from)
   audio gaps   every audio packet starts where the one before ended (a gap or overlap is a click or a sync slip)
@@ -12,12 +12,14 @@ One line per check, PASS / FAIL / NOTE, exit 1 on any FAIL. Checks what a file c
   edges        black bars and wedges at the frame's edges and corners, read at full size on two frames a second:
                black at the edge with picture right beside it along a straight line (scripts/picture.py). Expected
                only on a pillar or fisheye insert and a split on black; anywhere else a move or a crop has left
-               the picture. Needs numpy; without it the line says so
+               the picture. Bars along a whole side are found at any depth and any level (a letterbox, also a
+               matte one): on a few frames a NOTE, on nearly every frame a WARN. Needs numpy; without it the
+               line says so
+  silence      stretches of 1 s or more with nothing to hear (under -60 dB), with their times
 NOT checked here (look at the contact sheet): faces readable at phone size, titles inside the safe area, captions
 not clipped. What a listener would catch (clicks, the hole, mono, the drop, effects under the music, speech
 against music, the ending) is measured by scripts/sound_qc.py <film> --edl <edl>: run it next.
 --draft skips the resolution check (a draft is half size and never delivered).
-  silence      stretches of 1 s or more with nothing to hear (under -60 dB), with their times
 --guide is for a film cut to a guide track and handed over without it ("guide": true in the edit list's "music").
 Such a file is a PICTURE LOCK for Joe to add sound to, not a finished film, and the silence line says so. What
 does sound (speech, effects) is judged on its own: within 1 LU of the target, measured with silence gated out;
@@ -62,7 +64,7 @@ def main():
     def say(ok, name, text):
         nonlocal fails
         fails += ok is False
-        res.append(f"{'PASS' if ok else 'NOTE' if ok is None else 'FAIL'}  {name:11s} {text}")
+        res.append(f"{'WARN' if ok == 'WARN' else 'PASS' if ok else 'NOTE' if ok is None else 'FAIL'}  {name:11s} {text}")
 
     w, h = v["width"], v["height"]
     num, den = map(int, v["r_frame_rate"].split("/"))
@@ -134,19 +136,43 @@ def main():
         p = subprocess.Popen(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", f, "-an", "-vf",
                               f"fps={rate:.4f},scale=in_range=tv:out_range=pc,format=gray", "-f", "rawvideo", "-"],
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        hits, k = [], 0
+        hits, k, bars, bands, lit = [], 0, {}, [], 0
         while True:
             buf = p.stdout.read(w * h)
             if len(buf) < w * h:
                 break
-            found = pic.edge_scan(np.frombuffer(buf, np.uint8).reshape(h, w))
+            y_ = np.frombuffer(buf, np.uint8).reshape(h, w)
+            found = pic.edge_scan(y_)
+            full, bd = pic.bar_scan(y_)                    # bars of any depth, matte ones too
+            if bd:
+                lit += 1
+                bands.append(bd)
+            for b_ in full:
+                bars.setdefault(b_["side"], []).append(b_)
+                if not any(x["kind"] == "bar" and x["side"] == b_["side"] for x in found):
+                    found.append(b_)
             if found:
                 hits.append((k / rate, found))
             k += 1
         p.stdout.close()
         p.wait()
-        if not hits:
-            say(True, "edges", f"no black bar or wedge at an edge or corner ({k} frames read at full size)")
+        # A letterboxed or pillarboxed film: the same bar, ending on a hard line, on a quarter of the frames with
+        # picture or more, and on nearly all of them nothing but flat dark down to that depth (where the picture
+        # beside the bar is dark the hard line cannot be seen, but the band is still there)
+        whole = {}
+        for s_, v_ in bars.items():
+            d_ = int(np.median([b_["depth"] for b_ in v_]))
+            same = [b_ for b_ in v_ if abs(b_["depth"] - d_) <= 3]
+            if lit and len(same) >= max(0.25 * lit, 2) and sum(bd.get(s_, 0) >= d_ - 1 for bd in bands) >= 0.9 * lit:
+                whole[s_] = (d_, int(np.median([b_["level"] for b_ in same])), len(same))
+        if whole:
+            say("WARN", "edges", "; ".join(f"a bar {d_} px deep (level {l_}) along the whole {s_} edge, on every frame with picture "
+                                           f"(its hard edge shows on {n_} of {lit})" for s_, (d_, l_, n_) in whole.items())
+                + f": the film is {'letterboxed' if set(whole) & {'top', 'bottom'} else 'pillarboxed'}. Joe's films fill their "
+                "frame: the source carries the bars (crop it with \"focus\"/\"size\", or pick the clean original) or the "
+                "film's \"size\" does not match the footage")
+        elif not hits:
+            say(True, "edges", f"no black bar or wedge at an edge or corner, at any depth ({k} frames read at full size)")
         else:
             runs = []                                      # frames in a row with the same kind of finding are one stretch
             for t, found in hits:

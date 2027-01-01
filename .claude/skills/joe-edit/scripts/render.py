@@ -65,10 +65,12 @@ Needs ffmpeg and ffprobe on PATH and python3 with numpy. Optional: Node + Playwr
 
   "clips": [
     {"src": "a.mov", "in": 3.2, "out": 5.0,    # seconds in the source
-     "speed": 1.0,                             # constant speed. Slow motion never interpolates: below
-                                               # (film fps / source fps) frames repeat, and --check warns "slow motion"
-                                               # (0.5 from 50 fps footage in a 50 fps film moves like 25 fps footage;
-                                               # set the film's "fps" to 25 to play every frame once)
+     "speed": 1.0,                             # constant speed. Below (film fps / source fps) frames repeat, and
+                                               # --check warns "slow motion" and says what is best ("Best here"):
+                                               # 0.5 from 50 fps footage in a 50 fps film shows each frame twice,
+                                               # which moves exactly like the same shot in a 25 fps film, so the
+                                               # film keeps its rate. In-between frames are only made when the
+                                               # clip asks for them ("fps_mode": "flow", below)
      "ramp": [[0, 4], [1.0, 0.5], [2.0, 4]],   # or a speed ramp: [seconds after "in", speed]; "ease": true glides
      "reverse": false, "freeze": 0.8,          # play backwards; hold the last frame (seconds, or {"dur","flash"})
      "nat": 0.0,                               # natural-sound level 0..1 (0.25x-4x speed only; not with ramp/reverse).
@@ -87,9 +89,16 @@ Needs ffmpeg and ffprobe on PATH and python3 with numpy. Optional: Node + Playwr
                                                # false = looked at, no face to expose for (faces.py and --check
                                                # stop asking). It switches the exposure off and nothing else:
                                                # faces in the shot are still found, read and warned about in
-                                               # "levels". A face already bright is not lifted further
+                                               # "levels", and boxes listed in "faces" still get their local
+                                               # lift (that pair, "face": false + "faces": [box], lifts a small
+                                               # face without brightening the whole picture for it). A face
+                                               # already bright is not lifted further
      "faces": [[x0, y0, x1, y1], ...] | false, # more faces the shot is about (a group): each one that would
-                                               # end under grade.face_floor_aim gets its own soft local lift.
+                                               # end under grade.face_floor_aim gets its own soft local lift
+                                               # (an exposure gain of at most 1.6, held back where the wall
+                                               # round the face would glow). A photo move keeps these boxes in
+                                               # frame like the faces it finds. On video a box the detector
+                                               # never confirms is lifted at half strength, and said.
                                                # Default: faces the detector finds on most of the clip that
                                                # are not much smaller than the largest (dark small ones on the
                                                # frame's black are reported, not lifted). false = only "face"
@@ -106,8 +115,9 @@ Needs ffmpeg and ffprobe on PATH and python3 with numpy. Optional: Node + Playwr
                                                # "speed": 0.8333 plays 60 fps footage frame for frame at 50
                                                # "fps_mode": "flow": a slowed plain clip gets in-between frames made
                                                # by optical flow instead of showing each frame twice. Only where
-                                               # --check measured it clean on this clip (it says "Best here: ...");
-                                               # no ramp, reverse, burst, split or grid
+                                               # --check measured it clean on this clip (it says "Best here: ...";
+                                               # a clip it cannot test is called UNTESTED); no ramp, reverse, burst,
+                                               # split or grid, and at speed 1 or more it does nothing (warned)
      "fx": "bw"|"flash"|"strobe"|"shake"|"invert"|"cctv" or a list,   # flash = white pop decaying over 0.12 s
      "punch": 0.12,                            # zoom pulse on every beat (needs "beat"), else once at the clip head
      "trans": "whip"|"whip-right"|"whip-up"|"whip-down"|"dissolve",   # transition INTO this clip from the one
@@ -211,14 +221,20 @@ Rules the renderer enforces: every segment is a whole number of frames and bound
 (no drift against the music); sound is built on its own sample-accurate timeline; sources are converted to BT.709
 before grading (BT.601, full range, HLG/PQ; S-Log only when the clip says so); LUT strength is the share of the LUT.
 Grade per clip (one grade; its numbers are the look's keys in style.json): denoise -> black point -> face lift
-(mid-tones only, black pinned, hue kept; needs the clip's "face" box) -> LUT at "strength" -> halation (a warm glow on
-lights) -> black trimmed back to grade.black_target (8/255) and highlights rolled off under 245 -> local face lift
--> saturation -> sharpen -> grain -> vignette (not on split or grid cells). "look": "none" skips all of it.
+(mid-tones only, black pinned, hue kept; needs the clip's "face" box) -> local face lift -> LUT at "strength" ->
+halation (a warm glow on lights) -> black trimmed back to grade.black_target (8/255) and highlights rolled off
+under 245 -> saturation -> sharpen -> grain -> vignette (not on split or grid cells). "look": "none" skips all of it.
 Local face lift: a face ("face", "faces", or found) that would still end under grade.face_floor_aim (60) is
-raised to it through a feathered oval on its box: a shadows-only curve (levels under 5 untouched, nothing over
-60% changed), so the frame's black and everything away from the face stay where they were. On video the oval
-follows the face (detector sightings every 0.25 s, joined into a track). The exposure line says
-"+local lift on N face(s) (41>60 found)".
+raised towards it through a feathered oval on its box: an exposure gain of at most grade.spot.gain (1.6) on the
+shadows and mid-tones (levels under 5 untouched, fading out towards the highlights), so the frame's black and
+everything away from the face stay where they were. It is a limit on purpose: a face at 27 ends near 44, not
+60, and "levels" then says it is under the floor (at 2.2 times the face fogged, the codec's blocks showed and
+the wall behind it glowed). Where the ring round a face would rise by more than grade.halo_max (8 levels) the
+lift is held back further ("held back, its surroundings would glow"). On video the oval follows the face: the
+detector looks every 0.25 s of the clip however long it is, and the track between two looks is a smooth curve.
+The exposure line says "+local lift on N face(s) (41>60 found, 27>44 at full strength, surroundings +5)"; it also
+says ", whole picture x1.32" when the frame-wide lift for the "face" box brightens the whole picture by a fifth
+or more, and warns when that is done for a box under 1.2% of the frame.
 Already-graded sources: the look is made for camera originals. Per source the black floor is measured (darkest
 0.5% of luma over a few frames): a camera file in a dark room reaches under 10, a matte export sits at 14-30.
 From grade.pregrade.floor_lo (10) to floor_hi (22) the share of the look (LUT strength, saturation, halation,
@@ -258,6 +274,7 @@ sys.path.insert(0, HERE)
 import picture as pic                                      # the local face lift, edge scan, pre-grade test
 SKILL = os.path.dirname(HERE)
 STYLE = json.load(open(os.path.join(SKILL, "style.json")))
+pic.SPOT.update({k: v for k, v in (STYLE.get("grade", {}).get("spot") or {}).items() if k in pic.SPOT})
 FONT_DEFAULTS = [os.path.join(SKILL, "fonts", "BebasNeue-Regular.ttf"),
                  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
 SR = 48000
@@ -348,6 +365,7 @@ def probe(src):
     tags = {str(k).lower(): str(x) for k, x in (j.get("format", {}).get("tags") or {}).items()}
     cam = any(k in tags for k in ("make", "model", "com.apple.quicktime.make", "com.android.version", "com.android.manufacturer")) \
         or tags.get("major_brand", "").strip().upper().startswith("XAVC")
+    p["camera"] = bool(cam)
     p["encoded"] = bool(not cam and re.match(r"(lavf|handbrake|davinci|adobe|blackmagic|capcut|premiere|final cut|vegas)",
                                              tags.get("encoder", "").lower()))
     if v:
@@ -1105,8 +1123,13 @@ class Render:
                                        f"footage cut down to {float(p['fps']):g} (one frame in {cad['period'] + 1} missing). Slowed, "
                                        "that jump shows; the camera original would not have it"}[cad["kind"]]
                     warn(f"slow motion: {where} {name} {c['in']:.2f}-{c['out']:.2f} s {what}")
+            if c.get("fps_mode") == "flow" and not c.get("ramp") and float(c.get("speed", 1)) >= 1:
+                warn(f"slow motion: {where} has \"fps_mode\": \"flow\" at speed {float(c.get('speed', 1)):g}: in-between "
+                     "frames are only made for a constant speed below 1, so it does nothing here. Take it off")
             if float(p["fps"]) * slow < self.fpsf * 0.99 and c.get("fps_mode") != "blend":
-                if slow < 1 and float(p["fps"]) * slow >= 23.9:
+                shown = self.fpsf / max(float(p["fps"]) * slow, 1e-6)   # film frames per source frame
+                even = abs(shown - round(shown)) < 0.01                 # every picture stands for the same time
+                if slow < 1 and (float(p["fps"]) * slow >= 23.9 or c.get("fps_mode") == "flow"):
                     ft = None
                     if not c.get("ramp") and getattr(self, "mode", None) in ("check", "render") and "burst" not in where \
                             and "split" not in where and "grid" not in where:
@@ -1121,29 +1144,48 @@ class Render:
                                                    f"which measure clean on this clip ({nums}; limits 0.3% / 1% / 1%). Still look "
                                                    "at hands and faces in the rendered shot")
                         else:
+                            made = self.fpsf / max(float(p["fps"]) * slow, 1e-6)
                             warn(f"slow motion: {where} asks for optical-flow in-between frames (\"fps_mode\": \"flow\") but "
                                  + (f"they do NOT measure clean on this clip ({nums}; limits 0.3% / 1% / 1%): hands and edges "
-                                    "will tear" if ft else "the test could not be run")
-                                 + f". Take \"fps_mode\" off and deliver this film at \"fps\": {lower}, where {slow}x of "
-                                 f"{float(p['fps']):g} fps footage shows every frame once")
+                                    "will tear" if ft else "the test could not be run on this clip, so they are UNTESTED")
+                                 + (f". At {slow}x the interpolator has to make {made - 1:.1f} pictures for every real one "
+                                    f"({float(p['fps']) * slow:.0f} real pictures a second), more than the test covers"
+                                    if float(p["fps"]) * slow < 23.9 else "")
+                                 + ". Take \"fps_mode\" off: "
+                                 + (f"the shot then shows each frame {round(shown)} times, evenly, and the rest of the film "
+                                    "keeps its frame rate" if even and float(p["fps"]) * slow >= 23.9 else
+                                    "slow only to 0.5x of 50/60 fps footage, where every frame is shown twice, evenly"))
                     else:
                         if ft and ft["clean"]:
                             adv = (f"Best here: \"fps_mode\": \"flow\" on this clip. Optical-flow in-between frames measure clean on it "
                                    f"({nums}), so it plays smooth at {self.fpsf:g} fps. Or set the film's \"fps\" to {lower}")
+                        elif even:
+                            # Measured on a 50 fps film with one half-speed shot: each frame shown twice at 50 fps is
+                            # on screen exactly as long as each frame shown once at 25 fps, so the slowed shot looks
+                            # the same either way, while at 25 fps every full-speed shot loses half its frames (a pan
+                            # stepped 10-21 px a frame instead of 4-14).
+                            adv = (f"Best here: keep it as it is, in a film at the footage's {self.fpsf:g} fps. Each frame of this "
+                                   f"shot is shown {round(shown)} times, evenly, which looks exactly like the same shot in a "
+                                   f"{lower} fps film; a {lower} fps film would change nothing in this shot and take every "
+                                   "second frame out of all the full-speed shots (measured: worse judder on every pan). "
+                                   + (f"Optical flow is NOT clean on this clip ({nums}; limits 0.3% / 1% / 1%): do not "
+                                      "interpolate it. " if ft else "")
+                                   + "Say in the \"why\" that the shot moves like "
+                                   f"{lower} fps footage. Only a film made mostly of slowed shots is better at \"fps\": {lower}")
                         elif ft:
-                            adv = (f"Best here: set the film's \"fps\" to {lower} so slowed clips play every frame once. Optical flow "
-                                   f"is NOT clean on this clip ({nums}; limits 0.3% / 1% / 1%): do not interpolate it. Or keep the "
-                                   "doubled frames if Joe accepts that (say so in the \"why\"). The lower rate is for "
-                                   "the whole film: every full-speed shot then shows every second frame of its "
-                                   f"{float(p['fps']):g} fps footage, and a file that already misses frames keeps that jump. "
-                                   "Weigh it against this one shot and tell Joe the film is not at the footage's rate")
+                            adv = (f"Best here: change \"speed\" so every frame is shown a whole number of times (0.5 of 50/60 fps "
+                                   f"footage); at {slow}x the frames repeat unevenly (a judder). Optical flow is NOT clean on this "
+                                   f"clip ({nums}; limits 0.3% / 1% / 1%): do not interpolate it. A film at \"fps\": {lower} also "
+                                   "plays this shot evenly, but it is for the whole film: every full-speed shot then loses "
+                                   "frames. Weigh it against this one shot and tell Joe the film is not at the footage's rate")
                         else:
                             adv = ("Keep it if Joe accepts that (say so in the \"why\"), or set the film's \"fps\" to "
-                                   f"{lower} so slowed clips play every frame once")
+                                   f"{lower} so slowed clips play every frame once (that costs every full-speed shot frames)")
                         note("slow motion", name,
                              f"at {slow}x gives {float(p['fps']) * slow:.1f} source frames per second in a {self.fpsf:.3f} fps "
                              "film: every frame is shown more than once, so the shot moves like "
-                             f"{float(p['fps']) * slow:.0f} fps footage (even, not a stutter, but less smooth than the rest). "
+                             f"{float(p['fps']) * slow:.0f} fps footage ("
+                             + ("even, not a stutter, but less smooth than the rest" if even else "and unevenly: a judder") + "). "
                              + adv, where)
                 elif slow < 1:
                     note("slow motion", name,
@@ -1497,6 +1539,9 @@ class Render:
         are a slap, so the card then fades up from black. "auto" measures the music: the last second before the
         card against the loudest three seconds of the film (within 6 dB = loud)."""
         self.card_notes = []
+        if self.edl.get("signoff_clip") and not any(it["kind"] == "black" and it["c"].get("signoff") for it in self.items):
+            warn("\"signoff_clip\" is set on the film but no clip is a sign-off card, so the tag is never shown. End the "
+                 "film on {\"black\": 2, \"signoff\": true}")
         for it in self.items:
             c = it["c"]
             if it["kind"] != "black" or not c.get("signoff"):
@@ -1528,6 +1573,12 @@ class Render:
                 tag.setdefault("in", 0.0)
                 tag["nat"] = float(tag.get("nat", 1.0)) if p["audio"] else 0.0
                 tag["still"] = bool(p.get("still"))
+                if not tag["still"] and p["vdur"] - float(tag["in"]) > d + 0.05:
+                    warn(f"clips[{it['idx']}]: the sign-off clip runs {p['vdur'] - float(tag['in']):.2f} s and the card is {d:.2f} s: "
+                         f"its last {p['vdur'] - float(tag['in']) - d:.2f} s are cut off"
+                         + (f" (and the card fades out over its last {fo:.2f} s)" if fo > 0 else "")
+                         + f". Make the card {{\"black\": {math.ceil((p['vdur'] - float(tag['in'])) * 10) / 10:g}}} to show it whole, "
+                         "or give the tag an \"in\"")
                 if not tag["still"] and p["vdur"] - float(tag["in"]) < d - 0.02:
                     self.card_notes.append(f"clips[{it['idx']}] sign-off clip is {p['vdur'] - float(tag['in']):.2f} s, the card {d:.2f} s: "
                                            "its last frame is held")
@@ -1632,15 +1683,19 @@ class Render:
         span = max(c["out"] - c["in"], 0.04)
         sw = 480
         sh = int(round(sw * p["h"] / p["w"] / 2)) * 2
-        vf = ",".join(head + [f"fps={5 / span:.5f}:start_time={span / 10:.4f}" if span > 0.25 else "null",
-                              f"scale={sw}:{sh}:flags=area:in_color_matrix={mtx}:in_range={rng}", "format=rgb24"])
+        # five frames picked by number at 10, 30, 50, 70 and 90% of the clip (an fps filter gave four, each a tenth
+        # of the clip late, so a followed face was read beside its box)
+        fs_ = float(p["fps"]) if not p.get("still") else 25.0
+        pick = sorted({int(round(span * (0.1 + 0.2 * k_) * fs_)) for k_ in range(5)}) if span > 0.25 else list(range(5))
+        vf = ",".join(["select='" + "+".join(f"eq(n,{i_})" for i_ in pick) + "'"] + head +
+                      [f"scale={sw}:{sh}:flags=area:in_color_matrix={mtx}:in_range={rng}", "format=rgb24"])
         if p.get("still"):                                 # one picture; ffmpeg returns nothing for -ss on an image
             vf = ",".join(head + [f"scale={sw}:{sh}:flags=area:in_color_matrix={mtx}:in_range={rng}", "format=rgb24"])
             raw = ff_raw(["-i", c["src"], "-vf", vf, "-frames:v", "1", "-f", "rawvideo", "-"],
                          "sampling " + os.path.basename(c["src"]))
         else:
-            raw = ff_raw(["-ss", f"{c['in']:.4f}", "-t", f"{span:.4f}", "-i", c["src"], "-vf", vf, "-frames:v", "5",
-                          "-f", "rawvideo", "-"], "sampling " + os.path.basename(c["src"]))
+            raw = ff_raw(["-ss", f"{c['in']:.4f}", "-t", f"{span + 2 / fs_:.4f}", "-i", c["src"], "-an", "-vf", vf,
+                          "-vsync", "0", "-frames:v", "5", "-f", "rawvideo", "-"], "sampling " + os.path.basename(c["src"]))
         n = len(raw) // (sw * sh * 3)
         if not n:
             m = {"blk": 0.0, "fv": None, "fy": None, "noise": 0.0, "wht": 255.0}
@@ -1648,9 +1703,8 @@ class Render:
             a = np.frombuffer(raw[:n * sw * sh * 3], np.uint8).reshape(n, sh, sw, 3).astype(np.float32)
             y = a @ np.array([0.2126, 0.7152, 0.0722], np.float32)
             fv = fy = None
-            # source time of each sampled frame (the fps filter takes them at 10, 30, 50, 70 and 90% of the clip)
-            times = [c["in"]] * n if p.get("still") else \
-                [c["in"] + (span * (0.1 + 0.2 * k_) if span > 0.25 else k_ / float(p["fps"])) for k_ in range(n)]
+            # source time of each sampled frame
+            times = [c["in"]] * n if p.get("still") else [c["in"] + pick[k_] / fs_ for k_ in range(n)]
             if c.get("face"):
                 prim = next((f_ for f_ in self.clip_faces(c) if f_["role"] == "face"), None)
                 per, bx = [], []
@@ -1700,19 +1754,6 @@ class Render:
             tmp = f"{path}.{threading.get_ident()}"
             with open(tmp, "w") as f:
                 f.write(f"LUT_3D_SIZE {n}\n" + "\n".join("%.5f %.5f %.5f" % tuple(x) for x in out.tolist()) + "\n")
-            os.replace(tmp, path)
-        return path
-
-    def window_file(self, box, tw, th):
-        """The face window as a small image ffmpeg can read (binary PPM, written without any image library)."""
-        w, h = max(tw // 8, 16), max(th // 8, 16)
-        key = hashlib.sha256(json.dumps([[round(v, 4) for v in box], w, h]).encode()).hexdigest()[:12]
-        path = os.path.join(self.tmp, f"win{key}.ppm")
-        if not os.path.exists(path):
-            m8 = np.clip(self.face_window(h, w, box) * 255 + 0.5, 0, 255).astype(np.uint8)
-            tmp = f"{path}.{threading.get_ident()}"
-            with open(tmp, "wb") as f:
-                f.write(b"P6\n%d %d\n255\n" % (w, h) + np.repeat(m8[:, :, None], 3, axis=2).tobytes())
             os.replace(tmp, path)
         return path
 
@@ -1778,10 +1819,12 @@ class Render:
             return None
         return fc, det
 
+    TRACK_EVERY = 0.25        # seconds of source between two looks for faces in a video clip
+
     def face_tracks(self, c):
         """Faces followed through a clip: [{"t": [source s], "box": [[x0, y0, x1, y1]], "share": 0..1}]. The detector
-        looks at a frame every quarter second (3 to 12 frames; one for a burst entry) and sightings are joined by
-        position. A photo gives its faces as one sighting each. Kept on disk beside the part cache."""
+        looks at a frame every quarter second (at least 3 frames; one for a burst entry) and sightings are joined
+        by position. A photo gives its faces as one sighting each. Kept on disk beside the part cache."""
         p = probe(c["src"])
         if p.get("still"):
             return [{"t": [0.0], "box": [list(b_)], "share": 1.0} for b_ in self.still_faces(c["src"])]
@@ -1795,7 +1838,7 @@ class Render:
             st = os.stat(c["src"])
             os.makedirs(cdir, exist_ok=True)
             disk = os.path.join(cdir, "tracks-" + hashlib.sha256(
-                f"{os.path.abspath(c['src'])}|{st.st_size}|{st.st_mtime_ns}|{key[1]}|{key[2]}|1".encode()).hexdigest()[:32] + ".json")
+                f"{os.path.abspath(c['src'])}|{st.st_size}|{st.st_mtime_ns}|{key[1]}|{key[2]}|3".encode()).hexdigest()[:32] + ".json")
             if os.path.exists(disk):
                 self._tracks[key] = json.load(open(disk))
                 return self._tracks[key]
@@ -1806,13 +1849,19 @@ class Render:
         if d:
             try:
                 span = max(t1 - t0, 0.04)
-                n = int(min(max(round(span / 0.25), 3 if span > 0.3 else 1), 12))
-                times = [t0 + span * (k + 0.5) / n for k in range(n)]
+                # a sighting every quarter second however long the clip is (a cap of 12 a clip used to leave an 8 s
+                # hold with one every 0.67 s: the window lost a moving face); 240 = a minute
+                # frames are picked by number, so each sighting carries the time of the frame it was made on (an
+                # fps filter hands back the LAST frame of each interval: every sighting was then half an interval
+                # late, and the window trailed a moving face by an eighth of a second)
+                fs_ = float(p["fps"])
+                idx = pic.sighting_frames(span, fs_, self.TRACK_EVERY)
+                times = [t0 + i_ / fs_ for i_ in idx]
                 sw = 640
                 sh = int(round(sw * p["h"] / p["w"] / 2)) * 2
-                raw = ff_raw(["-ss", f"{times[0]:.4f}", "-t", f"{span:.4f}", "-i", c["src"], "-vf",
-                              f"fps={n / span:.5f}:start_time=0:round=near,scale={sw}:{sh}:flags=bilinear,format=rgb24",
-                              "-frames:v", str(n), "-f", "rawvideo", "-"], "finding faces in " + os.path.basename(c["src"]))
+                raw = ff_raw(["-ss", f"{t0:.4f}", "-t", f"{span + 2 / fs_:.4f}", "-i", c["src"], "-an", "-vf",
+                              "select='" + "+".join(f"eq(n,{i_})" for i_ in idx) + f"',scale={sw}:{sh}:flags=bilinear,format=rgb24",
+                              "-vsync", "0", "-f", "rawvideo", "-"], "finding faces in " + os.path.basename(c["src"]))
                 k = len(raw) // (sw * sh * 3)
                 fr = np.frombuffer(raw[:k * sw * sh * 3], np.uint8).reshape(k, sh, sw, 3)
                 tracks = pic.link_tracks([d[1].all(f_) for f_ in fr], times[:k])
@@ -1954,7 +2003,7 @@ class Render:
                 except OSError:
                     pass
         P = dict(pic.PREGRADE, **{k: v_ for k, v_ in STYLE["grade"].get("pregrade", {}).items() if k in pic.PREGRADE})
-        share, why = pic.pregrade_share(st, encoded=bool(p.get("encoded")), mark=st.get("mark"), P=P)
+        share, why = pic.pregrade_share(st, encoded=bool(p.get("encoded")), mark=st.get("mark"), P=P, camera=bool(p.get("camera")))
         self._pg[src] = (share, why, True)
         self._pgst = getattr(self, "_pgst", {})
         self._pgst[src] = st
@@ -1978,8 +2027,8 @@ class Render:
             if probe(s_).get("still") and len(stills) > 3:
                 continue
             out.append(f"pre-grade: {os.path.basename(s_)} reads as already graded ({r[1]}): the look goes on at "
-                       f"{r[0] * 100:.0f}% (LUT, saturation, halation, sharpening, grain, vignette; black point and face "
-                       "lift in full)")
+                       f"{r[0] * 100:.0f}% (LUT, saturation, halation, sharpening, vignette, and on video grain; black point "
+                       "and face lift in full)")
         if len(stills) > 3:
             out.append(f"pre-grade: {len(stills)} of {n_st} photos read as already graded (black floor "
                        f"{min(self._pgst[s_]['floor'] for s_, _ in stills):.0f}-"
@@ -2015,7 +2064,10 @@ class Render:
         g["strength"] = round(float(g.get("strength", 0)) * k, 4)
         g["saturation"] = round(1 + (float(g.get("saturation", 1)) - 1) * k, 4)
         g["sharpen"] = round(float(g.get("sharpen", 0)) * k, 3)
-        g["grain"] = round(float(g.get("grain") or 0) * k, 2)
+        # a photo has no moving grain of its own, whatever its grade: it keeps the look's grain in full, or a held
+        # photo is a frozen frame among moving ones (measured: frame-to-frame change 0.01 against 0.11-0.20)
+        if not probe(c["src"]).get("still"):
+            g["grain"] = round(float(g.get("grain") or 0) * k, 2)
         g["vignette"] = round(float(g.get("vignette") or 0) * k, 4)
         if isinstance(g.get("halation"), dict):
             g["halation"] = dict(g["halation"], opacity=round(float(g["halation"].get("opacity", 0)) * k, 4))
@@ -2090,7 +2142,9 @@ class Render:
             p0 = px.astype(np.float32) / 255                       # (frames, h, w, 3), the source frame
             nfr, ph, pw, _ = p0.shape
             times = (m.get("times") or [c["in"]] * nfr)[:nfr]
-            faces = self.clip_faces(c) if c.get("face") is not False else []
+            faces = self.clip_faces(c)
+            if c.get("face") is False:                     # no face to expose the clip for; the faces the editor
+                faces = [f_ for f_ in faces if f_["role"] == "faces"]      # listed still get their own local lift
             prim = next((f_ for f_ in faces if f_["role"] == "face"), None)
 
             def boxes_of(f_):                              # the face in each sampled frame (it moves)
@@ -2125,6 +2179,13 @@ class Render:
                 return yl_, min(max((float(np.percentile(yl_, 0.5)) * 255 - bt) / 245, 0.0), 0.12)
 
             yl, b2 = sim(b)
+            # what black point, frame-wide lift and LUT did to the picture as a whole (mean luma against the source)
+            info["wide"] = round(float(np.clip((yl - b2) / (1 - b2), 0, 1).mean()) / max(float((p0 @ lum).mean()), 1e-4), 3)
+            if prim and gam < 0.995 and info["wide"] >= 1.25:
+                fb_ = prim["box"]
+                area = (fb_[2] - fb_[0]) * (fb_[3] - fb_[1])
+                if area < 0.012:
+                    info["wide_small"] = round(area * 100, 1)
             # every face the whole-frame grade leaves under the floor gets a local shadow lift through a feathered
             # window: weights are solved face by face on the sampled frames, through the LUT and the trim
             aim = float(G.get("face_floor_aim", 0))
@@ -2146,6 +2207,11 @@ class Render:
                         continue
                     cand.append((f_, bxs))
                 wts = [0.0] * len(cand)
+                # a listed box on video that the detector never confirms: the window cannot follow anyone, and if
+                # the box is a guess it lifts a patch of wall. Half strength, and said
+                seen_any = bool(self.face_tracks(c)) or Render._det not in (None, (None, None))
+                unseen = [f_["role"] in ("face", "faces") and not f_.get("track") and not probe(c["src"]).get("still")
+                          and seen_any and c.get("out", c["in"]) - c["in"] > 0.3 for f_, _ in cand]
 
                 def build():
                     return np.stack([pic.face_mask(ph, pw, [(bxs[k], w_ / SMAX) for (_, bxs), w_ in zip(cand, wts) if w_ > 0])
@@ -2155,19 +2221,56 @@ class Render:
                     f_["graded"] = round(now)
                     if now >= aim - 0.5:
                         continue
-                    lo, hi = 0.0, SMAX
+                    top = SMAX * (0.5 if unseen[j] else 1.0)
+                    lo, hi = 0.0, top
                     for _ in range(7):
                         wts[j] = (lo + hi) / 2
                         smask = build()
                         ym, bm = sim(b)
                         lo, hi = (wts[j], hi) if float(np.median(med(ym, bxs, bm))) < aim else (lo, wts[j])
                     wts[j] = round(hi, 3)
+                    if unseen[j]:
+                        info.setdefault("unseen", []).append([round(v, 3) for v in f_["box"]])
+                yl0, b20 = yl, b2
+
+                def ring_rise(j, y_now, b_now):             # how far the face's surroundings rise with it, 0-255
+                    bxs = cand[j][1]
+                    out = []
+                    for k in range(nfr):
+                        rm = pic.ring_mask(ph, pw, bxs[k], others=[o[1][k] for i_, o in enumerate(cand) if i_ != j])
+                        if rm.sum() >= 12:
+                            out.append(float(np.median(np.clip((y_now[k][rm] - b_now) / (1 - b_now), 0, 1))
+                                             - np.median(np.clip((yl0[k][rm] - b20) / (1 - b20), 0, 1))) * 255)
+                    return float(np.median(out)) if out else 0.0
+                hmax = float(G.get("halo_max", 0))
+                held = [False] * len(cand)
+                if any(wts) and hmax > 0:
+                    # the lift is held back where it would raise the surroundings of the face by more than
+                    # grade.halo_max levels: a face lifted out of a wall as dark as itself takes the wall with it,
+                    # and that glow is worse than a dim face (measured: a wall at 16 went to 35 around a head)
+                    for j in range(len(cand)):
+                        if wts[j] <= 0:
+                            continue
+                        smask = build()
+                        ym, bm = sim(b)
+                        if ring_rise(j, ym, bm) <= hmax:
+                            continue
+                        lo, hi = 0.0, wts[j]
+                        for _ in range(6):
+                            wts[j] = (lo + hi) / 2
+                            smask = build()
+                            ym, bm = sim(b)
+                            lo, hi = (wts[j], hi) if ring_rise(j, ym, bm) <= hmax else (lo, wts[j])
+                        wts[j] = round(lo, 3)
+                        held[j] = True
                 if any(wts):
                     smask = build()
                     yl, b2 = sim(b)
-                    for (f_, bxs), w_ in zip(cand, wts):
-                        if w_ > 0:
-                            info["spots"].append({"face": f_, "w": w_, "from": f_["graded"], "to": round(float(np.median(med(yl, bxs, b2))))})
+                    for j, ((f_, bxs), w_) in enumerate(zip(cand, wts)):
+                        if w_ > 0 or held[j]:
+                            info["spots"].append({"face": f_, "w": w_, "from": f_["graded"], "held": held[j],
+                                                  "to": round(float(np.median(med(yl, bxs, b2)))),
+                                                  "ring": round(ring_rise(j, yl, b2))})
                 else:
                     smask = None
             if pb is not None:
@@ -2282,14 +2385,27 @@ class Render:
         if vg > 0.001 and vig:
             f.append(f"vignette=angle={vg:.4f}")
         note = (f"black {b * 255:.0f} lift {gam:.2f}" + (" around the face only (bright frame)" if gam < 0.995 and local else "")
+                + (f", whole picture x{info['wide']:.2f}" if info.get("wide", 1) >= 1.2 else "")
                 + (f" trim {b2 * 255:.0f}" if b2 > 0.002 else "")
                 + (f" face {info['face'][0]}>{info['face'][1]}" if info.get("face") else "")
                 + (" noisy" if noise > STYLE["grade"]["noisy_above"] else ""))
         if nspot:
             note += (f" +local lift on {len(info['spots'])} face(s) (" + ", ".join(
                 f"{s_['from']}>{s_['to']}" + ("" if s_["face"]["role"] != "found" else " found")
-                + (" at full strength" if s_["w"] >= pic.SPOT["max"] - 0.01 else "") for s_ in info["spots"]) + ")"
+                + (" at full strength" if s_["w"] >= pic.SPOT["max"] - 0.01 else "")
+                + (" held back, its surroundings would glow" if s_.get("held") else "")
+                + (" box not confirmed by the detector" if [round(v, 3) for v in s_["face"]["box"]] in info.get("unseen", []) else "")
+                + (f", surroundings +{s_['ring']}" if s_.get("ring", 0) >= 4 else "") for s_ in info["spots"]) + ")"
                 + (", windows follow the faces" if moving else ""))
+        for bx in info.get("unseen", []):
+            warn(f"faces: {os.path.basename(c['src'])} {c['in']:.2f}-{c.get('out', c['in']):.2f} s: the detector never finds a face "
+                 f"in the listed box {json.dumps(bx)}, so its local lift stands still and is applied at half strength. If "
+                 "the box is a guess it lifts a patch of wall, and if the person moves the window stays behind: look at a "
+                 "still of the start and the end of the clip, or take the box out")
+        if info.get("wide_small"):
+            warn(f"exposure: {os.path.basename(c['src'])}: the whole picture is brightened {round((info['wide'] - 1) * 100)}% for a "
+                 f"\"face\" box that is {info['wide_small']}% of the frame. If the shot is not about that face alone, move the box "
+                 "to \"faces\" and set \"face\": false: the face then gets the local lift only and the picture stays as it is")
         for l_ in info["left"]:                            # said by the levels check, with what it measured
             self._left.add((c["src"], tuple(l_["box"])))
         if info["held"]:
@@ -2409,7 +2525,7 @@ class Render:
         p = probe(c["src"])
         fps = self.fpsf
         n = int(nf or max(1, round((c["out"] - c["in"]) * fps)))
-        key = (c["src"], json.dumps([c.get(k) for k in ("move", "keep", "face", "fit", "focus", "focus_y", "subject")]), n, tw, th, cell)
+        key = (c["src"], json.dumps([c.get(k) for k in ("move", "keep", "face", "faces", "fit", "focus", "focus_y", "subject")]), n, tw, th, cell)
         if key in self._sgeo:
             return self._sgeo[key]
         pw, ph, A = float(p["w"]), float(p["h"]), tw / th
@@ -2435,12 +2551,13 @@ class Render:
         if isinstance(c.get("keep"), list):
             keep = c["keep"]
         elif c.get("keep") is None:
-            fb = list(det) + ([c["face"]] if isinstance(c.get("face"), list) else [])
+            listed = [list(b) for b in (c.get("faces") or [])]     # faces the editor listed: the shot is about them too
+            fb = list(det) + ([c["face"]] if isinstance(c.get("face"), list) else []) + listed
             if fb:
                 big = max(b[3] - b[1] for b in fb)
                 for b in fb:
                     w_, h_ = b[2] - b[0], b[3] - b[1]
-                    if h_ >= 0.35 * big:                   # a far smaller face is a passer-by or a poster
+                    if h_ >= 0.35 * big or b in listed:    # a far smaller face is a passer-by or a poster
                         heads.append([max(b[0] - 0.3 * w_, 0), max(b[1] - HEAD * h_, 0), min(b[2] + 0.3 * w_, 1), min(b[3] + 0.3 * h_, 1)])
                 keep = [min(h[0] for h in heads), min(h[1] for h in heads), max(h[2] for h in heads), max(h[3] for h in heads)]
         if subj and c.get("keep") is not False:            # the subject joins what the framing may never crop
@@ -2452,12 +2569,13 @@ class Render:
                + [list(b) for b in (c.get("faces") or [])]) if c.get("keep") is None else []
         if fb_:
             big_ = max(b[3] - b[1] for b in fb_)
-            fb_ = [b for b in fb_ if b[3] - b[1] >= 0.35 * big_]
+            fb_ = [b for b in fb_ if b[3] - b[1] >= 0.35 * big_ or b in [list(x) for x in (c.get("faces") or [])]]
             hard = st([min(b[0] for b in fb_), min(b[1] for b in fb_), max(b[2] for b in fb_), max(b[3] for b in fb_)])
         elif keep and not subj:
             hard = keep
         must = None                                        # what the editor named: an explicit "keep" and the "subject"
-        named = ([c["keep"]] if isinstance(c.get("keep"), list) else []) + list(subj)
+        named = ([c["keep"]] if isinstance(c.get("keep"), list) else []) + list(subj) \
+            + ([list(b) for b in (c.get("faces") or [])] if c.get("keep") is None else [])
         if named:
             must = st([min(b[0] for b in named), min(b[1] for b in named), max(b[2] for b in named), max(b[3] for b in named)])
         mainc = None
@@ -2537,7 +2655,9 @@ class Render:
             ax = "x" if SW - 2 * hwF > SH - 2 * hwF / A else "y"
             span = (max(b[2] for b in fbs) - min(b[0] for b in fbs)) / SW if ax == "x" else (max(b[3] for b in fbs) - min(b[1] for b in fbs)) / SH
             cellfit = {"n": len(fbs), "whole": len(whole), "cut": len(cut), "axis": ax, "span": span,
-                       "show": 2 * hwF / SW if ax == "x" else 2 * hwF / A / SH, "focus_better": None}
+                       "show": 2 * hwF / SW if ax == "x" else 2 * hwF / A / SH, "focus_better": None,
+                       "boxes": [[round((b[0] - ox) / pw, 3), round((b[1] - oy) / ph, 3), round((b[2] - ox) / pw, 3),
+                                  round((b[3] - oy) / ph, 3)] for b in fbs]}
             if base != auto_base:
                 w2, c2 = count(auto_base)
                 if (len(c2), -len(w2)) < (len(cut), -len(whole)):
@@ -2666,7 +2786,8 @@ class Render:
             iw = max(min(must[2], x1_) - max(must[0], x0_), 0) * max(min(must[3], y1_) - max(must[1], y0_), 0)
             out_ = 1 - iw / max((must[2] - must[0]) * (must[3] - must[1]), 1e-9)
             if out_ > 0.06:
-                what = " and ".join(([chr(34) + "keep" + chr(34)] if isinstance(c.get("keep"), list) else []) + ([chr(34) + "subject" + chr(34)] if subj else []))
+                what = " and ".join(([chr(34) + "keep" + chr(34)] if isinstance(c.get("keep"), list) else []) + ([chr(34) + "subject" + chr(34)] if subj else [])
+                                    + ([chr(34) + "faces" + chr(34)] if c.get("faces") and c.get("keep") is None else []))
                 kb = keep or must
                 zfit = min(2 * base[2] / max(kb[2] - kb[0], 1), 2 * base[2] / A / max(kb[3] - kb[1], 1))
                 notes.append(f"the tightest framing cuts the {what} box ({out_ * 100:.0f}% of it is out of frame): "
@@ -3293,6 +3414,7 @@ class Render:
             at = float(m.get("at", 0))
             need = self.total - at + 0.5
             x = self.decode(m["src"], float(m.get("start", 0)), need)
+            self.stems["music_src"] = x.copy()             # as the file has it: sound_qc.py looks for flat tops in it
             x, dc_off = self.dc_block(x)
             if dc_off:
                 notes.append(f"a constant offset of {dc_off * 100:.2f}% of full scale taken out of the music")
@@ -3939,6 +4061,8 @@ class Render:
                             + " Or swap this panel for a photo of one person")
                 else:
                     msg += " Swap this panel for a photo whose faces sit closer together, or show the photo full frame"
+                msg += (". The faces counted (shares of the photo; the detector can take a poster or a hand for a face: "
+                        "look): " + ", ".join(json.dumps(b) for b in cf_.get("boxes", [])[:6]))
                 warn(msg)
 
     def views(self):
@@ -4060,6 +4184,13 @@ class Render:
                      "unless this frame has no black in it (haze, a lit wall): look at the still")
             if p99 > 250:
                 warn(f"levels: {w_}: brightest 1% is {p99:.0f} of 255 (ceiling 250): clipped highlights")
+            if any(f_["role"] == "found" and f_["luma"] < floor for f_ in faces) and id(c) not in said:
+                said.add(id(c))                            # read back without a render (--levels): work out which found
+                try:                                       # faces the grade left alone, so both reports say the same
+                    for l_ in self.exposure(c, look)[4]["left"]:
+                        self._left.add((c["src"], tuple(l_["box"])))
+                except (EDLError, KeyError, TypeError, ValueError, IndexError):
+                    pass
             for f_ in faces:
                 fl = f_["luma"]
                 off = c.get("face") is False
@@ -4125,6 +4256,15 @@ class Render:
         self.pg_lines = self.pregrade_report() if mode in ("check", "render") else []
         if mode in ("check", "render"):
             self.check_cells()
+            for it in self.items:                          # a "subject" box that changes nothing is said, not swallowed
+                c = it["c"]
+                if it["kind"] == "clip" and c.get("subject") and "src" in c and probe(c["src"]).get("still"):
+                    g_ = self.still_geo(c, self.w, self.h, nf=it["nf"])
+                    if g_["type"] == "hold" and not g_["moving"] and g_["fit"] == "cover" \
+                            and abs(g_["SW"] / g_["SH"] - self.w / self.h) < 0.01 * self.w / self.h:
+                        self.pg_lines.append(f"clips[{it['idx']}] {os.path.basename(c['src'])}: \"subject\" changes nothing here: the photo is "
+                                             "held whole in a frame of its own shape. The box matters once a move, a punch or "
+                                             "another frame shape crops the photo")
         if self.photo_note and mode != "plan":
             print("note: " + self.photo_note)
         if mode == "levels":
@@ -4267,7 +4407,7 @@ class Render:
                       "work folder and session on this machine; --no-cache re-encodes)")
             if getattr(self, "cap_n", 0):
                 print(f"  captions: {self.cap_n} phrases")
-            notes = [f"clips[{it['idx']}] {it['note']}" for it in self.items if it.get("note") and ("lift 1.00" not in it["note"] or "EASED" in it["note"])]
+            notes = [f"clips[{it['idx']}] {it['note']}" for it in self.items if it.get("note") and ("lift 1.00" not in it["note"] or "EASED" in it["note"] or "local lift" in it["note"])]
             eased = [n_ for n_ in notes if "EASED" in n_]
             notes = [n_ for n_ in notes if "EASED" not in n_]
             if notes:

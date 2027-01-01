@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cuts.py <video> [--json out.json] [--abs 4] [--rel 4] [--plan edl.json [--sheet out.jpg]] : find the cuts in an EDITED film (an export, a draft).
+"""cuts.py <video> [--json out.json] [--abs 4] [--rel 4] [--plan edl.json [--sheet out.jpg [--cols 6] [--tile 480]]] : find the cuts in an EDITED film (an export, a draft).
 
 Camera files have no cuts: run this only on something already cut. It reads every frame at 96x54 in grey and
 measures the change from each frame to the next. A frame change counts when it is over --abs levels (of 255) AND
@@ -25,7 +25,8 @@ rendered film never equals the plan's segment count: use this.
 entry, the split, the gaps and the end card included), each tile labelled with its start time and source. The
 frame is the middle of the shot; for a photo punch it is taken after the last jump, for the sign-off late enough
 for the card to be up. probe.sh's sheet has 20 evenly spaced frames and skips short shots: read this one before
-delivery. --cols N sets the tiles per row (default 6).
+delivery. --cols N sets the tiles per row (default 6), --tile W the width of a tile in pixels (default 480;
+--tile 960 --cols 3 is large enough to judge faces and halos on).
 
 Not found: dissolves and fades (no single frame changes enough), and a cut between two near-identical frames.
 A strobe-lit dance floor gives flash events that are not edits. Check the times on probe.sh --dense sheets
@@ -161,7 +162,7 @@ def against_plan(film, edl_path):
     return 0
 
 
-def plan_sheet(film, edl_path, out, cols=6):
+def plan_sheet(film, edl_path, out, cols=6, tile=480):
     """One frame per planned shot, labelled with start time and source, tiled into out."""
     import tempfile, shutil
     here = os.path.dirname(os.path.abspath(__file__))
@@ -192,9 +193,9 @@ def plan_sheet(film, edl_path, out, cols=6):
             lab = "%05.2f %s" % (sg["start"], os.path.basename(sg["src"])[:16] if "src" in sg else
                                  ("end card" if c.get("signoff") else sg["kind"]))
             lab = "".join(ch if ch.isalnum() or ch in " .-_" else " " for ch in lab)
-            vf = "scale=480:-2"
+            vf = f"scale={int(tile) // 2 * 2}:-2"
             if os.path.isfile(font):
-                vf += (f",drawtext=fontfile='{font}':text='{lab}':x=6:y=6:fontsize=22:fontcolor=white:"
+                vf += (f",drawtext=fontfile='{font}':text='{lab}':x=6:y=6:fontsize={max(int(tile * 22 / 480), 12)}:fontcolor=white:"
                        "box=1:boxcolor=black@0.6:boxborderw=4")
             q = subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{t:.4f}", "-i", film, "-frames:v", "1", "-vf", vf,
                                 os.path.join(tmp, "%04d.png" % i)], capture_output=True, text=True)
@@ -235,7 +236,7 @@ def main():
         return default
     try:
         jpath, ab, rel, plan = opt("--json", None, str), opt("--abs", 4.0), opt("--rel", 4.0), opt("--plan", None, str)
-        sheet, cols = opt("--sheet", None, str), opt("--cols", 6, int)
+        sheet, cols, tile = opt("--sheet", None, str), opt("--cols", 6, int), opt("--tile", 480, int)
     except (IndexError, ValueError):
         sys.exit(__doc__.split("\n\n")[0])
     if len(a) != 1 or a[0].startswith("--"):
@@ -249,7 +250,7 @@ def main():
         try:
             rc = against_plan(a[0], plan)
             if sheet:
-                plan_sheet(a[0], plan, sheet, max(1, cols))
+                plan_sheet(a[0], plan, sheet, max(1, cols), min(max(tile, 120), 1920))
             return rc
         except ImportError:
             sys.exit("cuts.py: needs numpy (pip install numpy)")

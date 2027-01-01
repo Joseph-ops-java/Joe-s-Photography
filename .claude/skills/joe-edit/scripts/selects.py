@@ -16,6 +16,10 @@ face-silhouette, portrait, near-duplicate (a neighbour in the shooting order sho
 "series" lists the run, which is a ready-made burst). "clip" is an edit-list clip to paste. photos.json also holds "people" (P1, P2...: photos that seem to
 show the same person, by clothes colour under a face: a hint, look first) and "spread" (a running order of the top
 picks in which neighbours share neither a series nor a person). Same caveat: unvalidated.
+Every photo is on a sheet and in the printed list (up to 200 photos; --top only sets how many the "spread" covers).
+"face_boxes" lists every face found with its luma (largest first): the boxes after the first are what "faces"
+takes in an edit list. A photo with no face found carries no face flag at all: a note names those photos, because
+a back-lit profile is one of them.
 
   --top N      how many moments to keep (default 40). Every clip is owed a share of them: half of its share of
                the scored footage, and at least its best moment (so the list can run past N on a big shoot)
@@ -403,7 +407,12 @@ def photos(srcs, outdir, faces, top):
                      "sharp_all": edge(y), "sharp_face": fsharp, "luma": float(y.mean()), "p2": float(np.percentile(y, 2)),
                      "p99": float(np.percentile(y, 99)), "blown": float((y >= 250).mean()), "faces": len(fs) if faces.sess is not None else None,
                      "face": main, "face_h": round(main[3] - main[1], 3) if main else (0.0 if faces.sess is not None else None),
-                     "face_luma": fluma, "_tn": (tn - tn.mean()) / (tn.std() + 1e-6), "_all": fs,
+                     "face_luma": fluma,
+                     # every face found, largest first, each with its median luma: the boxes after the first are
+                     # what an edit list's "faces" takes when the shot is about those people too
+                     "face_boxes": [{"box": b, "luma": round(float(np.median(y[int(b[1] * h):int(b[3] * h) + 1, int(b[0] * w):int(b[2] * w) + 1])))}
+                                    for b in fs[:8]],
+                     "_tn": (tn - tn.mean()) / (tn.std() + 1e-6), "_all": fs,
                      "_sig": pic.photo_signature(big[::6, ::6], [b for b in fs if b[3] - b[1] >= 0.06][:6])})
     if not rows:
         sys.exit("selects.py: no photo could be decoded")
@@ -484,7 +493,10 @@ def photos(srcs, outdir, faces, top):
         r["clip"] = clip
         for k_ in ("_tn", "_all", "_sig", "sharp_all", "sharp_face", "p2", "p99"):
             r.pop(k_)
-    keep = rows[:max(top, 1)] if len(rows) > top else rows
+    # Every photo goes on a sheet and in the printed list (up to 200): a photo the ranking puts low may be the one
+    # the story needs (a back-lit profile scores as "no face"), and a photo that is on no sheet is never seen.
+    # --top only sets how many the suggested running order ("spread") covers.
+    keep = rows if len(rows) <= 200 else rows[:max(top, 1)]
     # contact sheets: 20 a page, rank and name on each tile, the main face boxed
     tw, th, lab, per, cols = 384, 256, 24, 20, 5
     font = next((f for f in (os.path.join(SKILL, "fonts", "BebasNeue-Regular.ttf"),
@@ -528,6 +540,14 @@ def photos(srcs, outdir, faces, top):
              "not know the joke, the look or who matters. Judge the sheets.",
              "\"clip\" is ready to paste into an edit list (set \"out\" to the seconds on screen, add a \"move\"); a "
              "\"series\" is a run of near-identical frames: use its best one, or all of them as a burst."]
+    nof = [os.path.basename(r["src"]) for r in rows if r["faces"] == 0]
+    if nof:
+        notes.append(f"no face found on {len(nof)} photo(s): " + " ".join(nof[:12]) + (" ..." if len(nof) > 12 else "")
+                     + ". The detector misses profiles, faces turned away and back-lit people, and such a photo carries no "
+                     "face-dark or face-silhouette flag. Look at each on the sheet: if the shot is about a person, draw the "
+                     "box yourself (\"face\": [x0, y0, x1, y1]) or choose another photo; a silhouette stays a silhouette.")
+    if len(rows) > len(keep):
+        notes.append(f"only the top {len(keep)} of {len(rows)} photos are on the sheets; the rest are in photos.json.")
     if faces.sess is None:
         notes.insert(0, f"NO FACES: {faces.why}. Ranking uses sharpness and exposure only; pick faces by eye.")
     notes.append("\"people\" groups photos that seem to show the same person (same clothes colour under a face: a hint, "

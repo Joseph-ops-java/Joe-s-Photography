@@ -15,7 +15,12 @@ originals (none were to hand).
 import numpy as np
 
 LUM = np.array([0.2126, 0.7152, 0.0722], np.float32)
-SPOT = {"gamma": 0.7, "roll": (0.25, 0.60), "toe": (0.02, 0.12), "max": 1.25, "keep": 0.92}
+# gain: the lift is an exposure gain (x1.6 at full weight), not a gamma: a gamma raises the darkest parts of a face
+# most and flattens it to a fog (read on stills of three dark faces: the same faces kept their shape under a gain).
+# 1.6 is the most a compressed 8-bit face takes before its blocking shows (a x2.2 lift drew the codec's blocks on a
+# motion-blurred face); grow/feather: the oval ends 1.1 x 1.8 box radii out (it used to reach 2.6 and lit the wall)
+SPOT = {"gamma": 0.7, "roll": (0.25, 0.60), "toe": (0.02, 0.08), "max": 1.0, "keep": 0.92, "grow": 1.1, "feather": 0.8,
+        "gain": 1.6, "groll": (0.25, 0.9)}
 
 
 # ---------------------------------------------------------------- local face lift
@@ -28,6 +33,8 @@ def spot_curve(v, P=SPOT):
     """Luma 0..1 -> lifted luma. A gamma on the shadows with a toe (black stays black) that fades out between
     roll[0] and roll[1], so mid-tones and lights are untouched. Rising everywhere (slope 0.46 or more)."""
     v = np.clip(v, 0.0, 1.0)
+    if P.get("gain"):
+        return v * (1 + (P["gain"] - 1) * _smooth(v, *P["toe"]) * (1 - _smooth(v, *P["groll"])))
     return v + _smooth(v, *P["toe"]) * (1 - _smooth(v, *P["roll"])) * (np.power(np.maximum(v, 1e-6), P["gamma"]) - v)
 
 
@@ -53,10 +60,12 @@ def spot_cube(path, weight=1.0, n=33, P=SPOT):
         f.write(f"LUT_3D_SIZE {n}\n" + "\n".join("%.5f %.5f %.5f" % tuple(x) for x in out.tolist()) + "\n")
 
 
-def face_mask(h, w, spots, grow=1.15, feather=1.3):
+def face_mask(h, w, spots, grow=None, feather=None):
     """(h, w) float32 window for the local lift. spots = [(box 0..1 of this frame, weight)]. Each face is an ellipse
     a little larger than its box at full weight, falling to 0 over `feather` face radii with no step (smoothstep),
     so there is no edge to see; where two windows meet the larger weight wins."""
+    grow = SPOT["grow"] if grow is None else grow
+    feather = SPOT["feather"] if feather is None else feather
     m = np.zeros((h, w), np.float32)
     if not spots:
         return m
@@ -69,6 +78,22 @@ def face_mask(h, w, spots, grow=1.15, feather=1.3):
         d = np.sqrt(((xx - (x0 + x1) / 2) / rx) ** 2 + ((yy - (y0 + y1) / 2) / ry) ** 2)
         u = np.clip((1 + feather - d) / feather, 0.0, 1.0)
         m = np.maximum(m, float(wt) * u * u * (3 - 2 * u))
+    return m
+
+
+def ring_mask(h, w, box, inner=1.5, outer=2.5, others=()):
+    """(h, w) bool: the surroundings of a face, between `inner` and `outer` box radii from its centre, without the
+    other faces' own ovals. Where the local lift still acts there it shows as a glow on a plain wall."""
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    xx, yy = (xx + 0.5) / w, (yy + 0.5) / h
+
+    def dist(b):
+        rx, ry = max((b[2] - b[0]) / 2, 1e-3), max((b[3] - b[1]) / 2, 1e-3)
+        return np.sqrt(((xx - (b[0] + b[2]) / 2) / rx) ** 2 + ((yy - (b[1] + b[3]) / 2) / ry) ** 2)
+    d = dist(box)
+    m = (d >= inner) & (d <= outer)
+    for o in others:
+        m &= dist(o) > 1.3
     return m
 
 
@@ -111,26 +136,55 @@ def link_tracks(dets, times):
 
 
 def track_box(tr, t):
-    """The track's box at source time t: between two sightings it moves in a straight line, before the first and
-    after the last it stays where it was seen."""
+    """The track's box at source time t: between sightings it moves on a smooth curve through them (a cubic with
+    the slope of the neighbouring sightings: a straight line cut the corner wherever a swaying head turned back,
+    a tenth of the sway at a quarter-second spacing), before the first and after the last it stays where it was
+    seen."""
     ts, bs = tr["t"], tr["box"]
     if t <= ts[0]:
         return list(bs[0])
     if t >= ts[-1]:
         return list(bs[-1])
     k = int(np.searchsorted(ts, t, side="right"))
-    f = (t - ts[k - 1]) / max(ts[k] - ts[k - 1], 1e-6)
-    return [a + (b - a) * f for a, b in zip(bs[k - 1], bs[k])]
+    h = max(ts[k] - ts[k - 1], 1e-6)
+    f = (t - ts[k - 1]) / h
+    out = []
+    for j in range(4):
+        p0, p1 = bs[k - 1][j], bs[k][j]
+        m0 = (p1 - bs[k - 2][j]) / max(ts[k] - ts[k - 2], 1e-6) if k >= 2 else (p1 - p0) / h
+        m1 = (bs[k + 1][j] - p0) / max(ts[k + 1] - ts[k - 1], 1e-6) if k + 1 < len(ts) else (p1 - p0) / h
+        v = ((2 * f ** 3 - 3 * f ** 2 + 1) * p0 + (f ** 3 - 2 * f ** 2 + f) * h * m0
+             + (-2 * f ** 3 + 3 * f ** 2) * p1 + (f ** 3 - f ** 2) * h * m1)
+        lo, hi = min(p0, p1), max(p0, p1)
+        out.append(float(min(max(v, lo - 0.25 * (hi - lo) - 0.01), hi + 0.25 * (hi - lo) + 0.01)))
+    return out
+
+
+def sighting_frames(span, fps, every=0.25, most=240):
+    """Which frames of a clip the detector looks at, as frame numbers from the clip's first frame: one every
+    `every` seconds however long the clip is (at least 3 on a clip over 0.3 s, one on a shorter one, at most
+    `most`), each in the middle of its stretch. A fixed cap of 12 a clip once left an 8 s hold with a sighting
+    every 0.67 s, and the window lost a moving face."""
+    span = max(float(span), 0.04)
+    n = int(min(max(round(span / every), 3 if span > 0.3 else 1), most))
+    return sorted({int(round(span * (k + 0.5) / n * fps)) for k in range(n)})
 
 
 def match_track(tracks, box):
     """The track that is the face in `box` (an editor's "face" box): the one whose centre lies in the box, or holds
-    the box's centre, on the most frames. None when the detector never saw that face."""
+    the box's centre, for the longest. None when the detector never saw that face. The track is read every 0.05 s
+    between its sightings, not only on them: a box drawn on one frame of a moving face is met between two
+    sightings as often as on one."""
     cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
     best, bn = None, 0
     for tr in tracks:
+        ts = list(tr["t"])
+        if len(ts) > 1:
+            k = int(min(max((ts[-1] - ts[0]) / 0.05, 1), 400))
+            ts = [ts[0] + (ts[-1] - ts[0]) * i / k for i in range(k + 1)]
         n = 0
-        for b in tr["box"]:
+        for t in ts:
+            b = track_box(tr, t)
             tx, ty = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
             n += (box[0] <= tx <= box[2] and box[1] <= ty <= box[3]) or (b[0] <= cx <= b[2] and b[1] <= cy <= b[3])
         if n > bn:
@@ -187,6 +241,34 @@ def edge_scan(y, black=12, step=18):
                 out.append({"kind": kind, "side": side, "from": round(a / L, 3), "to": round((b + 1) / L, 3),
                             "depth": int(d.max()), "px": int(n)})
     return out
+
+
+def bar_scan(y, dark=48, flat=10, step=14):
+    """Letterbox and pillarbox bars of any depth, also a matte (lifted) one that edge_scan's black limit misses.
+    y = (h, w) full-range luma. Returns (bars, bands).
+    bands = {side: depth}: how far a flat dark band reaches in from each edge (every line flat: its 1st to 99th
+    percentile within `flat` levels; dark: mean at or under `dark`; at the level of the edge line), up to 45% of
+    the frame. A dark room gives bands too, so a band alone says nothing.
+    bars = the bands of 2 px or more that end on a straight line with picture right behind it (the first line
+    past the band is `step` brighter over half its length): [{"kind": "bar", "side", "from": 0, "to": 1, "depth",
+    "px", "level"}]. A frame that is black all over gives neither."""
+    y = np.asarray(y, np.float32)
+    if np.percentile(y, 99) < 40:
+        return [], {}
+    out, bands = [], {}
+    for side, s in (("top", y), ("bottom", y[::-1]), ("left", y.T), ("right", y.T[::-1])):
+        D = int(0.45 * s.shape[0])
+        band = s[:D + 1]
+        lo, hi, mean = np.percentile(band, 1, axis=1), np.percentile(band, 99, axis=1), band.mean(axis=1)
+        ok = (hi - lo <= flat) & (mean <= dark) & (np.abs(mean - mean[0]) <= 3)
+        depth = int(np.cumprod(ok).sum())
+        bands[side] = depth
+        if depth < 2 or depth > D:
+            continue
+        if float((s[depth] >= mean[0] + step).mean()) >= 0.5 or float((s[min(depth + 1, s.shape[0] - 1)] >= mean[0] + step).mean()) >= 0.5:
+            out.append({"kind": "bar", "side": side, "from": 0.0, "to": 1.0, "depth": depth, "px": int(s.shape[1]),
+                        "level": round(float(mean[0]))})
+    return out, bands
 
 
 def edge_text(found):
@@ -257,7 +339,7 @@ def editor_mark(path, n=262144):
     return None
 
 
-def pregrade_share(st, encoded=False, mark=None, P=PREGRADE):
+def pregrade_share(st, encoded=False, mark=None, P=PREGRADE, camera=False):
     """(share of the look to apply 0..1, reason). 1 = treat as a camera original.
     The share falls from 1 to keep_min as the black floor goes from floor_lo to floor_hi; a file written by an
     editor or encoder instead of a camera starts encoded_shift levels earlier; a single frame whose floor is not a
@@ -273,12 +355,21 @@ def pregrade_share(st, encoded=False, mark=None, P=PREGRADE):
     soft = st["frames"] < 3 and st["wall"] > P["wall"]
     if soft:
         ev *= 0.5
+    # A file that still carries the camera's own tags (make, model) was not written by an editor: a lifted black
+    # in it is more likely haze, smoke or glare in the room than a grade. Pixels cannot tell the two apart, so
+    # the evidence counts for half and the reason says it is a guess.
+    cam_guess = bool(camera and not encoded and not mark and ev >= 0.15)
+    if cam_guess:
+        ev *= 0.5
     if ev < 0.15:                                          # a level or two over the line is not evidence
         ev = 0.0
     share = 1 - (1 - P["keep_min"]) * ev
     why = (f"black floor {st['floor']:.0f}" + (" (no hard edge: perhaps nothing dark in the frame)" if soft else "")
            + f", brightest {st['top']:.0f}, saturation {st['sat']:.2f}, {st['frames']} frame(s)"
-           + (", written by an editor or encoder, not a camera" if encoded else ""))
+           + (", written by an editor or encoder, not a camera" if encoded else "")
+           + (", but the file carries a camera's own tags: haze or smoke in the room reads the same, so this is a guess and "
+              "only half of the reduction is applied. Set \"pregrade\": false on it if it is a camera original, true if "
+              "it is an export" if cam_guess else ""))
     if mark:
         share = max(P["keep_min"], share * 0.5)
         why += f", metadata names {mark}"

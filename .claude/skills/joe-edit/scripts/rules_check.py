@@ -782,7 +782,9 @@ class Checker:
 
         # A slowed clip (speed below 1) is not an ordinary shot, but 2-6 s of it on screen is a quiet beat all the
         # same: it stands in as the slow passage when no ordinary shot does.
-        slowed = [s for s in self.items if "slow" in s["roles"] and self.inside(s["dur"], band)
+        # Rule 7 caps a slowed clip at slow_len (4 s), so the stand-in is 2-4 s: one rule must not pass what the
+        # other fails.
+        slowed = [s for s in self.items if "slow" in s["roles"] and self.inside(s["dur"], (band[0], min(band[1], L["slow_len"][1])))
                   and s["start"] < self.body_end]
 
         def slowed_note(s):
@@ -1284,7 +1286,9 @@ class Checker:
                 st = max(st, "WARN", key=ORDER.get)
                 offs.append(dict(base, note=f"title {name} over picture: the rule's title is a \"left\" entry"))
         self.add("5.titles", "Titles over picture", st, f"{len(groups)} title(s) over picture (cap {L['titles_max']}; a "
-                 "left entry with a right entry on the same times counts as one)", {"titles": len(groups)}, offs)
+                 "left entry with a right entry on the same times counts as one). Only titles this edit list draws are counted: "
+                 "a title burned into a source export (a recut of a finished film) is not seen here, and it counts "
+                 "against the cap and the 4 s all the same: look at the contact sheet", {"titles": len(groups)}, offs)
         # end card
         last = items[-1]
         st, bits, offs = "PASS", [], []

@@ -21,7 +21,8 @@ silhouette that the shot is about would otherwise be invisible to every check. r
 them too.
 
   --write FILE  write the edit list with the trusted boxes added (never overwrites the input unless you name it)
-  --all         also re-check clips that already have a box, and report where the detector disagrees
+  --all         also re-check clips that already have a box, and report where the detector disagrees; and list
+                every OTHER face of each clip's middle frame with its box and luma, ready for "faces": [[...]]
 Exit 0 always when the edit list could be read; 2 on bad input or when the detector is unavailable.
 """
 import json, os, subprocess, sys
@@ -218,6 +219,21 @@ def main():
             c["face"] = hit["face"]
             added += 1
         print(line)
+        if "--all" in a:                                    # every other face of the middle frame, to paste as "faces"
+            tm = t0 + max(t1 - t0, 0.04) / 2
+            fr_ = frames(src, [tm])
+            rest = []
+            for b, sc in (det.all(fr_[0], 0.6) if fr_ else []):
+                cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+                main_ = c.get("face") if isinstance(c.get("face"), list) else hit["face"]
+                if main_[0] <= cx <= main_[2] and main_[1] <= cy <= main_[3]:
+                    continue
+                luma, blk = measure(fr_[0], b)
+                rest.append(f"{json.dumps(b)} luma {round(luma)}" + (" [silhouette]" if luma < blk + 8 else " [dark]" if luma < 40 else "")
+                            + (" [small]" if b[3] - b[1] < MIN_H else ""))
+            if rest:
+                print(f"    other faces at {tm:.2f}s, for \"faces\" if the shot is about them too (look first: the detector "
+                      "is often wrong on small dark boxes): " + "; ".join(rest))
     print(f"{added} box(es) found for clips without one" + (f"; {n_dark} dark or silhouette face(s): read the flags" if n_dark else "")
           + (f"; {n_look} silhouette or small box(es) left out: look yourself" if n_look else "")
           + (f"; {n_off} clip(s) marked \"face\": false left as they are" + (f", {n_seen} of them with a face in "
