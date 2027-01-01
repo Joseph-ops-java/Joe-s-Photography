@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# probe.sh <video-or-audio> [outdir] [--dense [fps]] [--from S] [--to S]
-#   One file: streams, duration, cuts (scene changes), luma, loudness + true peak, and a 20-frame contact sheet.
+# probe.sh <video-or-audio> [outdir] [--cuts] [--dense [fps]] [--from S] [--to S]
+#   One file: streams, duration, luma, loudness + true peak, and a 20-frame contact sheet.
+#   --cuts         also find the cuts (scene changes) with scripts/cuts.py. For an EDITED film only: a camera file
+#                  has none, the search reads every frame (minutes on a long clip), and a strobe or a bump would be
+#                  listed as a cut. Without it the duration line says the cuts were not looked for.
 #   --dense [fps]  also write timestamped sheets (default 2 frames a second, 30 frames a page). The label on each
 #                  tile is the source time of the very frame shown (the first frame at or after each step), so a
 #                  tile can be used as an in/out point. A cut can still fall BETWEEN two tiles: on an edited film
@@ -8,18 +11,21 @@
 #   --from S --to S  sheet only that range of the file (seconds), for example --dense 10 --from 9.5 --to 11.5 to
 #                  see every fifth frame around a cut. Implies --dense; the sheets get the range in their name.
 #                  The other lines (cuts, loudness, 20-frame sheet) are skipped.
+#   Luma, black point and white point are always on the 8-bit scale (16 = black, 235 = white): the levels of a
+#   10-bit file are divided by 4 and of a 12-bit file by 16, so a log clip does not read as four times over white.
 #   Cuts come from scripts/cuts.py (every frame, threshold relative to the footage around it): hard cuts and flash
 #   events are found, dissolves and fades are not, and a burst of very short shots counts as one flash event. On a
 #   camera original a "cut" is a strobe or a bump. Without python3 + numpy it falls back to ffmpeg's scene detector
 #   at 0.3, a LOWER BOUND that misses most cuts in dark footage, and says so.
 set -uo pipefail
-usage(){ echo "usage: probe.sh <video-or-audio> [outdir] [--dense [fps]] [--from S] [--to S]" >&2; exit 2; }
+usage(){ echo "usage: probe.sh <video-or-audio> [outdir] [--cuts] [--dense [fps]] [--from S] [--to S]" >&2; exit 2; }
 help(){ sed -n '2,/^set /p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0; }
 command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 || { echo "probe.sh: ffmpeg and ffprobe are needed on PATH (apt-get install ffmpeg)" >&2; exit 2; }
-f=""; out=""; dense=""; from=""; to=""
+f=""; out=""; dense=""; from=""; to=""; wantcuts=""
 isnum(){ [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]; }
 while [ $# -gt 0 ]; do
   case "$1" in
+    --cuts) wantcuts=1 ;;
     --dense) dense=2; if [ $# -gt 1 ] && [[ "$2" =~ ^[0-9]+([.][0-9]+)?$ ]]; then dense="$2"; shift; fi ;;
     --from) [ $# -gt 1 ] && isnum "$2" || { echo "probe.sh: --from needs seconds" >&2; usage; }; from="$2"; shift ;;
     --to) [ $# -gt 1 ] && isnum "$2" || { echo "probe.sh: --to needs seconds" >&2; usage; }; to="$2"; shift ;;
@@ -48,18 +54,25 @@ fi
 if [ -n "$range" ]; then
   :
 elif [ "$hasv" -gt 0 ]; then
+  # signalstats reports in the file's own bit depth: bring 10- and 12-bit levels to the 8-bit scale
+  div=1
+  case "$(echo "$streams" | grep 'codec_type=video' | head -1)" in *pix_fmt=*p10*|*pix_fmt=*10le*|*pix_fmt=*10be*) div=4 ;; *pix_fmt=*p12*|*pix_fmt=*12le*|*pix_fmt=*12be*) div=16 ;; esac
   how="cuts.py"
-  if cuts=$(python3 "$(dirname "$0")/cuts.py" "$f" 2>/dev/null | grep '^cut_times:'); then
+  if [ -z "$wantcuts" ]; then
+    echo "duration=${d}s (cuts not looked for: add --cuts for an edited film)"
+  elif cuts=$(python3 "$(dirname "$0")/cuts.py" "$f" 2>/dev/null | grep '^cut_times:'); then
     cuts="${cuts#cut_times:}"
   else
     how="ffmpeg scene detector, a lower bound: python3 + numpy missing"
     cuts=$(ffmpeg -hide_banner -nostdin -i "$f" -vf "select='gt(scene,0.3)',showinfo" -an -f null - 2>&1 | { grep -o 'pts_time:[0-9.]*' || true; } | cut -d: -f2 | tr '\n' ' ')
   fi
+  if [ -n "$wantcuts" ]; then
   c=$(echo "$cuts" | wc -w)
   echo "duration=${d}s cuts=$c avg_shot=$(awk "BEGIN{printf \"%.2f\", $d/($c+1)}")s ($how; shot boundaries incl. flash starts and ends)$([ "$c" -eq 0 ] && echo ' (one take, or only dissolves)')"
   [ "$c" -gt 0 ] && echo "cut_times: $cuts"
+  fi
   ffmpeg -hide_banner -nostdin -i "$f" -vf "fps=5,signalstats,metadata=print:file=-" -an -f null - 2>/dev/null |
-    awk -F= '/YAVG/{y+=$2;n++} /SATAVG/{s+=$2} /YLOW=/{l+=$2} /YHIGH=/{h+=$2} END{if(n)printf "luma=%.0f sat=%.0f black_point=%.0f white_point=%.0f (limited-range Y: 16 = black, 235 = white)\n",y/n,s/n,l/n,h/n}'
+    awk -F= -v k="$div" '/YAVG/{y+=$2;n++} /SATAVG/{s+=$2} /YLOW=/{l+=$2} /YHIGH=/{h+=$2} END{if(n)printf "luma=%.0f sat=%.0f black_point=%.0f white_point=%.0f (limited-range Y on the 8-bit scale: 16 = black, 235 = white%s)\n",y/n/k,s/n/k,l/n/k,h/n/k,(k>1?"; file levels divided by " k:"")}'
 else
   echo "duration=${d}s (no video stream: sound only)"
 fi

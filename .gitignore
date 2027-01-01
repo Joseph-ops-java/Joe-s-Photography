@@ -1,1 +1,20 @@
 __pycache__/
+
+# joe-edit work files: never in this repository (a public site). The LUT pack is licensed.
+*.cube
+*.zip
+*.draft.mp4
+*.part.mp4
+*.words.json
+*.map.json
+# drive_fetch.sh: a download in progress and its fingerprint
+*.part
+*.id
+*-review.html
+selects-[0-9][0-9].jpg
+photos-[0-9][0-9].jpg
+selects.json
+photos.json
+# ... but not at the top of the site, where a gallery list could one day have that name
+!/photos.json
+work/

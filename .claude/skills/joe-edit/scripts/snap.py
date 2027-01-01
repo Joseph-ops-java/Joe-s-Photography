@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""snap.py <edl.json> <beats.json> [--tol 0.12] [--write out.json] [--cuts 3,7] [--grid beat|half|down]
+"""snap.py <edl.json> <beats.json> [--tol 0.12] [--write out.json] [--cuts 3,7] [--grid beat|half|down|hits]
            [--selects selects.json] [--force]
 
 Report how far every cut and sound effect of an edit sits from the music's beat grid, and move ONLY the cuts the
@@ -10,7 +10,10 @@ picture has nothing to protect (a groove montage, a burst landing, a cut that is
   <beats.json>   output of beats.py for the edit's music file (times in the track; the EDL's music "start" and
                  "at" are applied here, so run beats.py on the same file the EDL names)
   --tol S        a marked cut further than this from the grid is left alone and reported (default 0.12 s)
-  --grid G       what unmarked rows are measured against, and the default for "snap": true (default: half)
+  --grid G       what unmarked rows are measured against, and the default for "snap": true (default: half).
+                 "hits" measures every cut against the nearest ONSET beats.py heard (kick, snare or hat, with its
+                 band and strength) instead of the grid, and against what random cut times would score on the
+                 same track. It reports only: nothing is moved, and no rule is built on it yet
   --write FILE   write the snapped edit list (never overwrites the input unless you name it). Every plain clip
                  and gap is first given exactly the whole frames the renderer already gives it (same picture),
                  and the result is checked against render.py --plan
@@ -41,8 +44,15 @@ frame) moves with it; no other sound is touched. Titles are not moved: check the
 
 Output: one row per cut (time, nearest grid point, offset in ms, on a downbeat or not, what was done), the median
 offset before and after, and the share of cuts within 40 ms (one frame at 25 fps). Random cuts on a 120 bpm
-half-beat grid have a median offset of about 60 ms; on Joe's four finished films beats.py grids sit within 35 ms
-of a detected onset for 57-95% of beats, so read offsets under about 40 ms as "on".
+half-beat grid have a median offset of about 60 ms; on Joe's four finished films and one trial track beats.py
+grids sit within 35 ms of a detected onset for 47-95% of beats, so read offsets under about 40 ms as "on".
+The sections.py drop sits within 8 ms of a beat of this grid on four of those five, and half a beat off on the
+fifth (games-night: a drop on the off-beat, or a grid on it; beats.py --shift-half moves it once a listen says).
+
+A cut inside one of the beats file's "unreliable" spans (where one tempo hands over to the next) is never moved.
+When the beats file has "segments" (the tempo changes), each cut is measured against the grid of the stretch it
+sits in. "down" is only as good as bar one: unless beats.py was run with --sections (downbeat_from "drop"), bar one
+is a guess and snap.py says so before it moves anything onto it.
 """
 import json, os, subprocess, sys
 from fractions import Fraction
@@ -56,6 +66,7 @@ def opt(name, default=None):
 
 def main():
     valued = {"--tol", "--write", "--cuts", "--grid", "--selects"}
+    import bisect
     if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
         print(__doc__)
         return
@@ -84,8 +95,8 @@ def main():
         sys.exit("snap.py: --tol must be a number of seconds, e.g. 0.12")
     force = "--force" in sys.argv
     dgrid = opt("--grid", "half")
-    if dgrid not in ("beat", "half", "down"):
-        sys.exit("snap.py: --grid must be beat, half or down")
+    if dgrid not in ("beat", "half", "down", "hits"):
+        sys.exit("snap.py: --grid must be beat, half, down or hits")
     try:
         extra = {int(x) for x in (opt("--cuts", "") or "").split(",") if x.strip()}
     except ValueError:
@@ -119,13 +130,58 @@ def main():
         print(f"warning: beats.py confidence is {b['confidence']} (below 0.45): this track has no steady grid here; "
               "do not snap to it")
 
+    try:
+        tsegs = [(float(g["start"]) + shift, float(g["end"]) + shift, float(g["beat_s"]), float(g["offset"]) + shift)
+                 for g in b.get("segments") or []]
+        nogrid = [(float(a_) + shift, float(e_) + shift) for a_, e_ in b.get("unreliable") or []]
+        downs = sorted(float(v) + shift for v in b.get("downbeats") or [])
+        onsets = sorted((float(h["t"]) + shift, str(h.get("band", "?")), float(h.get("strength", 0)))
+                        for h in (b.get("onsets") or b.get("hits") or []) if isinstance(h, dict))
+    except (KeyError, TypeError, ValueError):
+        sys.exit("snap.py: the beats file's segments, downbeats or onsets are not in beats.py's form; run beats.py again")
+    if len(tsegs) > 1:
+        print(f"note: the tempo changes ({len(tsegs)} stretches: " + ", ".join(f"{60 / g[2]:.2f} bpm from {g[0]:.1f} s"
+              for g in tsegs) + "); each cut is measured against the grid of its own stretch")
+
+    for a_, e_ in nogrid:
+        print(f"note: no beat grid between {a_:.1f} and {e_:.1f} s of the film (one tempo hands over to the next there): "
+              "cuts inside it are measured but never moved")
+
+    def seg(t):
+        """(beat length, a beat time) of the grid under timeline time t."""
+        if len(tsegs) < 2:
+            return per, b0
+        for a_, e_, p_, o_ in tsegs:
+            if a_ <= t < e_:
+                return p_, o_
+        a_, e_, p_, o_ = tsegs[0] if t < tsegs[0][0] else tsegs[-1]
+        return p_, o_
+
     def nearest(t, grid):
-        step, ref = {"beat": (per, b0), "half": (per / 2, b0), "down": (4 * per, d0)}[grid]
-        g = ref + round((t - ref) / step) * step
-        return g
+        p_, o_ = seg(t)
+        if grid == "down":
+            ref = min(downs, key=lambda d_: abs(d_ - t)) if downs else d0
+            return ref + round((t - ref) / (4 * p_)) * 4 * p_
+        step = p_ if grid == "beat" else p_ / 2
+        return o_ + round((t - o_) / step) * step
 
     def is_down(g):
+        if downs:
+            return min(abs(g - d_) for d_ in downs) < 0.02
         return abs((g - d0) / (4 * per) - round((g - d0) / (4 * per))) * 4 * per < 0.02
+
+    def near_hit(t):
+        """(time, band, strength) of the onset nearest t."""
+        k = bisect.bisect_left(onsets, (t,))
+        return min(onsets[max(k - 1, 0):k + 1], key=lambda h: abs(h[0] - t))
+
+    if dgrid == "hits" and not onsets:
+        sys.exit("snap.py: --grid hits needs a beats file with \"onsets\" (run the current beats.py on the music)")
+    want_down = dgrid == "down" or any(isinstance(c_, dict) and c_.get("snap") == "down" for c_ in edl["clips"])
+    if want_down and b.get("downbeat_from") != "drop":
+        print("warning: bar one in this beats file is a guess (downbeat_from: "
+              f"{b.get('downbeat_from') or 'not given'}), so a cut snapped to \"down\" can land on beat 2, 3 or 4. "
+              "Run beats.py <track> --sections s.json to anchor bar one to the drop, then snap again")
 
     clips = edl["clips"]
 
@@ -219,7 +275,7 @@ def main():
                     c[k_] = round(nfr / fps, 6)
             if ("split" in c or "grid" in c) and "dur" in c:
                 c["dur"] = round(nfr / fps, 6)
-    rows, before, after, changed, moved, look, stuck = [], [], [], 0, [], [], []
+    rows, before, after, changed, moved, look, stuck, hit_rows = [], [], [], 0, [], [], [], []
     for n in range(1, len(segs)):
         s, pv = segs[n], segs[n - 1]
         t = s["start"]
@@ -230,13 +286,19 @@ def main():
             mark = True
         inner = i == j                                           # a boundary inside a burst/split: one EDL entry
         grid = mark if isinstance(mark, str) else dgrid
-        if grid not in ("beat", "half", "down"):
+        if grid not in ("beat", "half", "down") and not (grid == "hits" and not isinstance(mark, str)):
             sys.exit(f"snap.py: clips[{i}] \"snap\" must be true, \"beat\", \"half\" or \"down\"")
-        g = nearest(t, grid)
+        hit = near_hit(t) if grid == "hits" else None
+        g = hit[0] if hit else nearest(t, grid)
         off = t - g
         before.append(abs(off))
         act, new_off = "", off
-        if mark and not inner:
+        if hit:
+            act = f"{hit[1]} onset, strength {hit[2]:.2f}" + ("; marked, but hits are reported only" if mark else "")
+            hit_rows.append((abs(off), hit[1]))
+        elif mark and not inner and any(a_ <= t < e_ for a_, e_ in nogrid):
+            act = "left: no beat grid here (the tempo is changing)"
+        elif mark and not inner:
             why = plain(i) or plain(j) or ("burst" if s.get("burst") or pv.get("burst") else None)
             tq = round(g * fps) / fps
             d = tq - t
@@ -302,7 +364,8 @@ def main():
         print(f"{len(stuck)} marked cut(s) cannot be snapped:")
         for x in stuck:
             print("  " + x)
-    print(f"grid: {b['bpm']} bpm, beat {per:.4f} s, first beat on the timeline at {b0:.3f} s; film {plan['fps']} fps")
+    print(f"grid: {b['bpm']} bpm, beat {per:.4f} s, first beat on the timeline at {b0:.3f} s; film {plan['fps']} fps"
+          + (f"; measured against {len(onsets)} onsets" if dgrid == "hits" else ""))
     print(f"{'cut at':>8}  {'into':>9}  {'grid':>8}  {'offset':>8}  on")
     for t, i, g, off, down, grid, act in rows:
         print(f"{t:8.3f}  clips[{i:>2}]  {g:8.3f}  {off * 1000:+6.0f}ms  {'DOWN' if down else grid:4s}  {act}")
@@ -310,9 +373,21 @@ def main():
     print(f"cuts: {len(rows)}; median offset {med(before) * 1000:.0f} ms, {within} within 40 ms"
           + (f"; after snapping {changed}: median {med(after) * 1000:.0f} ms, {sum(1 for x in after if x <= 0.04)} within 40 ms"
              if changed else ""))
+    if hit_rows:
+        lo_, hi_ = segs[0]["start"], segs[-1]["start"]
+        probe = [lo_ + (hi_ - lo_) * (k_ + 0.5) / 2000 for k_ in range(2000)]
+        chance = sorted(abs(near_hit(t_)[0] - t_) for t_ in probe)
+        c40 = sum(1 for x in chance if x <= 0.04) / len(chance)
+        by = {}
+        for d_, band in hit_rows:
+            by.setdefault(band, []).append(d_)
+        print(f"hits: {len(hit_rows)} cuts, median {med([d_ for d_, _ in hit_rows]) * 1000:.0f} ms from the nearest onset, "
+              f"{sum(1 for d_, _ in hit_rows if d_ <= 0.04)} within 40 ms; random times on this track: median "
+              f"{chance[len(chance) // 2] * 1000:.0f} ms, {c40 * 100:.0f}% within 40 ms. Nearest onset by band: "
+              + ", ".join(f"{k_} {len(v_)} (median {med(v_) * 1000:.0f} ms)" for k_, v_ in sorted(by.items())))
     print("note: the drop cut (and the impact on it) follows the drop time from sections.py, not this grid. The two "
-          "are measured in different ways and were seen 40 ms apart on one track: an offset of a frame or two on "
-          "that row is expected. Leave the drop cut where sections.py puts it and do not mark it \"snap\"")
+          "are measured in different ways (grid_offset_ms in sections.json says how far apart): an offset of a frame "
+          "on that row is expected. Leave the drop cut where sections.py puts it and do not mark it \"snap\"")
     if look:
         print("moved cuts: look at the frames each one newly shows before keeping the edit")
         for x in look:

@@ -11,7 +11,9 @@
            draft goes on with a warning
   render.py <edl.json> <film.mp4> --levels : read a rendered film back and print, per clip, burst entry, split
            panel and grid cell, the darkest 1%, the brightest 1% and the brightness of every face, and scan
-           those frames for black bars and wedges at the edges (the same check every render ends with)
+           those frames for black bars and wedges at the edges (the same check every render ends with).
+           With --json the same is printed as one JSON object and nothing else: {"film", "edl", "rows": [{"clip",
+           "part", "label", "t", "look", "p1", "p99", "face", "faces", "edges"?}], "warnings": [...], "notes": [...]}
   --no-cache  re-encode every clip. By default a clip whose ffmpeg command and source files are unchanged since an
            earlier render is reused, so changing one cut, a title or the sound re-encodes only what changed.
            The cache is $JOE_CACHE (default <tmp>/joe-edit-cache), trimmed to $JOE_CACHE_GB (default 4).
@@ -258,11 +260,32 @@ Encode: every preset puts a keyframe on the first frame of each shot ("key_on_cu
 "grain_from" code levels or more) from
 style.json delivery.presets; the measurements behind the settings are
 in style.json delivery.encode_notes.
+Sources: pixels that are not square (1440x1080 for 16:9) are shown at their real shape; a transport stream (.m2ts,
+.mts, .ts) is copied once, unre-encoded, into the cache and read from there (its first picture is time 0); an
+interlaced clip is split into its two pictures a frame ("interlaced: ...", the film runs at the field rate); a
+variable-rate phone clip is read at its nominal rate and the film always gets a common rate ("variable frame
+rate: ..."). A source at 15, 12.5 or 20 fps gets a film rate that is a whole multiple of it (30, 25, 60), so
+every picture is held equally. --check decodes one frame of every source at the latest point the edit uses, and
+the music and every effect as far as the film plays them: a download that stopped early fails there
+("incomplete download"), not in the render (and not, for sound, as a film that runs silent).
+Limits: "speed" and ramp speeds 0.05-20; "freeze" and {"black"} up to 60 s; "trans_dur" up to 2 s; gains up to 8;
+a key written twice in one object is an error; a film over 10 minutes is warned about ("length: ...").
+Run safety: "out" may not be a file the edit reads (nor may its .draft or preset names). Each film is written
+as <name>.part<ext> and moved into place when it checks out, so a failed or stopped render leaves an earlier
+film alone. The sound is encoded, and limited if AAC pushed its peak over the ceiling, before any picture.
+SIGTERM, SIGHUP and Ctrl-C end every ffmpeg the render started and remove its temp folder; a folder left by a
+render that was killed outright is removed by the next one. A render prints progress on stderr (each stage as
+it ends, "clips 12/36") and its last line there is "DONE <files>" or "FAILED <reason>"; stdout is the report.
+It stops before the first clip when the temp disk cannot hold the parts (about 0.31 bytes per pixel per frame,
+0.6 under a look with grain), and again as parts finish when their real size says the rest will not fit.
+Caches ($JOE_CACHE): parts, the copies of transport streams, and measurements (face tracks, pre-grade, photo
+faces, per-clip levels as meas-<sha>.json). Their keys hold the source's size and time and the code that made
+them; --no-cache reads none of them. The trim to $JOE_CACHE_GB never deletes what the current run used.
 Slow motion: --check reads each slowed clip. It says when the file's frame rate is not real (pictures repeated
 or dropped), tests optical flow on the clip itself (real frames rebuilt from their neighbours, torn 16 px
 blocks counted) and names the best option: "fps_mode": "flow" where that is clean, else the film at 25/30 fps.
 """
-import concurrent.futures as cf, hashlib, json, math, os, re, shutil, struct, subprocess, sys, tempfile, threading, time
+import atexit, base64, concurrent.futures as cf, hashlib, json, math, os, re, shutil, signal, struct, subprocess, sys, tempfile, threading, time
 from fractions import Fraction
 try:
     import numpy as np
@@ -297,11 +320,26 @@ STILL_CODECS = {"mjpeg", "png", "webp", "tiff", "bmp", "jpeg2000", "jpegls"}
 MOVES = ("hold", "push", "pull", "pan", "drift", "rotate", "punch", "path")
 MOVE_KEYS = {"type", "amount", "dir", "from", "to", "tight", "rotate", "ease", "at"}
 EASES = ("auto", "linear", "inout", "in", "out")
+# New edit-list keys, by the package that reads them: sound, motion and look, type. A package lists the keys it adds
+# in its own table below, under the place they may be written, and checks their values in its own helper
+# (Render.check_sound_keys, check_motion_keys, check_text_keys). validate() is not edited for a new key.
+# e.g. SOUND_KEYS = {"music": {"throw"}, "clip": {"duck_to"}}. A clip key that also works in a burst, split or grid
+# entry is listed under "sub" as well. reference.md must name every key listed (tests/test_docs.py reads these).
+KEY_PLACES = ("top", "clip", "sub", "card", "burst", "panel", "music", "sfx", "title", "captions", "look", "halation",
+              "move", "signoff_clip")
+SOUND_KEYS = {}
+MOTION_KEYS = {}
+TEXT_KEYS = {}
+
+
+def new_keys(place):
+    """The keys the three packages have added for one place of the edit list (see KEY_PLACES)."""
+    return set().union(*(set(t.get(place, ())) for t in (SOUND_KEYS, MOTION_KEYS, TEXT_KEYS)))
 PHOTO_FPS = 25            # a film made only of photos: his Sony video is 25/50 fps, so photos and video cut together
                           # without a rate conversion; a slow move steps far less than a pixel per frame either way
 WARN = []
 try:
-    FFVER = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout.split("\n")[0]
+    FFVER = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.split("\n")[0]
 except OSError:
     FFVER = ""
 
@@ -315,8 +353,71 @@ def warn(msg):
         WARN.append(msg)
 
 
+# ---------------------------------------------------------------- child processes
+# Every ffmpeg, ffprobe and node this script starts goes through sp_run: it runs in a session of its own (so a
+# Ctrl-C or a kill aimed at render.py cannot leave it half-stopped) and is on a list, so stop_children() can end
+# all of them when the render is told to stop. Without that, a killed render left its encoders running.
+_LIVE, _LIVE_LOCK, _STOP = set(), threading.Lock(), []
+_REMUX = {}               # a source ffmpeg cannot seek in (a transport stream) -> its remuxed copy; see probe()
+
+
+def media_args(cmd):
+    """The command with every "-i <source>" pointing at the source's remuxed copy, where it has one."""
+    if not _REMUX:
+        return cmd
+    return [(_REMUX.get(a, a) if k and cmd[k - 1] == "-i" else a) for k, a in enumerate(cmd)]
+
+
+def _kill(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (OSError, AttributeError):
+        try:
+            p.kill()
+        except OSError:
+            pass
+
+
+def stop_children():
+    """End every child still running (and whatever it started)."""
+    with _LIVE_LOCK:
+        live = list(_LIVE)
+    for p in live:
+        _kill(p)
+
+
+def sp_run(cmd, capture_output=False, timeout=None, **kw):
+    """subprocess.run for this script's children: own session, on the list, killed (with its group) on a timeout
+    or when the render stops. Raises subprocess.TimeoutExpired like subprocess.run."""
+    if _STOP:
+        raise EDLError(f"stopped ({_STOP[0]})")
+    if capture_output:
+        kw["stdout"] = kw["stderr"] = subprocess.PIPE
+    data = kw.pop("input", None)
+    if data is not None:
+        kw["stdin"] = subprocess.PIPE
+    cmd = media_args(list(cmd))
+    p = subprocess.Popen(cmd, start_new_session=True, **kw)
+    with _LIVE_LOCK:
+        _LIVE.add(p)
+    if _STOP:                                              # told to stop while this one was starting
+        _kill(p)
+    try:
+        out, err = p.communicate(data, timeout=timeout)
+    except BaseException:
+        _kill(p)
+        p.communicate()
+        raise
+    finally:
+        with _LIVE_LOCK:
+            _LIVE.discard(p)
+    if _STOP:
+        raise EDLError(f"stopped ({_STOP[0]})")
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
 def ff(args, what="ffmpeg", level="error"):
-    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", level, "-y"] + args, capture_output=True)
+    r = sp_run(["ffmpeg", "-hide_banner", "-nostdin", "-v", level, "-y"] + args, capture_output=True)
     err = r.stderr.decode("utf-8", "replace")
     if r.returncode:
         raise EDLError(f"{what} failed:\n{err[-2500:]}")
@@ -324,10 +425,37 @@ def ff(args, what="ffmpeg", level="error"):
 
 
 def ff_raw(args, what="ffmpeg"):
-    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error"] + args, capture_output=True)
+    r = sp_run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error"] + args, capture_output=True)
     if r.returncode:
         raise EDLError(f"{what} failed:\n{r.stderr.decode('utf-8', 'replace')[-2500:]}")
     return r.stdout
+
+
+atexit.register(stop_children)
+
+
+def cache_root():
+    """Where measurements and remuxed sources are kept when the part cache is switched off too."""
+    return os.environ.get("JOE_CACHE") or os.path.join(tempfile.gettempdir(), "joe-edit-cache")
+
+
+_CODE_VER = []
+
+
+def code_ver():
+    """A short hash of the code and the model that produce cached measurements (faces.py, picture.py, the face
+    model): in every measurement's cache key, so a changed detector or pre-grade test never reads old answers."""
+    if not _CODE_VER:
+        h = hashlib.sha256()
+        mdir = os.path.join(SKILL, "models")
+        models = sorted(os.path.join(mdir, f) for f in (os.listdir(mdir) if os.path.isdir(mdir) else []) if f.endswith(".onnx"))
+        for f in [os.path.join(HERE, "faces.py"), os.path.join(HERE, "picture.py")] + models:
+            try:
+                h.update(open(f, "rb").read())
+            except OSError:
+                h.update(b"-")
+        _CODE_VER.append(h.hexdigest()[:12])
+    return _CODE_VER[0]
 
 
 # ---------------------------------------------------------------- probing
@@ -346,17 +474,91 @@ def snap_fps(f):
     return Fraction(f).limit_denominator(1001)
 
 
+def common_fps(f):
+    """The rate a film made of f-fps footage runs at (players and platforms expect a common one). A common rate that
+    is a whole multiple of f, up to 60, comes first: every picture is then held for the same number of frames (15
+    -> 30, 12.5 -> 25, 20 -> 60; 15 at the nearest rate, 23.976, held pictures 2, 1, 2, 1 ...). Otherwise the
+    nearest by ratio (20.886 -> 23.976)."""
+    f = float(f)
+    whole = [c for c in COMMON_FPS if 24 <= float(c) <= 60 and round(float(c) / f) >= 2
+             and abs(float(c) / f - round(float(c) / f)) < 0.0005 * round(float(c) / f)]
+    if whole:
+        return whole[0]
+    return min(COMMON_FPS, key=lambda c: (abs(math.log(f / float(c))), float(c)))
+
+
+def ffprobe_json(src):
+    r = sp_run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", src],
+               capture_output=True, text=True)
+    try:
+        j = json.loads(r.stdout)
+    except ValueError:
+        j = None
+    if not j or not j.get("streams"):
+        err = r.stderr.strip()
+        if "moov atom not found" in err or "Invalid data found" in err or "partial file" in err or "End of file" in err:
+            raise EDLError(f"cannot read {src}: the file is incomplete (an incomplete download or copy: "
+                           + ("it ends before its index, \"moov atom not found\"" if "moov" in err else err[-120:])
+                           + f"; {os.path.getsize(src)} bytes on disk). Fetch it again")
+        if j is None:
+            raise EDLError(f"cannot read {src}: {err[-300:]}")
+    return j
+
+
+def remux_ts(src, v_start=0.0):
+    """A transport stream (.m2ts, .mts, .ts) copied once, without re-encoding, into a .mov in the cache. Its clock
+    does not start at 0 and a seek lands up to a whole group of pictures away, so cutting straight from it gave
+    frozen or wrong frames; every later read uses the copy (media_args). v_start = the time stamp of the first
+    picture: it becomes 0 in the copy, so "in": 2.0 is two seconds after the first frame and the sound (which
+    starts a few ms before or after the picture in such a file) keeps its place against it. Returns the path."""
+    st = os.stat(src)
+    cdir = cache_root()
+    os.makedirs(cdir, exist_ok=True)
+    out = os.path.join(cdir, "remux-" + hashlib.sha256(
+        f"{os.path.abspath(src)}|{st.st_size}|{st.st_mtime_ns}|2".encode()).hexdigest()[:32] + ".mov")
+    if os.path.exists(out) and os.path.getsize(out) > 0:
+        try:
+            os.utime(out)
+        except OSError:
+            pass
+        return out
+    part = f"{out}.{os.getpid()}.part.mov"
+    base = ["-fflags", "+genpts", "-copyts", "-i", src, "-map", "0:v:0", "-map", "0:a?", "-dn", "-sn", "-c:v", "copy"]
+    tail = ["-output_ts_offset", f"{-float(v_start):.6f}", "-avoid_negative_ts", "disabled", "-video_track_timescale", "90000",
+            "-f", "mov", part]
+    err = ""
+    for audio in (["-c:a", "copy"], ["-c:a", "pcm_s16le"]):   # sound a .mov cannot hold as it is becomes plain PCM
+        r = sp_run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-y"] + base + audio + tail, capture_output=True)
+        if r.returncode == 0 and os.path.exists(part) and os.path.getsize(part) > 0:
+            os.replace(part, out)
+            return out
+        err = r.stderr.decode("utf-8", "replace")
+    try:
+        os.remove(part)
+    except OSError:
+        pass
+    raise EDLError(f"cannot read {src}: the transport stream could not be copied into a seekable file "
+                   f"(an incomplete download?):\n{err[-400:]}")
+
+
 def probe(src):
     if src in _PROBE:
         return _PROBE[src]
     if not os.path.exists(src):
         raise EDLError(f"source not found: {src}")
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", src],
-                       capture_output=True, text=True)
-    try:
-        j = json.loads(r.stdout)
-    except ValueError:
-        raise EDLError(f"cannot read {src}: {r.stderr.strip()[-300:]}")
+    j = ffprobe_json(src)
+    ts = "mpegts" in j.get("format", {}).get("format_name", "").split(",") and any(
+        s.get("codec_type") == "video" for s in j.get("streams", []))
+    if ts:                                                 # read the seekable copy; the tags are the original's
+        tags0 = j.get("format", {}).get("tags")
+        v0 = next(s for s in j["streams"] if s.get("codec_type") == "video")
+        try:
+            v_start = float(v0.get("start_time") or j.get("format", {}).get("start_time") or 0)
+        except ValueError:
+            v_start = 0.0
+        _REMUX[src] = remux_ts(src, v_start)
+        j = ffprobe_json(_REMUX[src])
+        j.setdefault("format", {})["tags"] = tags0
     v = next((s for s in j.get("streams", []) if s.get("codec_type") == "video"
               and not s.get("disposition", {}).get("attached_pic")), None)
     p = {"audio": any(s.get("codec_type") == "audio" for s in j.get("streams", [])),
@@ -368,17 +570,41 @@ def probe(src):
     p["camera"] = bool(cam)
     p["encoded"] = bool(not cam and re.match(r"(lavf|handbrake|davinci|adobe|blackmagic|capcut|premiere|final cut|vegas)",
                                              tags.get("encoder", "").lower()))
+    if ts:
+        p["remux"] = _REMUX[src]
     if v:
         rot = 0
         for sd in v.get("side_data_list") or []:
             if "rotation" in sd:
                 rot = int(float(sd["rotation"]))
         w, h = v["width"], v["height"]
+        # pixels that are not square (HDV and some phone modes store 1440x1080 for a 16:9 picture): the picture is
+        # as wide as the pixels say, not as the count of them
+        sar = None
+        m_ = re.fullmatch(r"(\d+):(\d+)", str(v.get("sample_aspect_ratio", "")))
+        if m_ and int(m_.group(1)) > 0 and int(m_.group(2)) > 0 and int(m_.group(1)) != int(m_.group(2)):
+            sar = Fraction(int(m_.group(1)), int(m_.group(2)))
+            if 0.25 <= float(sar) <= 4 and abs(float(sar) - 1) > 0.005:
+                p.update(sar=sar, stored=(w, h))
+                w = int(round(w * float(sar) / 2)) * 2
         if abs(rot) % 180 == 90:
             w, h = h, w
         rf = Fraction(v.get("r_frame_rate", "0/1")) if not v.get("r_frame_rate", "0/0").endswith("/0") else Fraction(0)
         af = Fraction(v.get("avg_frame_rate", "0/1")) if not v.get("avg_frame_rate", "0/0").endswith("/0") else Fraction(0)
         f = rf if rf and (not af or abs(float(rf) - float(af)) < 0.02 * float(af)) else (af or rf or Fraction(25))
+        still_ = v.get("codec_name") in STILL_CODECS
+        # a nominal rate of twice the average is how ffprobe reports field-coded video (50 "frames" for 25): not variable
+        double = bool(rf and af and abs(float(rf) / float(af) - 2) < 0.04)
+        if rf and af and abs(float(rf) - float(af)) > 0.02 * float(af) and not still_ and not double:
+            # variable rate (a phone drops frames in the dark): the average is no rate at all (22.7, 33.4). The
+            # rate the camera was set to is the nominal one, when that is a real rate; else the nearest above
+            nom = snap_fps(rf) if snap_fps(rf) in COMMON_FPS else None
+            f = nom or next((c for c in COMMON_FPS if float(c) >= float(af) * 0.98), COMMON_FPS[-1])
+            p.update(vfr=True, avg_fps=float(af))
+        if v.get("field_order") in ("tt", "bb", "tb", "bt") and not still_:
+            # interlaced: each frame holds two pictures taken 1/50 (1/60) s apart. Both are kept, each as a frame
+            p.update(interlaced=v["field_order"], frame_fps=snap_fps(f))
+            f = snap_fps(f) * 2
         pix = v.get("pix_fmt", "yuv420p")
         m = re.search(r"p(\d\d)(le|be)", pix)
         vd = float(v.get("duration", 0) or 0)
@@ -390,7 +616,7 @@ def probe(src):
             # a photo: one picture, shown for as long as the clip says, at the film's frame rate. A camera's
             # "turn me" tag (EXIF orientation) is on the frame, not the stream: ffmpeg turns the picture when it
             # decodes, so the size read here must be the turned one
-            rr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames", "-read_intervals",
+            rr = sp_run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames", "-read_intervals",
                                  "%+#1", "-of", "json", src], capture_output=True, text=True)
             try:
                 for fr_ in json.loads(rr.stdout or "{}").get("frames", [])[:1]:
@@ -504,7 +730,7 @@ class Render:
         self.edl, self.draft, self.keep, self.no_luts = edl, draft, keep, no_luts
         self.cache, self.cache_hits = None, 0
         if cache:
-            self.cache = os.environ.get("JOE_CACHE") or os.path.join(tempfile.gettempdir(), "joe-edit-cache")
+            self.cache = cache_root()
         self.base = os.path.dirname(os.path.abspath(edl_path))
         self.tmp = None
         self.looks = {k: dict(v) for k, v in STYLE["looks"].items()}
@@ -515,6 +741,7 @@ class Render:
         self._lut, self._meas, self._tw, self._flat, self._stretch, self._cube = {}, {}, {}, {}, {}, {}
         self._sfaces, self._sgeo, self.photo_note = {}, {}, None
         self._tracks, self._pg, self._left = {}, {}, set()
+        self._used, self._aac, self.progress = set(), {}, None     # cache files of this run; encoded mixes; a say(text) hook
 
     # ------------------------------------------------------------ validation
     def path(self, p):
@@ -524,7 +751,8 @@ class Render:
         q = os.path.join(self.base, p)
         return q if os.path.exists(q) else p
 
-    def check_keys(self, d, allowed, where):
+    def check_keys(self, d, allowed, where, place=None):
+        allowed = set(allowed) | (new_keys(place) if place else set())
         bad = [k for k in d if k not in allowed and k not in META and not k.startswith("_")]
         if bad:
             raise EDLError(f"{where}: unknown key(s) {', '.join(sorted(bad))}. Allowed: {', '.join(sorted(allowed))}")
@@ -553,7 +781,7 @@ class Render:
             v = {"src": v}
         if not isinstance(v, dict) or not isinstance(v.get("src"), str):
             raise EDLError(f"{where}: signoff_clip must be a file path or {{\"src\": path, \"in\": seconds, \"nat\": 0..1}}")
-        self.check_keys(v, {"src", "in", "nat"}, where + ".signoff_clip")
+        self.check_keys(v, {"src", "in", "nat"}, where + ".signoff_clip", "signoff_clip")
         self.num(v, "in", where + ".signoff_clip", lo=0)
         self.num(v, "nat", where + ".signoff_clip", lo=0, hi=1)
         src = self.path(v["src"])
@@ -581,12 +809,12 @@ class Render:
     def check_clip(self, c, where, sub=False):
         if not isinstance(c, dict):
             raise EDLError(f"{where}: must be an object like {{\"src\": ..., \"in\": ...}}")
-        self.check_keys(c, CLIP_KEYS, where)
+        self.check_keys(c, CLIP_KEYS, where, "clip")
         if sub:
-            unused = sorted(k for k in c if k in CLIP_KEYS and k not in SUB_KEYS)
+            unused = sorted(k for k in c if k in CLIP_KEYS | new_keys("clip") and k not in SUB_KEYS | new_keys("sub"))
             if unused:
                 warn(f"{where}: {', '.join(unused)} ignored: an entry of a burst, split or grid takes only "
-                     f"{', '.join(sorted(SUB_KEYS))} (its length comes from \"frames\" or \"dur\", it has no sound "
+                     f"{', '.join(sorted(SUB_KEYS | new_keys('sub')))} (its length comes from \"frames\" or \"dur\", it has no sound "
                      "and no transition)")
         if "src" not in c or "in" not in c:
             raise EDLError(f"{where}: needs \"src\" and \"in\"")
@@ -630,7 +858,7 @@ class Render:
         if not isinstance(fx, list):
             raise EDLError(f"{where}: fx must be a name or a list of names")
         for f in fx:
-            if f not in FX:
+            if not isinstance(f, str) or f not in FX:
                 raise EDLError(f"{where}: unknown fx \"{f}\". Allowed: {', '.join(sorted(FX))}")
         c["fx"] = fx
         look = c.get("look")
@@ -638,9 +866,14 @@ class Render:
             raise EDLError(f"{where}: unknown look \"{look}\". Allowed: {', '.join(self.looks)}")
         if c.get("fit", "cover") not in ("cover", "pillar", "fisheye", "blur"):
             raise EDLError(f"{where}: fit must be cover, pillar, fisheye or (photos) blur")
-        if c.get("trans") and c["trans"] not in TRANS:
-            raise EDLError(f"{where}: unknown trans \"{c['trans']}\". Allowed: {', '.join(TRANS)}")
-        self.num(c, "trans_dur", where, above=0)
+        if c.get("trans") and (not isinstance(c["trans"], str) or c["trans"] not in TRANS):
+            raise EDLError(f"{where}: unknown trans {json.dumps(c['trans'])[:40]}. Allowed: {', '.join(TRANS)}")
+        self.num(c, "trans_dur", where, above=0, hi=2)
+        if c.get("scene") is not None and (isinstance(c["scene"], bool) or not isinstance(c["scene"], (str, int, float))):
+            raise EDLError(f"{where}: scene must be a label such as \"bar\" (clips with the same label share one "
+                           f"exposure), got {json.dumps(c['scene'])[:40]}")
+        if c.get("reverse") is not None and not isinstance(c["reverse"], bool):
+            raise EDLError(f"{where}: reverse must be true or false")
         if c.get("denoise", "light") not in ("off", "light", "strong", "hero"):
             raise EDLError(f"{where}: denoise must be off, light, strong or hero")
         if c.get("fps_mode") not in (None, "blend", "flow"):
@@ -675,7 +908,7 @@ class Render:
             raise EDLError(f"{where}: subject must be a box [x0, y0, x1, y1] with 0..1 values of the source frame, or a "
                            "list of such boxes (what the shot is about besides the faces: a bottle, a hand, a sign)")
         self.check_pregrade(c, where)
-        self.num(c, "speed", where, above=0)
+        self.num(c, "speed", where, lo=0.05, hi=20)
         self.num(c, "nat", where, lo=0, hi=4)
         self.num(c, "a_lead", where, lo=0)
         self.num(c, "a_tail", where, lo=0)
@@ -685,20 +918,23 @@ class Render:
         self.num(c, "punch", where, lo=0, hi=1)
         fr = c.get("freeze")
         if isinstance(fr, dict):
-            if set(fr) - {"dur", "flash"}:
+            if set(fr) - {"dur", "flash"} or not isinstance(fr.get("flash", False), bool):
                 raise EDLError(f"{where}: freeze takes {{\"dur\": seconds, \"flash\": true}}")
-            self.num(fr, "dur", where + ".freeze", lo=0, need=True)
+            self.num(fr, "dur", where + ".freeze", lo=0, hi=60, need=True)
         elif fr is not None:
-            self.num(c, "freeze", where, lo=0)
+            self.num(c, "freeze", where, lo=0, hi=60)
         if c.get("ramp") is not None:
             r = c["ramp"]
             if "speed" in c:
                 raise EDLError(f"{where}: give \"speed\" or \"ramp\", not both")
             ok = isinstance(r, list) and len(r) >= 1 and all(
-                isinstance(x, list) and len(x) == 2 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in x)
+                isinstance(x, list) and len(x) == 2 and all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                                                            and v == v and abs(v) != float("inf") for v in x)
                 and x[1] > 0 and x[0] >= 0 for x in r)
             if not ok or any(r[i + 1][0] <= r[i][0] for i in range(len(r) - 1)):
                 raise EDLError(f"{where}: ramp must be [[seconds_after_in, speed], ...] with rising times and speeds above 0")
+            if any(not 0.05 <= x[1] <= 20 for x in r):
+                raise EDLError(f"{where}: ramp speeds must be between 0.05 and 20 (got {json.dumps([x[1] for x in r])[:60]})")
         if not sub and float(c.get("nat", 0) or 0) > 0:        # said again when the sound is built; --check must say it too
             sp = float(c.get("speed", 1))
             if not p["audio"]:
@@ -717,7 +953,7 @@ class Render:
 
     def _has_zscale(self):
         if Render._zs is None:
-            r = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True)
+            r = sp_run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True)
             Render._zs = " zscale " in r.stdout and " tonemap " in r.stdout
         return Render._zs
 
@@ -745,7 +981,7 @@ class Render:
 
     def validate(self):
         e = self.edl
-        self.check_keys(e, TOP_KEYS, "EDL")
+        self.check_keys(e, TOP_KEYS, "EDL", "top")
         self.check_pregrade(e, "EDL")
         if not isinstance(e.get("clips"), list) or not e["clips"]:
             raise EDLError("EDL has no clips (\"clips\" must be a list)")
@@ -765,9 +1001,9 @@ class Render:
         for name, g in (e.get("looks") or {}).items():
             if name not in STYLE["looks"]:
                 raise EDLError(f"looks: unknown look \"{name}\". Allowed: {', '.join(STYLE['looks'])}")
-            self.check_keys(g, LOOK_KEYS, f"looks.{name}")
+            self.check_keys(g, LOOK_KEYS, f"looks.{name}", "look")
             if isinstance(g.get("halation"), dict):
-                self.check_keys(g["halation"], HALATION_KEYS, f"looks.{name}.halation")
+                self.check_keys(g["halation"], HALATION_KEYS, f"looks.{name}.halation", "halation")
         for name, g in self.looks.items():
             if g:
                 self.num(g, "strength", f"looks.{name}", lo=0, hi=1)
@@ -810,15 +1046,15 @@ class Render:
         if not isinstance(dl, list) or not dl:
             raise EDLError("deliver must be a list such as [\"master\", \"instagram\"]")
         for d in dl:
-            if d not in STYLE["delivery"]["presets"]:
-                raise EDLError(f"unknown deliver preset \"{d}\". Allowed: {', '.join(STYLE['delivery']['presets'])}")
+            if not isinstance(d, str) or d not in STYLE["delivery"]["presets"]:
+                raise EDLError(f"unknown deliver preset {json.dumps(d)[:40]}. Allowed: {', '.join(STYLE['delivery']['presets'])}")
         for i, c in enumerate(e["clips"]):
             w = f"clips[{i}]"
             if not isinstance(c, dict):
                 raise EDLError(f"{w}: must be an object")
             if "black" in c or "bars" in c:
-                self.check_keys(c, {"black", "bars", "signoff", "signoff_in", "signoff_out", "signoff_clip"}, w)
-                self.num(c, "black" if "black" in c else "bars", w, above=0, need=True)
+                self.check_keys(c, {"black", "bars", "signoff", "signoff_in", "signoff_out", "signoff_clip"}, w, "card")
+                self.num(c, "black" if "black" in c else "bars", w, above=0, hi=60, need=True)
                 if c.get("signoff") is not None and not isinstance(c["signoff"], (str, bool)):
                     raise EDLError(f"{w}: signoff must be the text to show")
                 if any(k in c for k in ("signoff_in", "signoff_out", "signoff_clip")) and not c.get("signoff"):
@@ -830,7 +1066,7 @@ class Render:
                 if c.get("signoff"):
                     self.check_signoff_clip(c.get("signoff_clip", e.get("signoff_clip")), w)
             elif "burst" in c:
-                self.check_keys(c, {"burst", "frames", "at", "flash", "look"}, w)
+                self.check_keys(c, {"burst", "frames", "at", "flash", "look"}, w, "burst")
                 if not isinstance(c["burst"], list) or not c["burst"]:
                     raise EDLError(f"{w}: burst must be a list of clips")
                 fr = c.get("frames", 3)
@@ -839,13 +1075,13 @@ class Render:
                 self.num(c, "at", w, lo=0)
                 if not isinstance(c.get("flash", False), bool):
                     raise EDLError(f"{w}: burst \"flash\" must be true or false")
-                if c.get("look") is not None and c["look"] not in self.looks:
-                    raise EDLError(f"{w}: unknown look \"{c['look']}\"")
+                if c.get("look") is not None and (not isinstance(c["look"], str) or c["look"] not in self.looks):
+                    raise EDLError(f"{w}: unknown look {json.dumps(c['look'])[:40]}. Allowed: {', '.join(self.looks)}")
                 for j, s in enumerate(c["burst"]):
                     self.check_clip(s, f"{w}.burst[{j}]", sub=True)
             elif "split" in c or "grid" in c:
                 kind = "split" if "split" in c else "grid"
-                self.check_keys(c, {kind, "dur", "stagger", "look"} | ({"bleed"} if kind == "split" else set()), w)
+                self.check_keys(c, {kind, "dur", "stagger", "look"} | ({"bleed"} if kind == "split" else set()), w, "panel")
                 if not isinstance(c.get("bleed", False), bool):
                     raise EDLError(f"{w}: split \"bleed\" must be true or false")
                 if not isinstance(c[kind], list):
@@ -856,8 +1092,8 @@ class Render:
                     raise EDLError(f"{w}: grid takes exactly four clips")
                 if kind == "split" and not 2 <= len(c["split"]) <= 4:
                     raise EDLError(f"{w}: split takes two to four clips")
-                if c.get("look") is not None and c["look"] not in self.looks:
-                    raise EDLError(f"{w}: unknown look \"{c['look']}\"")
+                if c.get("look") is not None and (not isinstance(c["look"], str) or c["look"] not in self.looks):
+                    raise EDLError(f"{w}: unknown look {json.dumps(c['look'])[:40]}. Allowed: {', '.join(self.looks)}")
                 n = len(c[kind])
                 if st * (n - 1) >= c["dur"]:
                     raise EDLError(f"{w}: with \"stagger\": {st} the last of {n} cells would appear at {st * (n - 1):.2f}s, "
@@ -874,11 +1110,12 @@ class Render:
             if not isinstance(m, dict):
                 raise EDLError("music must be an object: {\"src\": \"track.mp3\", ...}")
             self.check_keys(m, {"src", "start", "at", "gain", "fade_in", "fade_out", "duck", "sfx_duck", "mute",
-                                "filter_until", "filter_hz", "tape_stop", "guide"}, "music")
+                                "filter_until", "filter_hz", "tape_stop", "guide"}, "music", "music")
             if not isinstance(m.get("src"), str):
                 raise EDLError("music: needs \"src\" (the track file)")
-            for k_ in ("start", "gain", "fade_in", "fade_out"):
+            for k_ in ("start", "fade_in", "fade_out"):
                 self.num(m, k_, "music", lo=0)
+            self.num(m, "gain", "music", lo=0, hi=8)
             for k_ in ("at", "duck", "filter_until"):
                 self.num(m, k_, "music")
             self.num(m, "filter_hz", "music", lo=200, hi=4000)
@@ -915,7 +1152,7 @@ class Render:
         for i, x in enumerate(e.get("sfx", [])):
             if not isinstance(x, dict):
                 raise EDLError(f"sfx[{i}]: must be an object")
-            self.check_keys(x, {"src", "at", "gain"}, f"sfx[{i}]")
+            self.check_keys(x, {"src", "at", "gain"}, f"sfx[{i}]", "sfx")
             if not isinstance(x.get("src"), str):
                 raise EDLError(f"sfx[{i}]: needs \"src\" (the sound file)")
             self.num(x, "at", f"sfx[{i}]", need=True)
@@ -931,14 +1168,14 @@ class Render:
             w = f"titles[{i}]"
             if not isinstance(t, dict):
                 raise EDLError(f"{w}: must be an object")
-            self.check_keys(t, {"text", "start", "end", "pos", "y", "anim", "size", "color", "sub"}, w)
+            self.check_keys(t, {"text", "start", "end", "pos", "y", "anim", "size", "color", "sub"}, w, "title")
             self.num(t, "y", w, lo=0.04, hi=0.96)
             if not isinstance(t.get("text"), (str, int, float)) or isinstance(t.get("text"), bool) or not str(t["text"]).strip():
                 raise EDLError(f"{w}: needs \"text\"")
             if t.get("pos", "center") not in ("left", "right", "center", "sub"):
                 raise EDLError(f"{w}: pos must be left, right, center or sub")
-            if t.get("anim", "fade") not in ANIMS:
-                raise EDLError(f"{w}: unknown anim \"{t['anim']}\". Allowed: {', '.join(sorted(ANIMS))}")
+            if not isinstance(t.get("anim", "fade"), str) or t.get("anim", "fade") not in ANIMS:
+                raise EDLError(f"{w}: unknown anim {json.dumps(t['anim'])[:40]}. Allowed: {', '.join(sorted(ANIMS))}")
             self.num(t, "start", w, lo=0, need=True)
             self.num(t, "end", w, need=True)
             self.num(t, "size", w, above=0, hi=6)
@@ -951,7 +1188,7 @@ class Render:
         if cap:
             if not isinstance(cap, dict):
                 raise EDLError("captions must be an object: {\"words\": {\"clip.mov\": \"clip.words.json\"}}")
-            self.check_keys(cap, {"words", "max_words", "color", "size", "y"}, "captions")
+            self.check_keys(cap, {"words", "max_words", "color", "size", "y"}, "captions", "captions")
             if not isinstance(cap.get("words") or {}, dict):
                 raise EDLError("captions: words must be {\"<source file>\": \"<word timings json>\"}")
             mw = cap.get("max_words", 3)
@@ -1019,6 +1256,65 @@ class Render:
         if self.no_luts:
             warn("--no-luts: every look is rendered WITHOUT its LUT (black point, face exposure and saturation only); "
                  "not a deliverable")
+        self.check_out_paths()
+        # the three packages' own keys, after everything above has been read (so the edit list's shape is known)
+        self.check_sound_keys()
+        self.check_motion_keys()
+        self.check_text_keys()
+
+    def out_names(self):
+        """Every file a render of this edit list may write: the film, its draft, one per delivery preset, and the
+        unfinished copy of each (<name>.part<ext>) while it is being encoded."""
+        out = self.edl["out"]
+        stem, ext = os.path.splitext(out)
+        ext = ext or ".mp4"
+        names = [out, f"{stem}.draft{ext}"] + [f"{stem}.{ps}{ext}" for ps in STYLE["delivery"]["presets"] if ps != "master"]
+        return names + [f"{os.path.splitext(n)[0]}.part{ext}" for n in names]
+
+    def check_out_paths(self):
+        """Refuse an "out" that is (or whose draft or preset file is) one of the files the edit reads: the encode
+        would write over a source while reading it, and the source would be gone."""
+        e = self.edl
+        reads = []
+        for c, _, w_ in self.src_clips_where():
+            reads.append((c["src"], w_ + " \"src\""))
+            if c.get("input_lut"):
+                reads.append((c["input_lut"], w_ + " \"input_lut\""))
+        if isinstance(e.get("music"), dict):
+            reads.append((e["music"]["src"], "the music"))
+        reads += [(x["src"], f"sfx[{i}]") for i, x in enumerate(e.get("sfx", []))]
+        for k_, v_ in ((e.get("captions") or {}).get("words") or {}).items():
+            reads += [(self.path(v_), "a captions word file"), (self.path(k_), "a captions source")]
+        reads.append((self.font_src, "the font"))
+        tags = [e.get("signoff_clip")] + [c.get("signoff_clip") for c in e["clips"] if isinstance(c, dict)]
+        for t_ in tags:
+            t_ = t_.get("src") if isinstance(t_, dict) else t_
+            if isinstance(t_, str):
+                reads.append((self.path(t_), "the sign-off clip"))
+        real = {}
+        for path_, what in reads:
+            real.setdefault(os.path.realpath(path_), what)
+        for n in self.out_names():
+            hit = real.get(os.path.realpath(n))
+            if hit:
+                is_out = os.path.realpath(n) == os.path.realpath(e["out"])
+                raise EDLError(f"\"out\" ({e['out']}) " + ("is" if is_out else f"would also write {os.path.basename(n)}, which is")
+                               + f" {hit} of this edit: the render would write over a file it reads. Give the film "
+                               "another name")
+
+    # Each helper below belongs to one package. It is called once at the end of validate(): self.edl is the edit
+    # list, already checked for shape and for the keys that existed before. List a new key in the package's table
+    # beside TOP_KEYS (so it is accepted where it is written), then check its value here: raise EDLError for a
+    # value that cannot be rendered (name the item and the key, as self.num does), warn() for one that can be
+    # rendered but is probably a mistake.
+    def check_sound_keys(self):
+        """Sound: keys listed in SOUND_KEYS."""
+
+    def check_motion_keys(self):
+        """Motion and look: keys listed in MOTION_KEYS."""
+
+    def check_text_keys(self):
+        """Type (titles and captions): keys listed in TEXT_KEYS."""
 
     # ------------------------------------------------------------ format and timeline
     def all_src_clips(self):
@@ -1059,6 +1355,15 @@ class Render:
             fps = Fraction(fmt["fps"])
         elif secs_fps:
             fps = max(secs_fps, key=lambda k: (secs_fps[k], k))
+            if fps not in COMMON_FPS:                      # 20.886, 33.4: no player or platform expects such a rate
+                near = common_fps(fps)
+                k_ = float(near) / float(fps)
+                warn(f"frame rate: the footage reads as {float(fps):.3f} fps, which is not a rate films are played at; "
+                     f"the film runs at {float(near):g} fps"
+                     + (f" (every picture held for {round(k_)} frames)" if abs(k_ - round(k_)) < 0.01 else
+                        " (the nearest: pictures are held for an uneven number of frames)")
+                     + ". Set \"fps\" to choose another")
+                fps = near
         else:
             fps = Fraction(PHOTO_FPS)
             if any(probe(c["src"]).get("still") for c, _ in self.all_src_clips()):
@@ -1095,6 +1400,19 @@ class Render:
             name = os.path.basename(c["src"])
             if p.get("still"):                             # framing, resolution and frame rate are the move's business
                 continue
+            if p.get("vfr"):
+                note("variable frame rate", name,
+                     f"averages {p['avg_fps']:.1f} pictures a second against a nominal {float(p['fps']):g} (a phone drops "
+                     "frames in low light, or the file joins two rates). It is read as "
+                     f"{float(p['fps']):g} fps and laid onto the film's frames by time: where pictures are missing one "
+                     "is held for two frames or more (a stutter on movement; no setting puts back what was not "
+                     "recorded). Sound stays in step. Look at the shot before building on it", where)
+            if p.get("interlaced"):
+                note("interlaced", name,
+                     f"is interlaced ({float(p['frame_fps']):g} frames of two fields, {p['interlaced']}): each frame is split "
+                     f"into its two pictures (bwdif), so it is read as {float(p['fps']):g} pictures a second, each with "
+                     "half the vertical detail. Not checked on camera footage: look at a frame with movement for "
+                     "comb lines", where)
             if c.get("fit") != "pillar" and min(p["w"], p["h"]) * 1.02 < min(self.w, self.h) and not self.draft:
                 warn(f"upscaled: {name} is {p['w']}x{p['h']}, smaller than the {self.w}x{self.h} film")
             ratio = p["fps"] / fps
@@ -1242,7 +1560,7 @@ class Render:
         p, out = probe(c["src"]), None
         try:
             raw = ff_raw(["-ss", f"{c['in']:.4f}", "-t", f"{min(c['out'] - c['in'], 3.0):.4f}", "-i", c["src"], "-an", "-vf",
-                          "scale=160:90,format=gray", "-f", "rawvideo", "-"])
+                          self.pre(p) + "scale=160:90,format=gray", "-f", "rawvideo", "-"])
             a = np.frombuffer(raw, np.uint8).reshape(-1, 90, 160).astype(np.float32)
         except (EDLError, ValueError):
             a = np.zeros((0, 90, 160), np.float32)
@@ -1305,8 +1623,8 @@ class Render:
         base = ["-ss", f"{ss:.4f}", "-t", f"{span:.4f}", "-i", c["src"], "-an", "-vf"]
         tail = ["-f", "rawvideo", "-"]
         try:
-            truth = np.frombuffer(ff_raw(base + [f"scale={w}:{h}:flags=bicubic,format=gray"] + tail), np.uint8)
-            got = np.frombuffer(ff_raw(base + [f"scale={w}:{h}:flags=bicubic,select='not(mod(n\\,2))',setpts=N/{fs / 2:.5f}/TB,"
+            truth = np.frombuffer(ff_raw(base + [self.pre(p) + f"scale={w}:{h}:flags=bicubic,format=gray"] + tail), np.uint8)
+            got = np.frombuffer(ff_raw(base + [self.pre(p) + f"scale={w}:{h}:flags=bicubic,select='not(mod(n\\,2))',setpts=N/{fs / 2:.5f}/TB,"
                                                f"minterpolate=fps={fs:.5f}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff,"
                                                "format=gray"] + tail), np.uint8)
         except EDLError:
@@ -1494,6 +1812,14 @@ class Render:
             k += 1
         if items[0]["kind"] == "clip" and items[0]["c"].get("trans"):
             warn("the first clip has a \"trans\" but nothing before it; ignored")
+        for g in groups:                                   # said here, so --check says it and not only the render
+            for x in g[1:]:
+                if x["c"].get("ramp"):
+                    raise EDLError(f"clips[{x['idx']}]: a clip with a ramp cannot take a \"trans\"; put the transition on a plain clip")
+        if self.total > 600:
+            warn(f"length: the film runs {self.total:.0f} s ({self.total / 60:.1f} min), over 10 minutes. This renderer is built "
+                 "for films of seconds to a few minutes: check the in/out times (a typing slip such as 1500 for "
+                 "15.00 looks like this), and expect a long render and a large temp folder")
         self.groups = groups
         self.signoff_plan()
         self.signoff_sfx()
@@ -1513,7 +1839,7 @@ class Render:
         m, sr, out = self.edl.get("music") or {}, 8000, None
         if m and os.path.exists(m["src"]):
             at = float(m.get("at", 0))
-            r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-ss", f"{float(m.get('start', 0)):.4f}", "-t",
+            r = sp_run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-ss", f"{float(m.get('start', 0)):.4f}", "-t",
                                 f"{max(self.total - at, 0.1):.4f}", "-i", m["src"], "-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
                                capture_output=True)
             x = np.frombuffer(r.stdout, np.float32)
@@ -1639,15 +1965,41 @@ class Render:
         if not found:
             self._lut[rel] = None
             return None
-        safe = os.path.join(self.tmp, f"lut{len(self._lut):02d}.cube")
-        shutil.copyfile(found, safe)
+        safe = self.cube_copy(found, "lut")
         self._lut[rel] = safe
         return safe
+
+    def cube_copy(self, found, prefix):
+        """A LUT copied into the temp folder under a name made from its content: the same LUT has the same name in
+        every run, so a part that uses it is found in the cache again (a name from Python's hash() changed with
+        every process, and such a clip was re-encoded on every draft)."""
+        data = open(found, "rb").read()
+        safe = os.path.join(self.tmp, f"{prefix}{hashlib.sha256(data).hexdigest()[:16]}.cube")
+        if not os.path.exists(safe):
+            tmp = f"{safe}.{threading.get_ident()}"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, safe)
+        return safe
+
+    @staticmethod
+    def pre(p, cfr=False):
+        """Filters that must run before anything counts or times the source's frames, as a prefix ("" or "x,"):
+        an interlaced source is split into its two pictures per frame (so its rate is the field rate, as probe()
+        reports it); with cfr, a variable-rate source is laid on its nominal rate so frame numbers mean times."""
+        f = []
+        if p.get("interlaced"):
+            f.append("bwdif=mode=send_field:parity=auto:deint=all")
+        if cfr and p.get("vfr"):
+            f.append(f"fps={p['fps'].numerator}/{p['fps'].denominator}")
+        return "".join(x + "," for x in f)
 
     def head_filters(self, c, p):
         """Source -> BT.709 limited-range YUV (or RGB-domain log conversion). Returns (filters, matrix, range)."""
         f = []
         mtx, rng = in_matrix(p), in_range(p)
+        if p.get("sar"):                                   # non-square pixels: to the shape the picture is shown in
+            f.append(f"scale={p['w']}:{p['h']}:flags=lanczos,setsar=1")
         if p["trc"] in ("arib-std-b67", "smpte2084"):
             # HDR reference white (203 nits = 75% HLG signal, BT.2408) becomes SDR white. Up to ~80% of SDR range the
             # picture is untouched (mid grey and skin come back exactly on an HLG chart); brighter light rolls off
@@ -1663,9 +2015,7 @@ class Render:
                 # S-Log3 formulas are written for the stored code values: read the file as full range
                 f.append(f"scale=in_color_matrix={mtx}:in_range=pc:out_range=pc,format=gbrp16le,lut3d='{cube}'")
             else:
-                safe = os.path.join(self.tmp, f"in{abs(hash(c['input_lut'])) % 10 ** 8}.cube")
-                if not os.path.exists(safe):
-                    shutil.copyfile(c["input_lut"], safe)
+                safe = self.cube_copy(c["input_lut"], "in")
                 f.append(f"scale=in_color_matrix={mtx}:in_range={rng}:out_range=pc,format=gbrp16le,lut3d='{safe}'")
             f.append("scale=out_color_matrix=bt709:out_range=tv,format=yuv420p10le")
             mtx, rng = "bt709", "tv"
@@ -1679,6 +2029,13 @@ class Render:
         if key in self._meas:
             return self._meas[key]
         p = probe(c["src"])
+        disk = self.meas_file(c, key) if self.cache else None
+        m = self.meas_load(disk) if disk else None
+        if m is not None:
+            if not c.get("log") and not c.get("input_lut") and m["blk"] > 22 and m["wht"] < 185 and p["trc"] not in ("arib-std-b67", "smpte2084"):
+                self._flat.setdefault(c["src"], {})[key] = (c["in"], m["blk"], m["wht"])
+            self._meas[key] = m
+            return m
         head, mtx, rng = self.head_filters(c, p)
         span = max(c["out"] - c["in"], 0.04)
         sw = 480
@@ -1687,7 +2044,7 @@ class Render:
         # of the clip late, so a followed face was read beside its box)
         fs_ = float(p["fps"]) if not p.get("still") else 25.0
         pick = sorted({int(round(span * (0.1 + 0.2 * k_) * fs_)) for k_ in range(5)}) if span > 0.25 else list(range(5))
-        vf = ",".join(["select='" + "+".join(f"eq(n,{i_})" for i_ in pick) + "'"] + head +
+        vf = self.pre(p, cfr=True) + ",".join(["select='" + "+".join(f"eq(n,{i_})" for i_ in pick) + "'"] + head +
                       [f"scale={sw}:{sh}:flags=area:in_color_matrix={mtx}:in_range={rng}", "format=rgb24"])
         if p.get("still"):                                 # one picture; ffmpeg returns nothing for -ss on an image
             vf = ",".join(head + [f"scale={sw}:{sh}:flags=area:in_color_matrix={mtx}:in_range={rng}", "format=rgb24"])
@@ -1728,7 +2085,46 @@ class Render:
         if not c.get("log") and not c.get("input_lut") and m["blk"] > 22 and m["wht"] < 185 and p["trc"] not in ("arib-std-b67", "smpte2084"):
             self._flat.setdefault(c["src"], {})[key] = (c["in"], m["blk"], m["wht"])
         self._meas[key] = m
+        if disk and n:
+            self.meas_save(disk, m)
         return m
+
+    def meas_file(self, c, key):
+        """Where sample() keeps this clip's measurement between runs (meas-<sha>.json in the cache), or None. The
+        name covers the source file (path, size, time), the span, the face box and the faces followed in it, the
+        log conversion, ffmpeg and the measuring code: touch any of them and it is measured again."""
+        try:
+            st = os.stat(c["src"])
+            lut = hashlib.sha256(open(c["input_lut"], "rb").read()).hexdigest() if c.get("input_lut") else None
+            tr = hashlib.sha256(json.dumps(self.face_tracks(c), sort_keys=True).encode()).hexdigest() if c.get("face") else None
+            p = probe(c["src"])
+            sig = json.dumps(["m1", os.path.abspath(c["src"]), st.st_size, st.st_mtime_ns, list(key[1:4]), c.get("log"), lut, tr,
+                              str(p.get("sar")), p.get("interlaced"), bool(p.get("vfr")), FFVER, code_ver()], default=str)
+            return os.path.join(self.cache, "meas-" + hashlib.sha256(sig.encode()).hexdigest()[:32] + ".json")
+        except (OSError, TypeError, ValueError):
+            return None
+
+    def meas_load(self, disk):
+        try:
+            j = json.load(open(disk))
+            j["px"] = np.frombuffer(base64.b64decode(j.pop("px_b64")), np.uint8).reshape(j.pop("px_shape")).copy()
+            os.utime(disk)
+            self._used.add(disk)
+            return j
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def meas_save(self, disk, m):
+        try:
+            j = {k: v for k, v in m.items() if k != "px"}
+            j.update(px_shape=list(m["px"].shape), px_b64=base64.b64encode(np.ascontiguousarray(m["px"]).tobytes()).decode())
+            tmp = f"{disk}.{os.getpid()}.{threading.get_ident()}"
+            with open(tmp, "w") as f:
+                json.dump(j, f)
+            os.replace(tmp, disk)
+            self._used.add(disk)
+        except (OSError, TypeError, ValueError, KeyError):
+            pass
 
     TOE = (0.02, 0.12)        # the face lift leaves levels under 5/255 alone and is at full strength from 31/255
     KNEE, CEIL = 0.80, 245 / 255      # highlights above 204 roll off towards 245 (rules.md rule 4: nothing at 250)
@@ -1833,14 +2229,15 @@ class Render:
         key = (c["src"], round(t0, 3), round(t1, 3))
         if key in self._tracks:
             return self._tracks[key]
-        disk, cdir = None, self.cache or os.path.join(tempfile.gettempdir(), "joe-edit-cache")
+        disk, cdir = None, self.cache or cache_root()
         try:
             st = os.stat(c["src"])
             os.makedirs(cdir, exist_ok=True)
             disk = os.path.join(cdir, "tracks-" + hashlib.sha256(
-                f"{os.path.abspath(c['src'])}|{st.st_size}|{st.st_mtime_ns}|{key[1]}|{key[2]}|3".encode()).hexdigest()[:32] + ".json")
-            if os.path.exists(disk):
+                f"{os.path.abspath(c['src'])}|{st.st_size}|{st.st_mtime_ns}|{key[1]}|{key[2]}|4|{code_ver()}".encode()).hexdigest()[:32] + ".json")
+            if self.cache and os.path.exists(disk):        # --no-cache: found again, not read
                 self._tracks[key] = json.load(open(disk))
+                self._used.add(disk)
                 return self._tracks[key]
         except (OSError, ValueError):
             disk = None
@@ -1860,7 +2257,8 @@ class Render:
                 sw = 640
                 sh = int(round(sw * p["h"] / p["w"] / 2)) * 2
                 raw = ff_raw(["-ss", f"{t0:.4f}", "-t", f"{span + 2 / fs_:.4f}", "-i", c["src"], "-an", "-vf",
-                              "select='" + "+".join(f"eq(n,{i_})" for i_ in idx) + f"',scale={sw}:{sh}:flags=bilinear,format=rgb24",
+                              self.pre(p, cfr=True) + "select='" + "+".join(f"eq(n,{i_})" for i_ in idx)
+                              + f"',scale={sw}:{sh}:flags=bilinear,format=rgb24",
                               "-vsync", "0", "-f", "rawvideo", "-"], "finding faces in " + os.path.basename(c["src"]))
                 k = len(raw) // (sw * sh * 3)
                 fr = np.frombuffer(raw[:k * sw * sh * 3], np.uint8).reshape(k, sh, sw, 3)
@@ -1971,14 +2369,15 @@ class Render:
             spans = [(x["in"], x.get("out", x["in"] + 0.08)) for x, _ in self.all_src_clips() if x["src"] == src]
             ts = sorted(set(ts) | {round(a_ + (b_ - a_) * f_, 2) for a_, b_ in spans for f_ in (0.2, 0.8)})[:12]
         st, disk = None, None
-        cdir = self.cache or os.path.join(tempfile.gettempdir(), "joe-edit-cache")
+        cdir = self.cache or cache_root()
         try:
             s_ = os.stat(src)
             os.makedirs(cdir, exist_ok=True)
             disk = os.path.join(cdir, "pregrade-" + hashlib.sha256(
-                f"{os.path.abspath(src)}|{s_.st_size}|{s_.st_mtime_ns}|{ts}|1".encode()).hexdigest()[:32] + ".json")
-            if os.path.exists(disk):
+                f"{os.path.abspath(src)}|{s_.st_size}|{s_.st_mtime_ns}|{ts}|2|{code_ver()}".encode()).hexdigest()[:32] + ".json")
+            if self.cache and os.path.exists(disk):
                 st = json.load(open(disk))
+                self._used.add(disk)
         except (OSError, ValueError):
             disk = None
         if st is None:
@@ -2432,7 +2831,7 @@ class Render:
         if not isinstance(mv, dict):
             raise EDLError(f"{where}: move must be one of {', '.join(MOVES[:-1])} or an object such as "
                            "{\"type\": \"push\", \"amount\": 0.08, \"to\": \"face\"}")
-        self.check_keys(mv, MOVE_KEYS, where + ".move")
+        self.check_keys(mv, MOVE_KEYS, where + ".move", "move")
         ty = mv.get("type", "path" if ("from" in mv or "to" in mv) else "hold")
         if ty not in MOVES:
             raise EDLError(f"{where}: unknown move \"{ty}\". Allowed: {', '.join(MOVES)}")
@@ -2467,12 +2866,13 @@ class Render:
             return self._sfaces[src]
         st = os.stat(src)
         disk = None
-        cdir = self.cache or os.path.join(tempfile.gettempdir(), "joe-edit-cache")
+        cdir = self.cache or cache_root()
         try:
             os.makedirs(cdir, exist_ok=True)
             disk = os.path.join(cdir, "faces-" + hashlib.sha256(
-                f"{os.path.abspath(src)}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:32] + ".json")
-            if os.path.exists(disk):
+                f"{os.path.abspath(src)}|{st.st_size}|{st.st_mtime_ns}|2|{code_ver()}".encode()).hexdigest()[:32] + ".json")
+            if self.cache and os.path.exists(disk):
+                self._used.add(disk)
                 self._sfaces[src] = json.load(open(disk))
                 return self._sfaces[src]
         except (OSError, ValueError):
@@ -2818,7 +3218,7 @@ class Render:
         """The number ffmpeg's perspective filter gives its first frame in "on" (1 in ffmpeg 6; measured, not
         assumed, because a move that starts a frame early also ends a frame early and a punch lands off the beat)."""
         if Render._on0 is None:
-            r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            r = sp_run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
                                 "testsrc2=s=64x48:r=25,trim=end_frame=6", "-vf",
                                 "perspective=x0='if(lt(on,3),0,20)':x2='if(lt(on,3),0,20)':eval=frame,signalstats,"
                                 "metadata=print:key=lavfi.signalstats.YAVG:file=-", "-f", "null", "-"],
@@ -2957,7 +3357,7 @@ class Render:
         ins = ["-ss", f"{ss:.5f}", "-t", f"{span:.5f}", "-i", c["src"]]
         # no PTS-STARTPTS here: after -ss the first frame sits a fraction of a frame past "in", and fps (round=near)
         # puts it on the nearest output frame, so picture is within half a frame of the sound, not up to one early
-        f = []
+        f = [x for x in self.pre(p).split(",") if x]       # an interlaced source: two pictures from every frame, first
         fr = c.get("freeze", 0)
         fr_flash = isinstance(fr, dict) and fr.get("flash", False)
         fr = float(fr.get("dur", 0) if isinstance(fr, dict) else fr)
@@ -3086,6 +3486,7 @@ class Render:
                     except OSError:
                         shutil.copyfile(hit, path)
                     os.utime(hit)
+                    self._used.add(hit)
                     self.cache_hits += 1
                     return
                 except OSError:
@@ -3099,20 +3500,34 @@ class Render:
                 except OSError:
                     shutil.copyfile(path, tmpc)
                 os.replace(tmpc, hit)
+                self._used.add(hit)
             except OSError:
                 pass
 
     def prune_cache(self):
+        """Trim the cache to $JOE_CACHE_GB, oldest first. Nothing this run made or used is deleted (a long film's
+        own parts used to be pruned while it was still being edited, so the next draft re-encoded them), and
+        neither is a copy of a transport stream this edit reads."""
         try:
             lim = float(os.environ.get("JOE_CACHE_GB", 4)) * 1e9
-            fs = sorted(((os.stat(os.path.join(self.cache, f)).st_mtime, os.path.join(self.cache, f))
-                         for f in os.listdir(self.cache)), reverse=True)
+            keep = set(self._used) | set(_REMUX.values())
+            fs = []
+            for f in os.listdir(self.cache):
+                f = os.path.join(self.cache, f)
+                try:
+                    if os.path.isfile(f):
+                        fs.append((os.stat(f).st_mtime, f))
+                except OSError:
+                    pass
             tot = 0
-            for _, f in fs:
-                tot += os.path.getsize(f)
-                if tot > lim:
-                    os.remove(f)
-        except OSError:
+            for _, f in sorted(fs, reverse=True):
+                try:
+                    tot += os.path.getsize(f)
+                    if tot > lim and f not in keep:
+                        os.remove(f)
+                except OSError:
+                    pass
+        except (OSError, ValueError):
             pass
 
     def render_group(self, gi, group):
@@ -3183,8 +3598,6 @@ class Render:
             for j, x in enumerate(group):
                 lead = ks[j - 1] if j else 0
                 tail = ks[j] if j < len(ks) else 0
-                if x["c"].get("ramp") and lead:
-                    raise EDLError(f"clips[{x['idx']}]: a clip with a ramp cannot take a \"trans\"; put the transition on a plain clip")
                 i2, ch, note = self.clip_chain(x["c"], x["nf"], W, H, lead=lead, tail=tail, t_on=x["f0"] / fps)
                 x["note"] = note
                 ins += i2
@@ -3211,10 +3624,29 @@ class Render:
         return path
 
     @staticmethod
+    def cut_in(cut):
+        """ffmpeg input arguments for the joined picture: a file path, or the arguments themselves (the list of
+        parts read through the concat demuxer: the parts are never copied into one file)."""
+        return list(cut) if isinstance(cut, (list, tuple)) else ["-i", cut]
+
+    def cut_seek(self, cut, t):
+        """Input arguments that start reading the joined picture at film time t. With the parts read in place, the
+        part that holds t is opened on its own (a seek through the list decodes every part before it)."""
+        if isinstance(cut, str):
+            return ["-ss", f"{t:.3f}", "-i", cut]
+        n = min(max(int(t * self.fpsf + 1e-6), 0), self.nframes - 1)
+        for f0, nf, path in getattr(self, "_parts", []):
+            if f0 <= n < f0 + nf:
+                return ["-ss", f"{(n - f0) / self.fpsf:.4f}", "-i", path]
+        return ["-ss", f"{t:.3f}"] + list(cut)
+
+    @staticmethod
     def count_frames(path):
-        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries",
-                            "stream=nb_read_packets", "-of", "csv=p=0", path], capture_output=True, text=True)
-        return int(r.stdout.strip().strip(",") or 0)
+        """Frames in a file, or in the joined picture given as input arguments (see cut_in)."""
+        ins = Render.cut_in(path)
+        r = sp_run(["ffprobe", "-v", "error"] + ins[:-2] + ["-select_streams", "v:0", "-count_packets", "-show_entries",
+                    "stream=nb_read_packets", "-of", "csv=p=0", ins[-1]], capture_output=True, text=True)
+        return int(r.stdout.strip().split("\n")[0].strip(",") or 0)
 
     # ------------------------------------------------------------ sound
     def decode(self, src, ss=0.0, t=None, af=None):
@@ -3234,14 +3666,14 @@ class Render:
         if key in self._stretch:
             return self._stretch[key]
         if Render._rb is None:
-            r = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True)
+            r = sp_run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True)
             Render._rb = " rubberband " in r.stdout
         res = (f"aresample={SR},asetrate={SR * sp:.3f},aresample={SR}", 0.0)
         if Render._rb:
             af = f"aresample={SR},rubberband=tempo={sp:.6f}:transients=crisp:detector=percussive:window=short"
             lags = []
             for t0 in (0.60, 0.83):                        # a 2 ms click at t0*sp must come out at t0
-                raw = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                raw = sp_run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
                                       f"aevalsrc='0.8*sin(2*PI*1000*t)*between(t,{t0 * sp:.5f},{t0 * sp + 0.002:.5f})':"
                                       f"d={1.6 * sp:.4f}:s={SR}", "-af", af, "-ar", str(SR), "-ac", "1", "-f", "f32le", "-"],
                                      capture_output=True).stdout
@@ -3287,7 +3719,7 @@ class Render:
 
     @staticmethod
     def loudness(x_path_args):
-        r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin"] + x_path_args + ["-vn", "-af", "ebur128=peak=true", "-f", "null", "-"],
+        r = sp_run(["ffmpeg", "-hide_banner", "-nostdin"] + x_path_args + ["-vn", "-af", "ebur128=peak=true", "-f", "null", "-"],
                            capture_output=True)
         s = r.stderr.decode("utf-8", "replace")
         s = s[s.rfind("Summary:"):] if "Summary:" in s else ""
@@ -3647,7 +4079,7 @@ class Render:
         best = None
         for t in times:
             t = min(max(t, 0), self.total - 1 / self.fpsf)
-            r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{t:.3f}", "-i", cut, "-frames:v", "1", "-vf",
+            r = sp_run(["ffmpeg", "-v", "error", "-nostdin"] + self.cut_seek(cut, t) + ["-frames:v", "1", "-vf",
                                 f"crop={bw}:{bh}:{x}:{y},scale=32:8:flags=area:in_range=tv:out_range=pc,format=gray",
                                 "-f", "rawvideo", "-"], capture_output=True)
             if len(r.stdout) == 256:
@@ -3679,7 +4111,7 @@ class Render:
         kin = [t for t in titles if t.get("anim") in ("stagger", "wipe", "lowerthird")]
         kin_ok = self.kinetic_available() if kin else False
         if kin and not kin_ok:
-            warn("kinetic titles need Node + Playwright (scripts/titles.js); not found here, so they are drawn with the plain \"rise\" animation")
+            warn(self.KINETIC_MISSING)
         for ti, t in enumerate(titles):
             p = t.get("pos", "center")
             text = self.clean_text(str(t["text"]))
@@ -3700,9 +4132,13 @@ class Render:
             anim = t.get("anim", "fade")
             if anim in ("stagger", "wipe", "lowerthird"):
                 if kin_ok:
-                    size = min(size, maxw / max(max(self.text_ratio(l) for l in text.split("\n")), 0.01))
-                    overlays.append(self.kinetic(ti, t, text, p, size, colr, s, en))
-                    continue
+                    ksize = min(size, maxw / max(max(self.text_ratio(l) for l in text.split("\n")), 0.01))
+                    try:
+                        overlays.append(self.kinetic(ti, t, text, p, ksize, colr, s, en))
+                        continue
+                    except EDLError as ex:                 # the browser died or hung: the title is still drawn
+                        warn(f"title \"{text[:24]}\": the animated \"{anim}\" could not be made ({str(ex).splitlines()[-1][:160]}); "
+                             "drawn with the plain \"rise\" animation instead")
                 anim = "rise"
             if p == "sub":
                 lines, cur = [], ""
@@ -3761,26 +4197,41 @@ class Render:
                              f"fontsize={size}:fontcolor=0x{rgb601(colr)}:{edge}:alpha='{alpha}':enable='between(t,{s},{en})'")
         return draws, overlays
 
+    KINETIC_MISSING = ("kinetic titles need Node + Playwright with its Chromium browser (scripts/titles.js --check says "
+                       "which is missing); not found here, so they are drawn with the plain \"rise\" animation")
+
     def kinetic_available(self):
-        js = os.path.join(HERE, "titles.js")
-        if not (os.path.exists(js) and shutil.which("node")):
-            return False
-        r = subprocess.run(["node", js, "--check"], capture_output=True, text=True)
-        return r.returncode == 0
+        """Can titles.js draw here? Node, the Playwright module and the Chromium it starts must all be there."""
+        if getattr(self, "_kin", None) is None:
+            js = os.path.join(HERE, "titles.js")
+            self._kin = False
+            if os.path.exists(js) and shutil.which("node"):
+                try:
+                    self._kin = sp_run(["node", js, "--check"], capture_output=True, text=True, timeout=30).returncode == 0
+                except (subprocess.TimeoutExpired, OSError):
+                    self._kin = False
+        return self._kin
 
     def kinetic(self, ti, t, text, p, size, colr, s, en):
         d = os.path.join(self.tmp, f"kin{ti}")
-        os.makedirs(d)
+        os.makedirs(d, exist_ok=True)
         spec = {"template": t["anim"], "text": text, "sub": t.get("sub", ""), "pos": p, "size": size, "color": colr,
                 **({"y": float(t["y"])} if t.get("y") is not None else {}),
                 "font": self.font, "w": self.w, "h": self.h, "fps": self.fpsf, "out": d,
                 "accent": STYLE["titles"]["main"]["color"]}
         sp = os.path.join(d, "spec.json")
         json.dump(spec, open(sp, "w"))
-        r = subprocess.run(["node", os.path.join(HERE, "titles.js"), sp], capture_output=True, text=True)
-        if r.returncode:
-            raise EDLError("titles.js failed:\n" + r.stderr[-1500:])
+        try:
+            r = sp_run(["node", os.path.join(HERE, "titles.js"), sp], capture_output=True, text=True, timeout=self.KINETIC_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise EDLError(f"titles.js did not finish in {self.KINETIC_TIMEOUT} s (the browser hung)")
+        except OSError as ex:
+            raise EDLError(f"titles.js could not be started ({ex})")
+        if r.returncode or not os.path.exists(os.path.join(d, "0000.png")):
+            raise EDLError("titles.js failed:\n" + ((r.stderr or "").strip()[-1500:] or "no frames were written"))
         return {"dir": d, "start": s, "end": en}
+
+    KINETIC_TIMEOUT = 120
 
     def build_captions(self):
         cap = self.edl.get("captions")
@@ -3821,13 +4272,47 @@ class Render:
         return path
 
     # ------------------------------------------------------------ final encode
+    def encode_audio(self, wav, bitrate):
+        """The mix as AAC on its own (a few seconds), so its true peak is known, and put right, before any picture
+        is encoded; every deliverable with this bit rate then copies it. Returns (file, true peak dBTP)."""
+        path = os.path.join(self.tmp, f"mix-{re.sub(r'[^0-9A-Za-z]', '', str(bitrate))}.mp4")
+        ff(["-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", wav, "-t", f"{self.total:.6f}", "-c:a", "aac", "-b:a", str(bitrate),
+            "-ar", str(SR), "-ac", "2", "-f", "mp4", path], "encoding the sound")
+        self._aac[str(bitrate)] = path
+        return path, self.loudness(["-i", path])[1]
+
+    def settle_audio(self, wav, deliver):
+        """Encode the mix for every deliverable before the picture, and bring an encoded true peak over the ceiling
+        down here (the limiter, at most three times), where a retry costs seconds: it used to be found after the
+        video encode, and each retry encoded the whole picture again."""
+        ceil = float(STYLE["sound"]["true_peak_db"])
+        tamed = False
+        for br in dict.fromkeys(str(STYLE["delivery"]["presets"][ps].get("audio", "256k")) for ps in deliver):
+            _, tp = self.encode_audio(wav, br)
+            for _ in range(3):                             # checked on the encoded sound, where it counts
+                if tp <= ceil + 0.05 or tamed:
+                    break
+                self.tame_peaks(wav, tp - ceil)
+                for done in list(self._aac):               # the mix changed: every bit rate already made is made again
+                    _, tp_ = self.encode_audio(wav, done)
+                    tp = tp_ if done == br else tp
+            if tp > ceil + 0.05 and not tamed:
+                warn(f"true peak is {tp:.1f} dBTP after limiting three times (ceiling {ceil}); lower \"lufs\" or "
+                     "the sfx gains")
+            tamed = tamed or "limiter added" in self.audio_info
+
     def encode(self, cut, wav, preset_name, out, draws, overlays, ass):
+        """One deliverable. cut = the joined picture (a file, or input arguments: see cut_in). The sound is the
+        mix settle_audio() encoded for this preset's bit rate, copied; without one, wav is encoded here. Written
+        as <name>.part<ext>, checked, then moved onto `out`: a failed or stopped encode leaves an earlier film of
+        that name as it was."""
         ps = dict(STYLE["delivery"]["presets"][preset_name])
         fmt = STYLE["delivery"][self.edl.get("format", "native")]
         if not hasattr(self, "enc_notes"):
             self.enc_notes = set()
         fps = self.fpsf
-        ins = ["-i", cut, "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", wav]
+        aac = self._aac.get(str(ps.get("audio", "256k")))
+        ins = self.cut_in(cut) + (["-i", aac] if aac else ["-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", wav])
         fc, cur = [f"[0:v]settb={self.fps.denominator}/{self.fps.numerator},setpts=N[v0]"], "v0"   # frame n sits at n/fps, whatever the container said
         if draws:
             fc.append(f"[{cur}]{','.join(draws)}[vt]"); cur = "vt"
@@ -3880,21 +4365,34 @@ class Render:
                 kf = self.cut_frames()
                 if kf:
                     v += ["-force_key_frames", ",".join(f"{(n - 0.25) / fps:.5f}" for n in kf)]
-        v += ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-              "-c:a", "aac", "-b:a", ps.get("audio", "256k"), "-ar", str(SR), "-ac", "2"]
+        v += ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+        v += ["-c:a", "copy"] if aac else ["-c:a", "aac", "-b:a", ps.get("audio", "256k"), "-ar", str(SR), "-ac", "2"]
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-        ff(ins + ["-filter_complex", ";".join(fc), "-map", "[v]", "-map", "1:a", "-frames:v", str(self.nframes),
-                  "-t", f"{self.total:.6f}", "-movflags", "+faststart"] + v + [out], f"final encode ({preset_name})")
-        # verify what was written
-        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration,width,height",
-                            "-of", "json", out], capture_output=True, text=True)
-        st = {s["codec_type"]: s for s in json.loads(r.stdout)["streams"]}
-        vd, ad = float(st["video"]["duration"]), float(st["audio"]["duration"])
-        frame = 1 / fps
-        if abs(vd - self.total) > frame + 1e-3:
-            raise EDLError(f"{out}: picture is {vd:.3f}s, planned {self.total:.3f}s")
-        if abs(ad - self.total) > frame + 0.045:
-            raise EDLError(f"{out}: sound is {ad:.3f}s, planned {self.total:.3f}s")
+        stem, ext = os.path.splitext(out)
+        part = f"{stem}.part{ext or '.mp4'}"               # never straight onto the film's name
+        try:
+            ff(ins + ["-filter_complex", ";".join(fc), "-map", "[v]", "-map", "1:a", "-frames:v", str(self.nframes),
+                      "-t", f"{self.total:.6f}", "-movflags", "+faststart"] + v + [part], f"final encode ({preset_name})")
+            # verify what was written
+            r = sp_run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration,width,height",
+                        "-of", "json", part], capture_output=True, text=True)
+            try:
+                st = {s["codec_type"]: s for s in json.loads(r.stdout)["streams"]}
+                vd, ad = float(st["video"]["duration"]), float(st["audio"]["duration"])
+            except (ValueError, KeyError, TypeError):
+                raise EDLError(f"{out}: the encoded file cannot be read back ({r.stderr.strip()[-200:]})")
+            frame = 1 / fps
+            if abs(vd - self.total) > frame + 1e-3:
+                raise EDLError(f"{out}: picture is {vd:.3f}s, planned {self.total:.3f}s")
+            if abs(ad - self.total) > frame + 0.045:
+                raise EDLError(f"{out}: sound is {ad:.3f}s, planned {self.total:.3f}s")
+            os.replace(part, out)
+        finally:
+            if os.path.exists(part):
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
         I, TP = self.loudness(["-i", out])
         return (f"{out}  {ow}x{oh} {self.fps_s} fps  {self.total:.2f}s  "
                 + (f"{I:.1f} LUFS, true peak {TP:.1f} dBTP" if I > -69 else "silent")), TP
@@ -3908,7 +4406,7 @@ class Render:
         w = min(self.w, 960) // 2 * 2
         h = int(round(self.h * w / self.w / 2)) * 2 if w != self.w else self.h
         step = max(self.nframes // 8, 1)
-        r = subprocess.run(["ffmpeg", "-v", "error", "-i", cut, "-vf", f"select='not(mod(n-{step // 2},{step}))',crop={w}:{h},format=gray",
+        r = sp_run(["ffmpeg", "-v", "error", "-nostdin"] + self.cut_in(cut) + ["-vf", f"select='not(mod(n-{step // 2},{step}))',crop={w}:{h},format=gray",
                             "-fps_mode", "passthrough", "-frames:v", "8", "-f", "rawvideo", "-"], capture_output=True)
         vals = []
         if r.returncode == 0 and len(r.stdout) >= w * h:
@@ -4113,32 +4611,45 @@ class Render:
         sw = 480
         sh = int(round(sw * self.h / self.w / 2)) * 2
         sel = "+".join(f"eq(n,{n})" for n in ns)
-        raw = ff_raw(["-i", film, "-an", "-vf", f"select='{sel}',scale={sw}:{sh}:flags=area:in_range=tv:out_range=pc,"
-                      "format=gray", "-vsync", "0", "-f", "rawvideo", "-"], "reading levels of " + os.path.basename(film))
+        fin = self.cut_in(film)
+        raw = ff_raw(fin + ["-an", "-vf", f"select='{sel}',scale={sw}:{sh}:flags=area:in_range=tv:out_range=pc,"
+                     "format=gray", "-vsync", "0", "-f", "rawvideo", "-"],
+                     "reading levels of " + (os.path.basename(film) if isinstance(film, str) else "the cut"))
         k = len(raw) // (sw * sh)
         fr = dict(zip(ns, np.frombuffer(raw[:k * sw * sh], np.uint8).reshape(k, sh, sw).astype(np.float32)))
         # the same frames at the film's own size, for the edges
         edges = {}
         scan = sorted({v["n"] for v in vs if v["scan"]})
         fw, fh = self.w // (2 if self.draft else 1) // 2 * 2, self.h // (2 if self.draft else 1) // 2 * 2
-        try:
-            pr = probe(film)
-            fw, fh = pr["w"], pr["h"]
-        except EDLError:
-            pass
+        if isinstance(film, str):
+            try:
+                pr = probe(film)
+                fw, fh = pr["w"], pr["h"]
+            except EDLError:
+                pass
+        else:                                              # the parts themselves: they are the film's size
+            fw, fh = self.w, self.h
         if scan and not quiet:
-            p_ = subprocess.Popen(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", film, "-an", "-vf",
+            p_ = subprocess.Popen(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error"] + fin + ["-an", "-vf",
                                    "select='" + "+".join(f"eq(n,{n})" for n in scan) + "',scale=in_range=tv:out_range=pc,format=gray",
-                                   "-vsync", "0", "-f", "rawvideo", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            for n in scan:
-                buf = p_.stdout.read(fw * fh)
-                if len(buf) < fw * fh:
-                    break
-                found = pic.edge_scan(np.frombuffer(buf, np.uint8).reshape(fh, fw))
-                if found:
-                    edges[n] = found
-            p_.stdout.close()
-            p_.wait()
+                                   "-vsync", "0", "-f", "rawvideo", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  start_new_session=True)
+            with _LIVE_LOCK:
+                _LIVE.add(p_)
+            try:
+                for n in scan:
+                    buf = p_.stdout.read(fw * fh)
+                    if len(buf) < fw * fh:
+                        break
+                    found = pic.edge_scan(np.frombuffer(buf, np.uint8).reshape(fh, fw))
+                    if found:
+                        edges[n] = found
+            finally:
+                p_.stdout.close()
+                _kill(p_) if p_.poll() is None and _STOP else None
+                p_.wait()
+                with _LIVE_LOCK:
+                    _LIVE.discard(p_)
         rows, said = [], set()
         for v in vs:
             y, c, n = fr.get(v["n"]), v["c"], v["n"]
@@ -4226,6 +4737,14 @@ class Render:
         return ("  levels (clip, .bN burst entry, .sN split panel, .gN grid cell: darkest 1% / brightest 1% / face, "
                 "+ other faces found): " + "; ".join(one(r) for r in rows))
 
+    @staticmethod
+    def levels_json(rows, film=None, edl=None, warnings=(), notes=()):
+        """The levels table for a program: one JSON object, the rows as levels() returns them (luma 0-255)."""
+        def plain(o):                                      # numpy numbers and arrays, whatever a row picked up
+            return o.item() if hasattr(o, "item") and not hasattr(o, "__len__") else o.tolist() if hasattr(o, "tolist") else str(o)
+        return json.dumps({"film": film, "edl": edl, "rows": rows, "warnings": list(warnings), "notes": list(notes)},
+                          indent=1, default=plain)
+
     # ------------------------------------------------------------ run
     def make_tmp(self):
         """A temp folder whose path is safe inside quoted ffmpeg filter arguments (LUT, font and text files are
@@ -4236,7 +4755,10 @@ class Render:
                 continue
             try:
                 os.makedirs(root, exist_ok=True)
+                self.sweep_tmp(os.path.abspath(root))
                 d = tempfile.mkdtemp(prefix="joe-edit-", dir=os.path.abspath(root))
+                with open(os.path.join(d, "owner.pid"), "w") as f:
+                    f.write(str(os.getpid()))
             except OSError:
                 continue
             if os.path.abspath(root) != os.path.abspath(tempfile.gettempdir()):
@@ -4245,11 +4767,149 @@ class Render:
         raise EDLError(f"no usable temp folder: {tempfile.gettempdir()} has a quote, colon or similar in its path. "
                        "Set TMPDIR to a plain path")
 
+    @staticmethod
+    def sweep_tmp(root):
+        """Remove the temp folders of renders that were killed outright (kill -9, a crash, the machine going down)
+        and so could not clean up: a joe-edit-* folder whose owner.pid names a process that no longer exists. A
+        folder kept with --keep has no owner.pid and is never touched."""
+        try:
+            names = [n for n in os.listdir(root) if n.startswith("joe-edit-")]
+        except OSError:
+            return
+        for n in names:
+            d = os.path.join(root, n)
+            try:
+                pid = int(open(os.path.join(d, "owner.pid")).read().strip() or 0)
+            except (OSError, ValueError):
+                continue
+            if pid <= 0 or pid == os.getpid():
+                continue
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                shutil.rmtree(d, ignore_errors=True)
+            except OSError:                                # it exists and is someone else's: leave it
+                pass
+
+    TEMP_BYTES = 0.31         # bytes of temp space per pixel of every frame: the lossless parts, measured at 1080p60
+    TEMP_BYTES_GRAIN = 0.6    # the same under a look with grain (every real look): noise does not compress. Measured
+    #                           0.53 on 800 frames of 1080p50 club footage under "room"
+    TEMP_BYTES_DRAFT = 0.06   # a draft's parts are lossy
+
+    def temp_need(self):
+        """Bytes of temp space the parts of this render are expected to take."""
+        if self.draft:
+            return self.nframes * self.w * self.h * self.TEMP_BYTES_DRAFT
+        look0 = self.edl.get("look", "club")
+        secs = grain = 0.0
+        for it in getattr(self, "items", []):
+            c = it["c"]
+            d = float(it.get("d") or 0)
+            names = [x.get("look") or c.get("look") or look0 for x in ([c] if it["kind"] == "clip" else
+                                                                      c.get("split", c.get("grid", [])) or [c])]
+            secs += d
+            if it["kind"] in ("clip", "split", "grid") and any(float((self.looks.get(n) or {}).get("grain") or 0) > 0 for n in names):
+                grain += d
+        share = grain / secs if secs else 0.0
+        return self.nframes * self.w * self.h * (self.TEMP_BYTES + (self.TEMP_BYTES_GRAIN - self.TEMP_BYTES) * share)
+
+    def check_space(self, made=None):
+        """Stop before the first clip when the temp folder's disk cannot hold the parts (a render that ran out of
+        space used to fail minutes in, inside ffmpeg, with its error in the middle of a filter dump). Called again
+        as parts finish, with made = (bytes written, frames they hold): the estimate for what is left then comes
+        from this film's own parts, not from a table."""
+        need = self.temp_need()
+        if made and made[1] > 0:
+            need = made[0] / made[1] * max(self.nframes - made[1], 0)
+        try:
+            free = shutil.disk_usage(self.tmp).free
+        except OSError:
+            return
+        if free < 1.2 * need:
+            raise EDLError(f"not enough disk space for this render: its temp files need about {need / 1e9:.1f} GB "
+                           + (f"more (its first {made[1]} frames took {made[0] / 1e9:.2f} GB; " if made else "(")
+                           + f"{self.nframes} frames of {self.w}x{self.h}) and {os.path.dirname(self.tmp)} has {free / 1e9:.1f} GB "
+                           f"free (1.2x is wanted: {1.2 * need / 1e9:.1f} GB). Free some space, or point TMPDIR at a "
+                           "bigger disk")
+
+    def check_sources(self):
+        """Decode one small frame of every video source at the latest point the edit uses. A download that stopped
+        early often still opens and reports its full length (its index is at the front); it fails only where the
+        data ends, which used to be found in the middle of the render."""
+        last = {}
+        for it in self.items:
+            c = it["c"]
+            subs = [c] if it["kind"] == "clip" else c.get("split", c.get("grid", [])) if it["kind"] in ("split", "grid") else []
+            for x in subs:
+                if "src" not in x or probe(x["src"]).get("still"):
+                    continue
+                end = x.get("out", x["in"] + float(c.get("dur", 0.1)) * float(x.get("speed", 1)))
+                w_ = f"clips[{it['idx']}]"
+                if end > last.get(x["src"], (-1, ""))[0]:
+                    last[x["src"]] = (end, w_)
+
+        def one(src):
+            p = probe(src)
+            end, w_ = last[src]
+            fr = 1 / float(p["fps"])
+            t = max(min(end, p["vdur"]) - 2 * fr, 0.0)
+            try:
+                r = sp_run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-ss", f"{t:.4f}", "-i", src, "-an", "-frames:v", "1",
+                            "-vf", "scale=64:-2,format=gray", "-f", "rawvideo", "-"], capture_output=True, timeout=120)
+            except subprocess.TimeoutExpired:
+                return None
+            if r.returncode == 0 and len(r.stdout) >= 64 * 2:
+                return None
+            size = os.path.getsize(src)
+            return (f"{w_}: {os.path.basename(src)} cannot be decoded at {t:.2f} s, where the edit uses it (the file says it is "
+                    f"{p['vdur']:.2f} s long; {size / 1e6:.1f} MB on disk). This is what an incomplete download looks like: "
+                    "the file opens, but its picture data stops early. Fetch it again and compare the size with Drive's"
+                    + (f"\n{r.stderr.decode('utf-8', 'replace').strip()[-200:]}" if r.stderr.strip() else ""))
+        # the music and each effect: decoded as far as the film plays them. A sound file cut short still reports
+        # its full length (an mp3's header says it), and the film then ran silent from where the data stopped
+        snd = {}
+        m = self.edl.get("music")
+        if m and os.path.exists(m["src"]):
+            snd[m["src"]] = (float(m.get("start", 0)) + max(self.total - float(m.get("at", 0)), 0.0), "music")
+        for i, x in enumerate(self.edl.get("sfx", [])):
+            if os.path.exists(x["src"]) and self.total - float(x["at"]) > snd.get(x["src"], (0, ""))[0]:
+                snd[x["src"]] = (self.total - float(x["at"]), f"sfx[{i}]")
+
+        def sound(src):
+            want, w_ = snd[src]
+            want = min(want, probe(src)["dur"])
+            if want <= 0.3:
+                return None
+            try:
+                r = sp_run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", src, "-vn", "-map", "0:a:0", "-t", f"{want + 1:.3f}",
+                            "-ac", "1", "-ar", "8000", "-f", "s16le", "-"], capture_output=True, timeout=300)
+            except subprocess.TimeoutExpired:
+                return None
+            got = len(r.stdout) / 16000.0
+            if got >= want - 0.25:
+                return None
+            return (f"{w_}: {os.path.basename(src)} plays for {got:.2f} s and then has no more sound, but the film uses it to "
+                    f"{want:.2f} s (the file says it is {probe(src)['dur']:.2f} s long; {os.path.getsize(src) / 1e6:.1f} MB on "
+                    "disk). This is what an incomplete download looks like: the film would run silent from there. "
+                    "Fetch it again and compare the size with Drive's")
+        with cf.ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as ex:
+            bad = [b for b in ex.map(one, sorted(last)) if b] + [b for b in ex.map(sound, sorted(snd)) if b]
+        if bad:
+            raise EDLError("\n".join(bad))
+
+    def say(self, text):
+        """Progress, one line at once on stderr (the report on stdout stays as it is): a long render run in the
+        background can be watched, and its last line says how it ended."""
+        if self.progress:
+            self.progress(text)
+
     def run(self, mode="render", film=None):
         self.mode = mode
         self.validate()
         self.choose_format()
         self.build_timeline()
+        if mode in ("check", "render"):
+            self.check_sources()
         for c, _ in self.all_src_clips():                  # faces of every photo, before anything runs in parallel
             if probe(c["src"]).get("still") and c.get("keep") is not False:
                 self.still_faces(c["src"])
@@ -4265,10 +4925,16 @@ class Render:
                         self.pg_lines.append(f"clips[{it['idx']}] {os.path.basename(c['src'])}: \"subject\" changes nothing here: the photo is "
                                              "held whole in a frame of its own shape. The box matters once a move, a punch or "
                                              "another frame shape crops the photo")
-        if self.photo_note and mode != "plan":
+        as_json = mode == "levels" and getattr(self, "json", False)
+        if self.photo_note and mode != "plan" and not as_json:
             print("note: " + self.photo_note)
         if mode == "levels":
             rows = self.levels(film)
+            if as_json:                                    # one object on stdout and nothing else
+                print(self.levels_json(rows, film=os.path.abspath(film), edl=getattr(self, "edl_file", None),
+                                       warnings=[w_ for w_ in WARN if w_.startswith(("levels:", "edges:"))],
+                                       notes=[self.photo_note] if self.photo_note else []))
+                return
             for r in rows:
                 other = [f"{f_['luma']}" + (" (found)" if f_["role"] == "found" else "") for f_ in r["faces"] if f_["role"] != "face"]
                 print(f"  {r['label']:22s} {r['t']:7.2f}s  look {r['look']:6s}  darkest 1% {r['p1']:3d}  brightest 1% {r['p99']:3d}"
@@ -4291,6 +4957,9 @@ class Render:
                 print(f"  {s['start']:8.3f}  {s['dur']:6.3f}s  {s['frames']:4d}f  clips[{s['clip']}] {extra}")
             for l_ in self.pg_lines + getattr(self, "card_notes", []) + getattr(self, "slow_notes", []):
                 print("note: " + l_)
+            if any(t.get("anim") in ("stagger", "wipe", "lowerthird") for t in self.edl.get("titles", [])
+                   if isinstance(t, dict)) and not self.kinetic_available():
+                warn(self.KINETIC_MISSING)
             for wmsg in WARN:
                 print("warning: " + wmsg)
             look0 = self.edl.get("look", "club")
@@ -4306,11 +4975,13 @@ class Render:
             raise EDLError(next(w_ for w_ in WARN if w_.startswith("LUT not found")))
         self.tmp = self.make_tmp()
         t_stage, stages = time.time(), []
+        t_run = t_stage
 
         def stage(name):
             nonlocal t_stage
             now = time.time()
             stages.append(f"{name} {now - t_stage:.0f}s")
+            self.say(f"  {now - t_run:5.0f}s  {name} done ({now - t_stage:.0f}s)")
             t_stage = now
         if self.cache:
             try:
@@ -4318,6 +4989,9 @@ class Render:
             except OSError:
                 self.cache = None
         try:
+            self.check_space()
+            self.say(f"  render: {len(self.items)} segments, {self.total:.2f}s, {self.w}x{self.h} {self.fps_s} fps"
+                     + (" DRAFT" if self.draft else ""))
             self.font = os.path.join(self.tmp, "font" + os.path.splitext(self.font_src)[1].lower())
             shutil.copyfile(self.font_src, self.font)
             self.family, self.glyphs = ttf_info(self.font)
@@ -4344,19 +5018,40 @@ class Render:
                 if g.get("lut") and float(g.get("strength", 0)) > 0:
                     self.lut_path(g["lut"])
             stage("measure")
+            done, said, lock, made, full = [0], [time.time()], threading.Lock(), [0, 0], []
+
+            def group(a):
+                if full:                                   # the disk was found too small: start nothing more
+                    return None
+                path_ = self.render_group(*a)
+                with lock:
+                    done[0] += 1
+                    try:                                   # is there still room for the rest, at the size these came out?
+                        made[0] += os.path.getsize(path_)
+                        made[1] += sum(int(x.get("nf") or round(float(x.get("d") or 0) * self.fpsf)) for x in a[1])
+                        if done[0] < len(self.groups) and not self.cache_hits:
+                            self.check_space(tuple(made))
+                    except OSError:
+                        pass
+                    except EDLError as ex:
+                        full.append(ex)
+                        raise
+                    if done[0] == len(self.groups) or time.time() - said[0] >= 2:
+                        said[0] = time.time()
+                        self.say(f"  {said[0] - t_run:5.0f}s  clips {done[0]}/{len(self.groups)}")
+                return path_
             with cf.ThreadPoolExecutor(max_workers=min(3, os.cpu_count() or 2)) as ex:
-                parts = list(ex.map(lambda a: self.render_group(*a), enumerate(self.groups)))
+                parts = list(ex.map(group, enumerate(self.groups)))
             stage(f"clips ({len(self.groups) - self.cache_hits} encoded, {self.cache_hits} from cache)")
+            # The parts are not copied into one file: everything after this reads them in order through the concat
+            # demuxer (the copy doubled the temp space a render needs and bought nothing)
             lst = os.path.join(self.tmp, "list.txt")
             open(lst, "w").write("".join(f"file '{p}'\n" for p in parts))
-            cut = os.path.join(self.tmp, "cut.mov")
-            ts = self.fps.numerator if self.fps.denominator != 1 else 90000
-            log = ff(["-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", "-video_track_timescale", str(ts), cut],
-                     "joining parts", level="warning")
-            if "Non-monotonic DTS" in log or "non monotonically" in log:
-                raise EDLError("joining parts produced timestamp errors:\n" + log[-800:])
-            if self.count_frames(cut) != self.nframes:
-                raise EDLError(f"joined cut has {self.count_frames(cut)} frames, planned {self.nframes}")
+            cut = ["-f", "concat", "-safe", "0", "-i", lst]
+            self._parts = [(g[0]["f0"], sum(x["nf"] for x in g), p) for g, p in zip(self.groups, parts)]
+            got = self.count_frames(cut)
+            if got != self.nframes:
+                raise EDLError(f"joined cut has {got} frames, planned {self.nframes}")
             for src, rows in self._flat.items():
                 rows = list(rows.values())
                 n_src = len({k for k in self._meas if k[0] == src})
@@ -4380,21 +5075,14 @@ class Render:
                       "come with the full render")
                 deliver = deliver[:1]
             first = None
+            self.settle_audio(wav, deliver)                  # the sound is final before any picture is encoded
+            stage("sound encode")
             for ps in deliver:
                 o = out if ps == "master" else f"{os.path.splitext(out)[0]}.{ps}{os.path.splitext(out)[1] or '.mp4'}"
                 first = first or o
                 line, tp = self.encode(cut, wav, ps, o, draws, overlays, ass)
-                ceil = float(STYLE["sound"]["true_peak_db"])
-                for _ in range(3):                           # checked on the encoded file, where it counts
-                    if tp <= ceil + 0.05 or tamed:
-                        break
-                    self.tame_peaks(wav, tp - ceil)
-                    line, tp = self.encode(cut, wav, ps, o, draws, overlays, ass)
-                if tp > ceil + 0.05 and not tamed:
-                    warn(f"true peak is {tp:.1f} dBTP after limiting three times (ceiling {ceil}); lower \"lufs\" or "
-                         "the sfx gains")
-                tamed = tamed or "limiter added" in self.audio_info
                 lines.append(line)
+                self.written = getattr(self, "written", []) + [os.path.abspath(o)]
                 stage(f"encode {ps}")
             lev = self.levels(cut)                           # read on the graded cut: titles do not count as highlights
             stage("levels")
@@ -4423,12 +5111,57 @@ class Render:
             for wmsg in WARN:
                 print("warning: " + wmsg)
         finally:
+            stop_children()                                # nothing of this render outlives it
             if self.keep:
+                try:                                       # a kept folder has no owner: the sweep leaves it alone
+                    os.remove(os.path.join(self.tmp, "owner.pid"))
+                except OSError:
+                    pass
                 print("temp kept: " + self.tmp, file=sys.stderr)
             else:
                 shutil.rmtree(self.tmp, ignore_errors=True)
             if self.cache:
                 self.prune_cache()
+
+
+class Stopped(BaseException):
+    """A signal asked the render to stop."""
+    def __init__(self, num):
+        self.num = num
+        self.name = signal.Signals(num).name
+
+
+def install_signals():
+    """SIGTERM, SIGHUP and Ctrl-C end every child process and unwind the render through its cleanup (the temp
+    folder, the unfinished <name>.part file), instead of leaving encoders running and the folder behind. A second
+    signal during the cleanup only ends children again."""
+    def on_signal(num, frame):
+        first = not _STOP
+        if first:
+            _STOP.append(signal.Signals(num).name)
+        stop_children()
+        if first:
+            raise Stopped(num)
+    for name in ("SIGTERM", "SIGHUP", "SIGINT"):
+        try:
+            signal.signal(getattr(signal, name), on_signal)
+        except (AttributeError, ValueError, OSError):      # not on this platform, or not the main thread
+            pass
+
+
+def load_edl(path):
+    """The edit list. A key written twice in one object is an error: JSON keeps the last one silently, so a clip
+    with two "in" keys was cut somewhere the editor never saw."""
+    def pairs(items):
+        seen = {}
+        for k, v in items:
+            if k in seen:
+                raise ValueError(f"the key \"{k}\" is written twice in one object (values {json.dumps(seen[k])[:40]} and "
+                                 f"{json.dumps(v)[:40]}); JSON would keep only the last. Remove one")
+            seen[k] = v
+        return seen
+    with open(path, encoding="utf-8") as f:
+        return json.load(f, object_pairs_hook=pairs)
 
 
 def need_ffmpeg(tool):
@@ -4442,31 +5175,62 @@ def need_ffmpeg(tool):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = {a for a in sys.argv[1:] if a.startswith("--")}
-    known = {"--check", "--plan", "--draft", "--keep", "--no-cache", "--no-luts", "--levels"}
+    known = {"--check", "--plan", "--draft", "--keep", "--no-cache", "--no-luts", "--levels", "--json"}
     if "-h" in args or "--help" in flags:
         print(__doc__)
         return
     if len(args) != (2 if "--levels" in flags else 1) or flags - known:
         sys.exit(__doc__.split("\n\n")[0])
+    if "--json" in flags and "--levels" not in flags:
+        sys.exit("render.py: --json goes with --levels (render.py <edl.json> <film.mp4> --levels --json); --plan already prints JSON")
     need_ffmpeg("render.py")
     try:
-        edl = json.load(open(args[0]))
-    except (OSError, ValueError) as ex:
+        edl = load_edl(args[0])
+    except (OSError, ValueError, RecursionError) as ex:
         sys.exit(f"render.py: cannot read EDL: {ex}")
     if not isinstance(edl, dict):
         sys.exit("render.py: the EDL must be a JSON object")
     r = Render(edl, args[0], draft="--draft" in flags, keep="--keep" in flags, cache="--no-cache" not in flags,
                no_luts="--no-luts" in flags)
+    r.json, r.edl_file = "--json" in flags, os.path.abspath(args[0])
     mode = "levels" if "--levels" in flags else "plan" if "--plan" in flags else "check" if "--check" in flags else "render"
+    rendering = mode == "render"
+
+    def say(text):
+        print(text, file=sys.stderr, flush=True)
+
+    def ended(reason=None):
+        """The last line of a render, on stderr: DONE <file> or FAILED <reason>."""
+        if rendering:
+            say("FAILED " + " ".join(str(reason).split())[:300] if reason is not None else
+                "DONE " + " ".join(getattr(r, "written", [edl.get("out", "")])))
+    if rendering:
+        r.progress = say
+    install_signals()
     try:
         r.run(mode, film=args[1] if mode == "levels" else None)
+        ended()
+    except Stopped as ex:                                  # SIGTERM, SIGHUP or Ctrl-C: children ended, temp folder removed
+        say(f"render.py: stopped by {ex.name}; its ffmpeg processes were ended and its temp folder removed")
+        ended(f"stopped by {ex.name}")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(128 + ex.num)                             # no second pass through handlers that may be mid-cleanup
     except EDLError as ex:
-        sys.exit(f"render.py: {ex}")
-    except (KeyError, TypeError, ValueError, IndexError, AttributeError, ZeroDivisionError) as ex:
+        if _STOP:
+            say(f"render.py: stopped by {_STOP[0]}")
+            ended(f"stopped by {_STOP[0]}")
+            sys.exit(1)
+        say(f"render.py: {ex}")
+        ended(str(ex).split("\n")[0])
+        sys.exit(1)
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, ZeroDivisionError, OverflowError, RecursionError) as ex:
         if os.environ.get("JOE_DEBUG"):
             raise
-        sys.exit(f"render.py: the edit list could not be read ({type(ex).__name__}: {ex}). Check it against the "
-                 "reference at the top of render.py (render.py --help); set JOE_DEBUG=1 for the traceback")
+        say(f"render.py: the edit list could not be read ({type(ex).__name__}: {ex}). Check it against the "
+            "reference at the top of render.py (render.py --help); set JOE_DEBUG=1 for the traceback")
+        ended(f"the edit list could not be read ({type(ex).__name__})")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

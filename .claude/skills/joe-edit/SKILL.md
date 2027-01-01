@@ -33,25 +33,26 @@ vertical, never a forced frame rate, unless Joe asks.
 
 | Script | Use |
 |---|---|
-| `drive_fetch.sh <fileId> <out>` | Download a link-shared Drive file. Never pull video through the connector's download tool: it returns the bytes inline. |
+| `drive_fetch.sh <fileId> <out> [size]` | Download a link-shared Drive file (resumes; `--manifest` for a whole shoot: reference.md 12). Never pull video through the connector's download tool: it returns the bytes inline. |
 | `luts_fetch.sh <fileId> [dir]` | Fetch and unpack the licensed LUT pack; prints the `export JOE_LUTS=...` line to run. Never write the file ID into a file. |
-| `probe.sh <file> [dir] [--dense [fps]] [--from S --to S]` | One file: streams, duration, cuts, luma, loudness, true peak, a 20-frame sheet. `--dense` adds sheets at 2 frames a second, each tile labelled with its time; `--dense 10 --from 9.5 --to 11.5` sheets the frames around a cut. |
-| `selects.py <clips or photos...> --out dir [--cuts] [--fast]` | First pass over a shoot: ranks every second and every photo, prints the best moments with face boxes and the quiet passages. `--cuts` only for an edited film. |
+| `probe.sh <file> [dir] [--cuts] [--dense [fps]] [--from S --to S]` | One file: streams, duration, luma, loudness, true peak, a 20-frame sheet (`--cuts`: the cuts of an edited film). `--dense` adds sheets at 2 frames a second, each tile labelled with its time; `--dense 10 --from 9.5 --to 11.5` sheets the frames around a cut. |
+| `selects.py <clips or photos...> --out dir [--cuts] [--fast] [--jobs N]` | First pass over a shoot: ranks every second and every photo, prints the best moments with face boxes and the speech candidates. `--cuts` only for an edited film. |
 | `flashes.py <clips...>` | Finds overexposed frames (strobe, torch, pyro) for the film's one flash and prints the clip to paste. |
-| `stt_audio.sh <video> <mp3>` | Small speech track for a transcription upload. |
-| `sections.py <track> --json s.json` | Song structure: sections with shot-length bands, and **drop times**. |
-| `beats.py <track> [--start S --dur D] --json b.json` | **Tempo and beat grid** (`bpm`, `alt_bpm`, `confidence`, `beats`). `bpm` null = no beat there. |
+| `stt_audio.sh <video> <mp3>` | Small speech track for a transcription upload; `--passages` / `--map` send only the speech candidates (reference.md 12). |
+| `sections.py <track> --json s.json [--drop T]` | Song structure: sections with shot-length bands, and **drop times** (`--drop` sets one by hand). |
+| `beats.py <track> [--start S --dur D] [--sections s.json] [--bpm-hint N] --json b.json` | **Tempo and beat grid** (`bpm`, `alt_bpm`, `confidence`, `beats`). `bpm` null = no beat there. |
+| `guide.py --bpm B --drop T --out dir` | A timing guide (wav, its sections and beats, `sync.txt`) when there is no track yet. |
 | `sfx.sh <dir>` | Synthesised sound kit (whoosh, impact, subdrop, riser, swell, shutter, tick). |
 | `faces.py <edl> [--write out.json] [--all]` | Finds a `"face"` box for every clip that has none and flags dark faces. Small and silhouette boxes are printed, not written. Clips marked `"face": false` are still read. |
-| `render.py <edl> [--check\|--plan\|--draft]` | The renderer. Also `--no-luts`, `--no-cache`, `--keep`; `render.py <edl> <film> --levels` re-reads a rendered film. |
+| `render.py <edl> [--check\|--plan\|--draft]` | The renderer. Also `--no-luts`, `--no-cache`, `--keep`; `render.py <edl> <film> --levels [--json]` re-reads a rendered film. |
 | `rules_check.py <edl> --sections s.json [--json]` | Tests the edit list against `rules.md`: PASS / WARN / FAIL per rule. |
 | `snap.py <edl> <beats.json>` | Reports each cut's distance from the beat grid; moves only cuts marked `"snap": true`. |
 | `review.py <edl> <film> <out.html> --stage "<name>" [--sections s.json] [--rules r.json]` | The editor view Joe watches in Claude Code. |
-| `qc.py <film.mp4> [--guide] [--draft]` | Delivery checks on an encoded file: loudness, true peak, silence, audio gaps, sync, tags, black bars or wedges at the frame edges. |
-| `sound_qc.py <film> [--edl edl] [--sections s.json] [--drop T]` | What a listener would catch, measured: clicks, dropouts, the hole, clipping, a dead channel, offset, mono, sound out of step with the edit list, the opening on a phone speaker, the drop's jump, masked effects, speech against music, the ending. |
-| `cuts.py <film> [--json f] [--plan edl [--sheet s.jpg]]` | Cut and flash times of an edited film (not camera files; dissolves are not found; a burst is one flash event); `--plan <edl>` checks a rendered film against its edit list; with `--sheet`, a contact sheet of one frame per shot. |
+| `qc.py <film.mp4> [--guide] [--draft] [--json]` | Delivery checks on an encoded file: loudness, true peak, silence, audio gaps, sync, tags, black bars or wedges at the frame edges. |
+| `sound_qc.py <film> [--edl edl] [--sections s.json] [--drop T]` | What a listener would catch, measured (clicks, the hole, clipping, mono, the drop's jump, masked effects, speech against music: reference.md 6). |
+| `cuts.py <film> [--json f] [--plan edl [--sheet s.jpg]]` | Cut and flash times of an edited film (not camera files; no dissolves); `--plan <edl>` checks a rendered film against its edit list; `--sheet`: one frame per shot. |
 | `to_resolve_lua.py`, `to_resolve.py` | Resolve hand-off, only if he asks (reference.md 10). |
-| `selftest.py [--part N]` | Regression tests on synthetic footage (two to three minutes). Run after changing any script. |
+| `selftest.py [--only name]` | Regression tests on synthetic footage (`scripts/tests/`). Run after changing any script. |
 
 `captions.py`, `titles.js` and `picture.py` are called by the other scripts; you do not run them.
 
@@ -66,8 +67,10 @@ Do them in this order. Each step names what it hands to the next.
    without it on the clips that matter). Read its sheets and `selects.json`: 40 ranked moments with in/out,
    faces, `focus`, a `face` box and flags. The score finds candidates (unvalidated weights); you choose.
    Keep what serves the concept, `probe.sh <clip> <dir> --dense` any clip the concept names that scored low,
-   and check every quiet passage it lists: that is where a spoken line sits. Drop `face-silhouette` moments;
-   `face-dark` ones need the `face` box. `flashes.py <all clips>` lists real flash frames. Write the log down.
+   and check every `speech_candidates` passage (unvalidated; music vocals fire it): that is where a spoken line
+   may sit. `face-silhouette` and `away` moments are texture, not heroes; `face-dark` ones need the `face` box;
+   look at one `shaky` or `soft` take before trusting the flag. `flashes.py <all clips>` lists real flash
+   frames. Write the log down. Keys and flags: reference.md 12.
    Photos: see "Photo films". An export as the only source: see "Recutting an export".
 3. **Transcribe, if anyone speaks.** For a line or two, type the word file by hand (reference.md 2). For more,
    AssemblyAI (it spends credits: only with Joe's OK): `stt_audio.sh`, then `create_upload_url` → its curl →
@@ -75,21 +78,22 @@ Do them in this order. Each step names what it hands to the next.
    speech; keep only lines said on camera.
 4. **Music, sections, beats.** Joe's track, or one cleared for use (say which). Never rip a commercial song. If
    he gave none, ask once ("send the track, or the name of the sound you will add in the app") and meanwhile cut
-   to a cleared guide: a track from a library he licenses, or the music of one of his earlier films as a timing
-   guide only (also for trending audio he adds in the app: match its bpm and drop time). A guide is left out
+   to a cleared guide: a track from a library he licenses, the music of one of his earlier films as a timing
+   guide only, or `guide.py` at the bpm and drop time of the sound he adds in the app. A guide is left out
    of the file: `"guide": true` in `"music"`. **That file is a picture lock, not a finished film**; hand it
    over as such, saying it has no music and which guide it was cut to (bpm, drop time). A generated track
    spends credits: only with his OK. The track must cover the film, end card included. Then
-   `sections.py <track> --json s.json` and `beats.py <track> --json b.json`. Quote bpm from `beats.py` only,
-   after checking `alt_bpm` (70 can read as 140) and `confidence` (under about 0.45: no steady tempo there,
-   rerun with `--start/--dur`). For structure, look at 3-5 current films of the same kind (web search): hook,
+   `sections.py <track> --json s.json` and `beats.py <track> --sections s.json --json b.json`. Quote bpm from
+   `beats.py` only, after checking `alt_bpm` (70 can read as 140), `ambiguous` and `confidence` (under about
+   0.45: no steady tempo there, rerun with `--start/--dur`). Act on every "not stable", "possible drop" and
+   "tempo changes" warning before placing the drop image (reference.md 13). For structure, look at 3-5 current films of the same kind (web search): hook,
    length, where the peak sits. No copied footage, music or graphics.
 5. **Edit list.** Write it from the log, following `rules.md` and "Edit rules" below; keys are in reference.md 1
    and `render.py -h`. Give every clip a `"why"`. Paste `face` (and `focus` for 9:16) from `selects.json` only
    onto a clip that holds that moment's `face_t` in the same shot; for every other face shot run
    `faces.py <edl> --write <new.json>`, look at the frames of the boxes it printed but did not write, and set
    `"face": false` on clips with no face to expose for. Add the sound design ("Sound" below).
-6. **`render.py <edl> --check`.** Validates keys, sources and LUTs and prints the timeline, each photo's move,
+6. **`render.py <edl> --check`.** Validates keys, sources (a download cut short stops here) and LUTs and prints the timeline, each photo's move,
    the `pre-grade:` decisions, how the end card arrives, and for each slowed clip the best option. Fix every
    error, read every warning (reference.md 7). `--plan` gives the timeline as JSON for placing titles and
    sounds. Mixed 50/60 fps footage and slow motion are decided here, before any full render (reference.md 4).
@@ -105,7 +109,7 @@ Do them in this order. Each step names what it hands to the next.
    `cuts.py <draft> --plan <edl> --sheet s.jpg --tile 960 --cols 3`.
 9. **Review page.** `review.py <edl> <draft> <out.html> --stage "Rough cut" --sections s.json --rules r.json`
    and send it (see "Showing the work"). Take Joe's notes; repeat 5-9.
-10. **Full render.** `render.py <edl>` (2-15 min). Never deliver a draft. Format is `"native"` unless
+10. **Full render.** `render.py <edl>` (2-15 min; stderr ends `DONE` or `FAILED`). Never deliver a draft. Format is `"native"` unless
     Joe asks for a 9:16 `"reel"`. For Instagram add `"deliver": ["master", "instagram"]` (16:9 stays 1920x1080);
     `"youtube"` is the third preset (reference.md 4). The render stops when a look's LUT is missing: fix
     `JOE_LUTS`. `--no-luts` output is not the look and is never delivered.
@@ -113,10 +117,9 @@ Do them in this order. Each step names what it hands to the next.
     1. `qc.py <film>` on **every** deliverable (master, `.instagram.mp4`, `.youtube.mp4`): loudness within
        0.5 LU of -14 LUFS, true peak at or under -1 dBTP, no audio gaps, video starts at 0, no black bars at
        the edges (a letterbox is a WARN). `--guide` for a picture lock.
-    2. `sound_qc.py <master> --edl <edl> --sections s.json`: nobody here can listen, so it measures what a
-       listener would catch. A FAIL is not delivered. Fix every WARN or say in the report why it stays.
+    2. `sound_qc.py <master> --edl <edl> --sections s.json`. A FAIL is not delivered. Fix every WARN or say in the report why it stays.
     3. `probe.sh <film> <dir>`, and `cuts.py <film> --plan <edl> --sheet <sheet.jpg>` for one frame of every
-       shot (the probe sheet skips short ones). Read them at phone size: faces readable, titles inside the safe area,
+       shot. Read them at phone size: faces readable, titles inside the safe area,
        no clipped captions, no unplanned black frame.
     4. `cuts.py <film> --plan <edl>`: planned cuts the picture does not show, and picture changes away from
        any planned cut (a pan, a strobe).
@@ -146,8 +149,7 @@ Do them in this order. Each step names what it hands to the next.
 - **One texture device per film** (rule 6): a B&W run, or lo-fi inserts, or one of his devices: `split`,
   `grid`, `{"bars": 0.3}`, `"fit": "fisheye"`.
 - **Slow motion** only from 50/60 fps footage, `speed` 0.5-0.8, at most 2 clips. Follow the `Best here:` line
-  `--check` prints for each slowed clip. Half speed of 50 fps footage stays in a 50 fps film: each frame shown
-  twice moves exactly like a 25 fps film would. Never lower the film's rate
+  `--check` prints for each slowed clip. Half speed of 50 fps footage stays in a 50 fps film. Never lower the film's rate
   for one slowed clip, never frame-blend to slow; optical flow (`"fps_mode": "flow"`) only where it measured
   clean.
 - **Text.** One title or none (name left, date or place right) in the first 3 s for at most 4 s. Captions only for
@@ -177,8 +179,7 @@ Do them in this order. Each step names what it hands to the next.
 - **`sound_qc.py` reports levels, not taste.** Its common findings are edit decisions: a drop that jumps only
   in the bass will not land on a phone speaker; an effect 15 dB under the music is masked (raise its gain or
   drop it).
-- **Tell Joe once:** his exports are louder than platforms play them and three of four peak above 0 dBTP
-  (reference.md 6).
+- **Tell Joe once** how loud his own exports are (reference.md 6).
 
 ## Grade
 
@@ -225,16 +226,14 @@ Every step above applies; reference.md 5 has the moves, framing and panel rules.
 ## Recutting an export
 
 When the only source is one of his finished films: `selects.py <film> --cuts --out dir`, take in/out points
-from the cut list it prints, and check a pick with `probe.sh --dense 10 --from S --to S`. Expect matte blacks,
-a reduced `pre-grade:` share, "flat picture" and faces near black: say so to Joe. Look for burned-in text and
-subtitles (`"subs_in_picture"`); a burned-in title counts for rule 5 though no check sees it. reference.md 9.
+from the cut list it prints, then follow reference.md 9 (matte blacks, faces near black, burned-in text and
+subtitles: say what to expect to Joe).
 
 ## Showing the work inside Claude Code (Joe's preference)
 
 Build the page with `review.py` (step 9) and send it with SendUserFile (`display: render`). It is laid out
-like a video editor: viewer, the `"why"` of the cut under the playhead, cut list, Rules tab, and a timeline
-with song sections, drops, titles, thumbnails, waveform and SFX. The edit list and the film must be the same
-edit. Send one at each stage: **Selects** (with the `selects.py` sheets), **Rough cut**, **Graded cut**,
+like a video editor: viewer, the `"why"` of each cut, cut list, Rules tab and a timeline. The edit list and
+the film must be the same edit. Send one at each stage: **Selects** (with the `selects.py` sheets), **Rough cut**, **Graded cut**,
 **Final**, with a line on what changed since the last. Resolve only if he asks (reference.md 10).
 
 ## Known limits (say them plainly)

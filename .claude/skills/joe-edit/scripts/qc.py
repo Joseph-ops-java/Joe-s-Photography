@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""qc.py <film.mp4> [--lufs -14] [--tp -1] [--draft] [--guide] : delivery checks on the ENCODED file, before Joe sees it.
+"""qc.py <film.mp4> [--lufs -14] [--tp -1] [--draft] [--guide] [--json] : delivery checks on the ENCODED file, before Joe sees it.
 
 One line per check, PASS / WARN / FAIL / NOTE, exit 1 on any FAIL. Checks what a file can show:
   loudness     integrated loudness within 0.5 LU of the target (ebur128)
@@ -25,6 +25,11 @@ Such a file is a PICTURE LOCK for Joe to add sound to, not a finished film, and 
 does sound (speech, effects) is judged on its own: within 1 LU of the target, measured with silence gated out;
 a film with no sound at all gets a NOTE. Every other check stands.
 Without --guide a silent or near-silent film FAILS the loudness check and silence is a NOTE to explain.
+--json prints one JSON object instead of the lines, and nothing else on stdout (the exit code is the same):
+{"film", "duration", "ok", "fails", "checks": [{"name", "status": "PASS|WARN|FAIL|NOTE", "text"}], "values":
+{"width", "height", "fps", "lufs", "true_peak", "lra", "target_lufs", "ceiling", "silence", "black"}, "not_checked"}.
+"values" holds the numbers the lines quote (times in seconds, spans as [start, end]); one that could not be measured
+is left out.
 """
 import json, re, subprocess, sys
 
@@ -59,11 +64,13 @@ def main():
     au = next((s for s in j.get("streams", []) if s["codec_type"] == "audio"), None)
     if not v:
         sys.exit(f"qc.py: no video in {f}")
-    res, fails = [], 0
+    res, fails, checks, vals = [], 0, [], {"target_lufs": target, "ceiling": ceil}
 
     def say(ok, name, text):
         nonlocal fails
         fails += ok is False
+        checks.append({"name": name, "status": "WARN" if ok == "WARN" else "PASS" if ok else "NOTE" if ok is None else "FAIL",
+                       "text": text})
         res.append(f"{'WARN' if ok == 'WARN' else 'PASS' if ok else 'NOTE' if ok is None else 'FAIL'}  {name:11s} {text}")
 
     w, h = v["width"], v["height"]
@@ -73,6 +80,7 @@ def main():
     vfr = ad and abs(an / ad - fps) > 0.01 * fps
     common = any(abs(fps - c) < 0.01 for c in (23.976, 24, 25, 29.97, 30, 50, 59.94, 60))
     tags = (v.get("color_space"), v.get("color_transfer"), v.get("color_primaries"))
+    vals.update(width=w, height=h, fps=round(fps, 3))
     okpic = (min(w, h) >= 1080 or "--draft" in sys.argv) and v.get("sample_aspect_ratio", "1:1") in ("1:1", "0:1") \
         and tags == ("bt709",) * 3 and common and not vfr and v.get("pix_fmt") == "yuv420p"
     say(okpic, "picture", f"{w}x{h} {fps:.3f} fps{' VARIABLE' if vfr else ''} {v.get('pix_fmt')} "
@@ -97,6 +105,7 @@ def main():
         en = [float(x) for x in re.findall(r"silence_end: (-?[\d.]+)", sd)] + [vd]
         sil = [(max(a_, 0), b_) for a_, b_ in zip(st, en) if b_ - max(a_, 0) >= 1]
         tot = sum(b_ - a_ for a_, b_ in sil)
+        vals.update(lufs=I, true_peak=tp, lra=lra, silence=[[round(a_, 2), round(b_, 2)] for a_, b_ in sil])
         spans = ", ".join(f"{a_:.1f}-{b_:.1f}" for a_, b_ in sil[:6]) + (" ..." if len(sil) > 6 else "")
         if "--guide" in sys.argv:
             if I > -69:
@@ -126,6 +135,7 @@ def main():
     r = run(["ffmpeg", "-hide_banner", "-nostdin", "-i", f, "-an", "-vf", "scale=320:-2,blackdetect=d=0.03:pix_th=0.08",
              "-f", "null", "-"]).stderr
     bl = re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", r)
+    vals["black"] = [[round(float(s_), 2), round(float(e_), 2)] for s_, e_ in bl]
     say(None, "black", ", ".join(f"{float(s):.2f}-{float(e):.2f}" for s, e in bl) if bl else "none")
     try:
         import os
@@ -186,10 +196,15 @@ def main():
                 + ". Meant (a pillar or fisheye insert, a split on black)? Otherwise look at those frames")
     except ImportError:
         say(None, "edges", "not scanned: needs numpy (python3 -m pip install numpy)")
+    left = ("faces at phone size, title safe area, caption clipping. Sound a listener would catch (clicks, the hole, "
+            "mono, the drop, masked effects, speech against music): run sound_qc.py <film> --edl <edl>")
+    if "--json" in sys.argv:
+        print(json.dumps({"film": f, "duration": round(vd, 3), "ok": not fails, "fails": int(fails), "checks": checks,
+                          "values": vals, "not_checked": left}, indent=1))
+        sys.exit(1 if fails else 0)
     print(f"{f}  {vd:.2f} s")
     print("\n".join(res))
-    print("not checked: faces at phone size, title safe area, caption clipping. Sound a listener would catch (clicks, the hole, "
-          "mono, the drop, masked effects, speech against music): run sound_qc.py <film> --edl <edl>")
+    print("not checked: " + left)
     sys.exit(1 if fails else 0)
 
 

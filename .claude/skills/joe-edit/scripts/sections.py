@@ -1,27 +1,37 @@
 #!/usr/bin/env python3
-"""sections.py <audio-or-video-file> [--json out.json] [--drop-bars N] [--plot]
+"""sections.py <audio-or-video-file> [--json out.json] [--drop-bars N] [--drop T] [--plot]
 
 Song-structure detector for the cut-to-the-song rule: shot length follows the
-song's energy, section by section. numpy + ffmpeg only, self-contained.
+song's energy, section by section. numpy + ffmpeg only (beats.py beside it
+supplies the tempo).
 
-Prints JSON on stdout (and writes it to --json if given). --plot adds a text
-picture of loudness, bass, sections and drops on stderr. --drop-bars N sets
-how many bars after a drop count as the burst zone (default 2), never more
-than 2.5 s. Only the first audio stream of the file is analysed. Every run
-prints the same 13 keys, also for silent or very short files.
+Prints JSON on stdout (and writes it to --json if given, printing a short
+summary instead). --plot adds a text picture of loudness, bass, sections and
+drops on stderr. --drop-bars N sets how many bars after a drop count as the
+burst zone (default 2), never more than 2.5 s. --drop T sets a drop by hand at
+T seconds (repeatable): it replaces anything found within a second of it and
+the sections are cut there. Use it when a warning below says the drop is not
+stable, is only a candidate, or was not found. Only the first audio stream of
+the file is analysed. Every run prints the same 15 keys, also for silent or
+very short files.
 
   duration        seconds of audio analysed
-  bpm             tempo estimate, null if none could be made
+  bpm             the tempo, from beats.py: the same number it prints for this
+                  file (null if none could be made; on a tempo change, the
+                  longest stretch's, with a warning)
+  structure_bpm   this script's own coarse reading, the one sections are
+                  measured in bars of. It can sit at 2/3 or 4/3 of bpm.
+  tempo_readings  [{bpm, from, beat_confidence}] the one or two readings drops
+                  were searched under
   bpm_candidates  other tempi the onsets support (coarse). 2/3, 3/2, half and
                   double readings are common and this script cannot tell which
                   one a listener would tap.
   beat_confidence how much onset energy sits on the beat grid versus chance
-                  (1.0 = chance, 2+ = a real steady pulse). Below 2.0 no drop
-                  is reported and no section is called groove; cut by sections
-                  and the energy table instead.
-  beats           constant-tempo beat grid, seconds. Optional help only: the
-                  tempo can be read at half, double or two-thirds, so place
-                  cuts from drops and sections, not from this grid.
+                  (1.0 = chance, 2+ = a real steady pulse), the higher of the
+                  readings. Below 2.0 no drop is reported and no section is
+                  called groove; cut by sections and the energy table instead.
+  beats           beats.py's grid, seconds. Optional help only: place cuts from
+                  drops and sections, not from this grid.
   downbeat_guess  time of the first guessed bar-one beat (a guess)
   downbeat_from   "first_drop" or "low_band_accent", null with no beat grid
   energy          [{t, rms, low, flux}] every 0.5 s. rms and low (below 150 Hz)
@@ -32,46 +42,76 @@ prints the same 13 keys, also for silent or very short files.
                   the shot-length band for that label.
   drops           [t, ...] where the bass / full track lands after a quieter
                   stretch. This is the measured onset of the first bass hit,
-                  not a grid position: put the first hard image here.
-  drop_details    per drop: raw onset, dB jumps, kind (bass-in, or filter-open
-                  when a muffled intro opens up), pulse, whether the grid agreed,
-                  and pickup_t when a short fill and a hole of silence came
-                  first and the drop was moved to the landing after the hole.
-                  "rejected" is null, or the reason a bass jump was not
-                  counted as a drop (it is then left out of "drops").
+                  never a grid position: put the first hard image here.
+  drop_details    per drop found or considered:
+                    t, raw_t       the time (for a bass-in drop both are the
+                                   measured onset; a filter-open drop's t is
+                                   the beat at or just before it)
+                    kind           bass-in | filter-open (a muffled stretch
+                                   opens up) | pinned (--drop) |
+                                   found-when-trimmed | riser-end | unconfirmed
+                    found_under    the tempo readings it was found under
+                    stable         true when the search, run again with the
+                                   first 0.37 s and 0.81 s of the file cut
+                                   off, puts it within 50 ms both times
+                    alternatives   other times a reading or a trimmed run gave
+                    grid_t, grid_offset_ms   the nearest beat and how far the
+                                   drop sits from it
+                    lead_s         seconds of audio before it
+                    low/rms/high_jump_db, pulse, pickup_t (a short fill and a
+                    hole came first; the drop is the landing after the hole)
+                    rejected       null, or why it is NOT in "drops": no steady
+                                   pulse; a riser-end candidate; seen in only
+                                   one trimmed run
   shot_band       {label: [min_s, max_s]}, the bands of rules.md rule 1 (that
                   file wins if they differ). "drop" (0.08-0.35 s bursts) is a
                   window of at most 2.5 s after each drop in which one short
                   burst run may sit, not a stretch to fill with bursts; the
                   rest of that loud stretch is "groove".
-  warnings        plain-language caveats for this file
+  warnings        plain-language caveats for this file: read them. A drop that
+                  is not stable, has under 3.5 s before it, sits off the beat
+                  grid, or is only a candidate is named here.
 
 How it works: STFT (2048/512 at 22050 Hz) gives per-frame loudness, low-band
-(<150 Hz) and high-band (>2 kHz) energy and spectral flux. Tempo comes from
-autocorrelation of the onsets with bass onsets weighted up, then a fine
-period/phase search. A drop is a place where bass rises >= 8 dB against the
-previous two bars, that stretch was mostly quiet, the bass lands near the
-track's top level, mostly stays there for two bars (judged on a peak-hold
-envelope, so sparse half-time bass counts) and has a pulse. Section
-boundaries are the drops plus peaks of a two-bar before/after novelty curve
-on (loudness, bass), re-placed on the linear envelope and snapped to the beat
-when the grid is trustworthy. A quiet stretch whose highs rise into a loud one
-is split into a flat part and a build. Labels come from level, brightness,
-pulse and position. Neighbours with the same label stay separate when their
-loudness differs by 5 dB or more, so the same label can appear twice in a row
-with different energy. Stereo whose channels cancel in mono is analysed from
-the left channel.
+(<150 Hz) and high-band (>2 kHz) energy and spectral flux. A drop is a place
+where bass rises >= 8 dB against the previous two bars, that stretch was
+mostly quiet, the bass lands near the track's top level, mostly stays there
+for two bars (judged on a peak-hold envelope, so sparse half-time bass counts)
+and the two bars after repeat by the beat or by the bar. "Two bars" needs a
+tempo, and one tempo estimate is wrong on trap, drum and bass and afrobeats,
+so the search runs under this script's own reading and under beats.py's, and
+the results are merged (a drop within 1 s under both counts once). A drop that
+neither run on the whole file finds but both trimmed runs put in the same
+place is counted (two of three). Section boundaries are the drops plus peaks
+of a two-bar before/after novelty curve on (loudness, bass), re-placed on the
+linear envelope and snapped to the beat when the grid is trustworthy. A quiet
+stretch whose highs rise into a loud one is split into a flat part and a
+build. Labels come from level, brightness, pulse and position. Neighbours with
+the same label stay separate when their loudness differs by 5 dB or more.
+Stereo whose channels cancel in mono is analysed from the left channel.
 
-Limits (measured on 21 synthetic test tracks): drops land
-within 16 ms; section ends within 20 ms; where a build starts is only good to
-about a bar and is missed under loud crowd noise. One constant tempo is
-assumed, so a film cut from several songs gets a grid that is right for at
-most one of them. Labels are level heuristics, not musical understanding: a
-drop that is only a melodic change, with no change in bass or level, is not
-seen; music that is already loud at the first frame has no drop; dialogue
-ducking the music reads as a breakdown or build.
+Measured (tests/synth.py, 11 synthetic tracks with 20 known drops; the numbers
+are printed by `selftest.py --only music`): 18 drops found, all within 19 ms
+(median 9), none false on those ten tracks. The other two are the kick-through
+build: the bass does not jump at its drop, so "drops" holds the two places the
+kick came in (wrong) and the real drops appear only as riser-end candidates,
+1 and 14 ms off, with a warning. On the music of Joe's four finished films
+and one trial track the first drop kept its place (within 50 ms) in 297 of
+299 runs with 0 to 33 s cut off the start; the same audio as 48 kHz stereo and
+44.1 kHz mono gave the same drop time. Nobody has heard any of this: "right"
+here means "where the synthetic drop was put" or "where the untrimmed file put
+it".
 
-Exit codes: 0 ok, 2 bad input (missing file, no audio stream, decode failure).
+Limits: where a build starts is only good to about a bar and is missed under
+loud crowd noise. Sections are measured under one constant tempo. Labels are
+level heuristics, not musical understanding: a drop that is only a melodic
+change, with no change in bass, level or brightness, is not seen; music that is
+already loud at the first frame has no drop; dialogue ducking the music reads
+as a breakdown or build; a drop under 3.5 s into the file is found less surely
+(analyse the untrimmed track and subtract the trim).
+
+Exit codes: 0 ok, 2 bad input (missing file, no audio stream, decode failure,
+a --drop outside the track).
 """
 import json
 import math
@@ -102,9 +142,16 @@ HIGH_LREL_DB = -6.5           # peak-hold bass level (vs the track's top) a groo
 MERGE_DB = 5.0                # same-label neighbours are merged only when their loudness is this close
 DROP_JUMP_DB = 8.0             # bass jump needed to call a drop
 KICK_WEIGHT = 15.0             # how much bass onsets outweigh the rest when placing the beat grid
+RISER_MAX = 2                  # riser-end candidates kept per tempo reading (the strongest)
 BUILD_RISE_DB = 6.0            # rise in the highs that makes a pre-drop stretch a build
 BEAT_LATENCY = 0.015           # flux peaks ~15 ms before the hit it marks (measured on test kicks)
 PULSE_MIN = 0.22               # autocorrelation pulse needed after a drop / in a groove
+DROP_PULSE_MIN = 0.40          # ...and after a drop, counting bar-long repeats too (real drops read 0.8-0.95 here,
+                               # the one false drop the second tempo reading let in on Joe's films read 0.29)
+FILTER_ALONE_DB = 15.0         # a jump in the highs this big is a filter opening whatever the loudness does
+LEAD_MIN_S = 3.5               # a drop with less audio than this before it is found unreliably
+TRIMS_S = (0.37, 0.81)         # the start is cut by these and the search run again: a drop that moves is not stable
+STABLE_S = 0.05                # ...moves by more than this
 
 
 def die(msg, code=2):
@@ -191,20 +238,59 @@ def win_mean(c, a, b):
     return (c[b] - c[a]) / np.maximum(1, b - a)
 
 
-def tempo(flux, lflux):
-    """Returns (period_frames, phase_frames, confidence) or (None, None, 0).
-    Bass onsets are weighted up so the grid locks to the kick, not to off-beat hats."""
+def onset_curve(flux, lflux):
+    """The kick-weighted onset curve the grid is fitted to, or None when there is nothing to fit."""
     flux = flux + KICK_WEIGHT * lflux
-    n = len(flux)
-    lo, hi = int(FPS * 60 / 180), int(math.ceil(FPS * 60 / 70))
-    if n < 4 * hi or flux.std() < 1e-9:
-        return None, None, 0.0, []
+    if flux.std() < 1e-9:
+        return None
     f = flux - smooth(flux, FPS * 0.75)            # remove slow level changes
     f = np.maximum(f, 0)
     cap = np.percentile(f, 97)
     if cap <= 0:
-        return None, None, 0.0, []                    # a handful of isolated clicks is not a pulse
-    f = np.minimum(f, cap)                            # so a few huge hits cannot fake a grid
+        return None                                   # a handful of isolated clicks is not a pulse
+    return np.minimum(f, cap)                         # so a few huge hits cannot fake a grid
+
+
+def grid_conf(f, per, ph):
+    """How much of the onset curve sits on the grid (per, ph) against chance (1.0 = chance)."""
+    n = len(f)
+    pos = np.round(ph + per * np.arange(int((n - 1 - ph) / per) + 1)).astype(int)
+    pos = pos[pos < n]
+    on = np.zeros(n, bool)
+    for o in (-1, 0, 1):
+        on[np.clip(pos + o, 0, n - 1)] = True
+    tot = f.sum()
+    return float((f[on].sum() / tot) / (on.mean() + 1e-9)) if tot > 0 else 0.0
+
+
+def grid_at(flux, lflux, bpm):
+    """(period, phase, confidence) of the grid at a tempo measured elsewhere (beats.py), on this script's own
+    onset curve. None when the curve is flat."""
+    f = onset_curve(flux, lflux)
+    if f is None:
+        return None
+    n = len(f)
+    best = None
+    for per in np.linspace(0.995, 1.005, 21) * (60.0 * FPS / bpm):
+        k = np.arange(int(n / per) + 1)
+        ph = np.arange(0, per, 0.5)
+        pos = ph[:, None] + per * k[None, :]
+        sc = np.interp(pos.ravel(), np.arange(n), f, right=0.0).reshape(pos.shape).sum(axis=1) / max(1, len(k))
+        j = int(np.argmax(sc))
+        c = grid_conf(f, per, float(ph[j]))
+        if best is None or c > best[2]:
+            best = (float(per), float(ph[j]), c)
+    return best
+
+
+def tempo(flux, lflux):
+    """Returns (period_frames, phase_frames, confidence, candidates) or (None, None, 0, []).
+    Bass onsets are weighted up so the grid locks to the kick, not to off-beat hats."""
+    n = len(flux)
+    lo, hi = int(FPS * 60 / 180), int(math.ceil(FPS * 60 / 70))
+    f = onset_curve(flux, lflux) if n >= 4 * hi else None
+    if f is None:
+        return None, None, 0.0, []
     z = f - f.mean()
     size = 1 << int(math.ceil(math.log2(2 * n)))
     spec = np.fft.rfft(z, size)
@@ -234,18 +320,13 @@ def tempo(flux, lflux):
         if s[j] > best[0]:
             best = (float(s[j]), float(per), float(ph[j]))
     _, per, ph = best
-    pos = np.round(ph + per * np.arange(int((n - 1 - ph) / per) + 1)).astype(int)
-    pos = pos[pos < n]
-    on = np.zeros(n, bool)
-    for o in (-1, 0, 1):
-        on[np.clip(pos + o, 0, n - 1)] = True
-    tot = f.sum()
-    conf = float((f[on].sum() / tot) / (on.mean() + 1e-9)) if tot > 0 else 0.0
-    return per, ph, conf, cands
+    return per, ph, grid_conf(f, per, ph), cands
 
 
-def pulse(flux_seg):
-    """0-1: strongest normalised autocorrelation of onsets at a beat-ish lag (70-180 bpm)."""
+def pulse(flux_seg, bt=None):
+    """0-1: strongest normalised autocorrelation of onsets at a beat-ish lag (70-180 bpm). With bt (frames per
+    beat) the lags of two beats and of a bar count too: a swung or syncopated groove repeats by the bar, not by
+    the beat."""
     lo, hi = int(FPS * 60 / 180), int(math.ceil(FPS * 60 / 70))
     if len(flux_seg) < 3 * hi:
         return None
@@ -254,7 +335,14 @@ def pulse(flux_seg):
     e = float((z * z).sum())
     if e <= 1e-12:
         return 0.0
-    return float(max(float((z[:-l] * z[l:]).sum()) / e for l in range(lo, hi + 1)))
+    lags = set(range(lo, hi + 1))
+    if bt:
+        for m in (2.0, 4.0):
+            c = m * bt
+            if c * 1.03 < len(z) * 0.6:                 # the overlap must still hold most of a bar
+                lags |= set(range(int(c * 0.97), int(math.ceil(c * 1.03)) + 1))
+    # normalised by the overlap, so a long lag is not marked down for having fewer samples
+    return float(max(float((z[:-l] * z[l:]).sum()) / e * len(z) / (len(z) - l) for l in lags if l < len(z)))
 
 
 def peak_hold(v, bt):
@@ -270,13 +358,16 @@ def t_of(frame):
     return (frame * HOP + WIN / 2.0) / SR
 
 
-def find_drops(low, rms2, high, flux, bt, ref_low, ref_rms, beats_t, warnings):
+def find_drops(low, rms2, high, flux, bt, beats_t):
+    """Drop candidates when one beat is bt frames long. beats_t: that reading's grid in seconds (a filter-open
+    drop is put on its beat; a bass-in drop keeps its measured onset)."""
     n = len(low)
     bar = 4.0 * bt
     W = int(round(2 * bar))
     if n < int(1.0 * FPS) + int(bar) + 2:
         return []
     low_s, rms_s, high_s = smooth(low, bt), smooth(rms2, bt), smooth(high, bt)
+    ref_low, ref_rms = np.percentile(db(low_s), 95), np.percentile(db(rms_s), 95)
     ldb = np.maximum(db(low_s), ref_low - 40.0)
     rdb = np.maximum(db(rms_s), db(rms_s).max() - 50.0)
     hdb = np.maximum(db(high_s), db(high_s).max() - 50.0)
@@ -303,7 +394,9 @@ def find_drops(low, rms2, high, flux, bt, ref_low, ref_rms, beats_t, warnings):
     was_quiet_l = win_mean(quiet_l, a, t) >= 0.7
     was_quiet_h = win_mean(quiet_h, a, t) >= 0.7
     bass_in = ok & sustained & top & was_quiet_l & (jl >= DROP_JUMP_DB) & (jr >= -1.0)
-    filt = ok & sustained & top & was_quiet_h & (jh >= 10.0) & (jr >= 3.0) & ~bass_in
+    # a filter opening adds highs, not level: a limiter can hold the loudness flat, so a big enough jump in
+    # the highs counts on its own
+    filt = ok & sustained & top & was_quiet_h & (jh >= 10.0) & ((jr >= 3.0) | (jh >= FILTER_ALONE_DB)) & ~bass_in
     score = np.where(bass_in, jl, np.where(filt, jh * 0.6, -1.0))
     drops = []
     sep = int(round(2 * bar))
@@ -315,8 +408,8 @@ def find_drops(low, rms2, high, flux, bt, ref_low, ref_rms, beats_t, warnings):
         if taken[max(0, i - sep): i + sep].any():
             continue
         taken[i] = True
-        pc = pulse(flux[i: min(n, i + W)])
-        if pc is not None and pc < PULSE_MIN:
+        pc = pulse(flux[i: min(n, i + W)], bt)
+        if pc is not None and pc < DROP_PULSE_MIN:
             continue                                  # loud bass but no beat: not a drop
         kind = "bass-in" if bass_in[i] else "filter-open"
         # fine onset: first raw frame that reaches half the post-drop peak level
@@ -324,6 +417,10 @@ def find_drops(low, rms2, high, flux, bt, ref_low, ref_rms, beats_t, warnings):
         post = src[i: min(n, i + W)]
         thr = 0.5 * np.percentile(post, 90)
         s0, s1 = max(0, int(i - 1.5 * bt)), min(n, int(i + 1.5 * bt) + 1)
+        if not (src[s0:s1] >= thr).any():
+            # The two-bar jump peaks early when something low leads into the drop (a snare roll, a fill): the
+            # landing is then later than this window, never earlier. Look on, up to a bar.
+            s1 = min(n, int(i + bar + 1.5 * bt) + 1)
         hit = np.nonzero(src[s0:s1] >= thr)[0]
         # the frame whose window first *contains* the onset already rises; step back to it
         on = s0 + int(hit[0]) if len(hit) else i
@@ -371,12 +468,8 @@ def find_drops(low, rms2, high, flux, bt, ref_low, ref_rms, beats_t, warnings):
                 c = beats_t[(beats_t <= raw_t + 0.1 * bs) & (beats_t >= raw_t - 0.6 * bs)]
                 if len(c):
                     tt, snapped = float(c[-1]), True
-            else:
-                # the measured bass onset is the anchor; the grid only replaces it when the two
-                # agree to within about a video frame
-                k = int(np.argmin(np.abs(beats_t - raw_t)))
-                if abs(beats_t[k] - raw_t) <= 0.045:
-                    tt, snapped = float(beats_t[k]), True
+            # a bass-in drop keeps its measured onset, always: the grid is a fit over the whole track and
+            # moving the drop onto it made the same audio give two answers 41 ms apart at two sample rates
         drops.append({"t": round(tt, 3), "raw_t": round(raw_t, 3), "kind": kind,
                       "low_jump_db": round(float(jl[i]), 1), "rms_jump_db": round(float(jr[i]), 1),
                       "high_jump_db": round(float(jh[i]), 1),
@@ -386,27 +479,177 @@ def find_drops(low, rms2, high, flux, bt, ref_low, ref_rms, beats_t, warnings):
     return drops
 
 
-def analyse(x, drop_bars=2, note=None):
+def find_riser_ends(low, high, lflux, bt):
+    """Places where the highs climb for two bars and then cut off while the bass plays on both sides: the end
+    of a build the kick plays through. There the bass does not jump, so find_drops sees nothing (or sees the
+    kick coming in at the START of the build). Returns [(seconds, cliff dB, rise dB)]. Candidates only: the
+    shape was tested on one synthetic track and is not told apart from a crowd swell ending."""
+    n = len(low)
+    g, b2 = int(round(bt)), int(round(8 * bt))
+    if g < 2 or n < 2 * b2 + 4 * g:
+        return []
+    hs = db(smooth(high, bt / 2.0))
+    hs = np.maximum(hs, hs.max() - 50.0)
+    c = np.concatenate([[0.0], np.cumsum(hs)])
+    low_s = smooth(low, bt)
+    ref_low = np.percentile(db(low_s), 95)
+    ce = np.concatenate([[0.0], np.cumsum(np.maximum(db(peak_hold(low_s, bt)), ref_low - 40.0))])
+    fine = db(smooth(high, 3))
+    j = np.arange(b2 + g, n - b2)
+    before = win_mean(c, j - g, j)
+    cliff = before - win_mean(c, j + g // 2, j + g // 2 + g)
+    start = win_mean(c, j - b2 - g, j - b2)
+    mid = win_mean(c, j - b2 // 2 - g, j - b2 // 2)
+    ok = ((cliff >= 6.0) & (before - start >= BUILD_RISE_DB) & (mid >= start + 1.5) & (mid <= before - 1.0)
+          & (win_mean(ce, j, j + b2) >= ref_low - 8.0) & (win_mean(ce, j - b2, j) >= ref_low - 12.0))
+    sc = np.where(ok, cliff, -1.0)
+    taken = np.zeros(len(j), bool)
+    out = []
+    for k in np.argsort(-sc):
+        if sc[k] <= 0:
+            break
+        if taken[max(0, k - b2): k + b2].any():
+            continue
+        taken[k] = True
+        # where exactly: the first frame from which the highs stay under halfway between the level before and
+        # the level after for a quarter beat, then the kick that lands nearest it
+        half = 0.5 * (before[k] + (before[k] - cliff[k]))
+        q = max(2, g // 4)
+        f0 = int(j[k] - g)
+        under = fine[f0: int(j[k] + 2 * g) + q] < half
+        run = np.convolve(under.astype(float), np.ones(q), "valid") >= q
+        f1 = f0 + (int(np.argmax(run)) if run.any() else g)
+        a0, a1 = max(1, f1 - g // 3), min(n - 1, f1 + g // 3 + 1)
+        hit = a0 + int(np.argmax(lflux[a0:a1]))
+        out.append((round(t_of(hit) + BEAT_LATENCY, 3), round(float(cliff[k]), 1), round(float(before[k] - start[k]), 1)))
+    # A build happens once or twice. Four or more such places are the groove's own pattern (a hat figure that
+    # thins out every few bars reads the same way): none is kept unless its climb stands 10 dB clear of the rest.
+    # Otherwise the two with the biggest cut-off.
+    if len(out) >= RISER_MAX + 2:
+        med = float(np.median([o[2] for o in out]))
+        out = [o for o in out if o[2] >= med + 10.0]
+    out = sorted(out, key=lambda o: -o[1])[:RISER_MAX]
+    return sorted(out)
+
+
+def merge_drops(found):
+    """found: [(bpm of the reading, [drops])]. One list, a drop seen under two readings within 1 s counted once
+    (the bass-in, bigger-jump one is kept; the other's time goes to "alternatives" when it differs)."""
+    every = [dict(d, found_under=[bpm]) for bpm, ds in found for d in ds]
+    every.sort(key=lambda d: (d["kind"] != "bass-in", -max(d["low_jump_db"], 0.6 * d["high_jump_db"])))
+    out = []
+    for d in every:
+        m = [o for o in out if abs(o["raw_t"] - d["raw_t"]) < 1.0]
+        if m:
+            if d["found_under"][0] not in m[0]["found_under"]:
+                m[0]["found_under"].append(d["found_under"][0])
+            if abs(m[0]["raw_t"] - d["raw_t"]) > 0.015 and d["raw_t"] not in m[0]["alternatives"]:
+                m[0]["alternatives"].append(d["raw_t"])
+        else:
+            out.append(dict(d, alternatives=[]))
+    for d in out:
+        d["found_under"].sort()
+    out.sort(key=lambda d: d["raw_t"])
+    return out
+
+
+def energy_table(rms2, low, flux):
+    """[{t, rms, low, flux}] every 0.5 s."""
+    n = len(rms2)
+    step = max(1, int(round(0.5 * FPS)))
+    fl_ref = np.percentile(flux, 95) if flux.max() > 0 else 1.0
+    rows = []
+    for a in range(0, n, step):
+        b = min(n, a + step)
+        rows.append({"t": round(a * HOP / SR, 2),
+                     "rms": round(float(db(rms2[a:b].mean())), 1),
+                     "low": round(float(db(low[a:b].mean())), 1),
+                     "flux": round(float(min(1.0, flux[a:b].mean() / (fl_ref + 1e-12))), 3)})
+    return rows
+
+
+def beats_module():
+    """beats.py, which owns the tempo; None when it cannot be loaded (this script then uses its own)."""
+    try:
+        import os
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import beats
+        return beats
+    except Exception:
+        return None
+
+
+def analyse(x, drop_bars=2, note=None, pins=(), check_stable=True, tempo_x=None):
+    """The whole result for mono samples x at SR. pins: drop times set by hand (--drop). check_stable: run the
+    drop search again with the start trimmed (TRIMS_S) and mark each drop stable or not."""
+    out = analyse_once(x, drop_bars, note, pins, tempo_x=tempo_x)
+    if not check_stable or out["duration"] < 5.0 + max(TRIMS_S):
+        return out
+    runs = []
+    for tr in TRIMS_S:
+        r = analyse_once(x[int(round(tr * SR)):], drop_bars, None, (), light=True)
+        runs.append((tr, [round(d["raw_t"] + tr, 3) for d in r["drop_details"] if not d["rejected"]]))
+    # two of three: a drop the file as given misses, but both trimmed runs put in the same place, is counted
+    known = [d["raw_t"] for d in out["drop_details"] if not d["rejected"]] + list(pins)
+    voted = [t for t in runs[0][1] if all(abs(t - k) >= 1.5 for k in known)
+             and any(abs(t - u) <= STABLE_S for u in runs[1][1])]
+    if voted:
+        out = analyse_once(x, drop_bars, note, tuple(sorted(set(pins) | set(voted))), tempo_x=tempo_x)
+        for d in out["drop_details"]:
+            if d["kind"] == "pinned" and d["raw_t"] in voted:
+                d["kind"], d["stable"] = "found-when-trimmed", False
+                out["warnings"].append(
+                    "the drop at %.2fs was not found in the file as given, but was found in the same place with "
+                    "its first %.2f s and %.2f s cut off (2 of 3 runs), so it is counted. Check it (--plot)."
+                    % (d["t"], TRIMS_S[0], TRIMS_S[1]))
+    live = [d for d in out["drop_details"] if not d["rejected"] and d["kind"] not in ("pinned", "found-when-trimmed")]
+    for d in live:
+        d["stable"] = True
+        for tr, ts in runs:
+            near = [t for t in ts if abs(t - d["raw_t"]) < 1.5]
+            t2 = min(near, key=lambda t: abs(t - d["raw_t"])) if near else None
+            if t2 is not None and abs(t2 - d["raw_t"]) <= STABLE_S:
+                continue
+            d["stable"] = False
+            if t2 is not None and t2 not in d["alternatives"]:
+                d["alternatives"].append(t2)
+            out["warnings"].append(
+                "the drop at %.2fs is not stable: with the first %.2f s of the file cut off it %s. Look at it "
+                "(--plot, the waveform) and set it with --drop T if it is wrong."
+                % (d["t"], tr, ("moves to %.2fs" % t2) if t2 is not None else "is not found"))
+    known = [d["raw_t"] for d in out["drop_details"]]
+    for tr, ts in runs:
+        for t in ts:
+            if all(abs(t - k) >= 1.5 for k in known) and not any(abs(t - p_) < 1.5 for p_ in pins):
+                known.append(t)
+                out["drop_details"].append({
+                    "t": t, "raw_t": t, "kind": "unconfirmed", "low_jump_db": None, "rms_jump_db": None,
+                    "high_jump_db": None, "pulse": None, "snapped_to_beat": False, "pickup_t": None,
+                    "rejected": "only found with the first %.2f s of the file cut off" % tr,
+                    "found_under": [], "alternatives": [], "stable": False, "grid_t": None,
+                    "grid_offset_ms": None, "lead_s": round(t, 2)})
+                out["warnings"].append(
+                    "a possible drop at %.2fs shows only when the first %.2f s of the file is cut off, so it is "
+                    "left out of 'drops'. If that is the drop, set it with --drop %.2f." % (t, tr, t))
+    out["drop_details"].sort(key=lambda d: d["raw_t"])
+    return out
+
+
+def analyse_once(x, drop_bars=2, note=None, pins=(), light=False, tempo_x=None):
     warnings = [note] if note else []
     dur = len(x) / SR
     out = {"duration": round(dur, 3), "bpm": None, "beat_confidence": 0.0, "beats": [],
            "bpm_candidates": [], "downbeat_guess": None, "downbeat_from": None, "energy": [], "sections": [], "drops": [], "drop_details": [],
-           "shot_band": SHOT_BAND, "warnings": warnings}
+           "shot_band": SHOT_BAND, "warnings": warnings, "structure_bpm": None, "tempo_readings": []}
     if len(x) == 0:
         warnings.append("audio stream is empty")
         return out
     rms2, low, high, flux, lflux = features(x)
     n = len(rms2)
 
-    # ---- 0.5 s energy table
-    step = max(1, int(round(0.5 * FPS)))
-    fl_ref = np.percentile(flux, 95) if flux.max() > 0 else 1.0
-    for a in range(0, n, step):
-        b = min(n, a + step)
-        out["energy"].append({"t": round(a * HOP / SR, 2),
-                              "rms": round(float(db(rms2[a:b].mean())), 1),
-                              "low": round(float(db(low[a:b].mean())), 1),
-                              "flux": round(float(min(1.0, flux[a:b].mean() / (fl_ref + 1e-12))), 3)})
+    out["energy"] = energy_table(rms2, low, flux)
 
     def one(label, note):
         warnings.append(note)
@@ -418,21 +661,59 @@ def analyse(x, drop_bars=2, note=None):
         return one("intro", "file is silent (peak RMS below %d dBFS): no beats, no drops; "
                             "cut by picture" % SILENCE_DB)
 
-    # ---- tempo and beat grid
-    per, ph, conf, cands = tempo(flux, lflux)
-    if per is None:
+    # ---- tempo and beat grid: this script's own coarse reading, and beats.py's (which owns the tempo)
+    per, ph, conf_own, cands = tempo(flux, lflux)
+    bj, B = None, beats_module()
+    if B is not None and dur >= 2.0:
+        # tempo_x: the file as beats.py itself reads it, so "bpm" and "beats" here are exactly what it prints
+        bj = B.analyse(np.ascontiguousarray(x if tempo_x is None else tempo_x, dtype=np.float32), light=light)
+        if not bj.get("bpm"):
+            bj = None
+    readings = []
+    if per is not None:
+        readings.append({"bpm": round(60.0 * FPS / per, 1), "from": "sections.py", "per": per, "ph": ph, "conf": conf_own})
+    if bj:
+        g = grid_at(flux, lflux, bj["bpm"])
+        if per is not None and abs((60.0 * FPS / bj["bpm"]) / per - 1.0) <= 0.015:
+            readings[0]["from"] = "sections.py and beats.py"
+            if g and g[2] > readings[0]["conf"]:             # the same tempo, fitted finer: its grid collects more
+                readings[0]["conf"] = g[2]
+        elif g:
+            readings.append({"bpm": round(bj["bpm"], 1), "from": "beats.py", "per": g[0], "ph": g[1], "conf": g[2]})
+    for r in readings:
+        r["grid"] = np.array([t_of(r["ph"] + r["per"] * k) + BEAT_LATENCY
+                              for k in range(int((n - 1 - r["ph"]) / r["per"]) + 1)])
+        r["grid"] = r["grid"][r["grid"] <= dur]
+    conf = max([r["conf"] for r in readings] or [0.0])      # the better-supported reading says whether there is a pulse
+    if not readings:
         warnings.append("too short or too flat for a tempo estimate; beats left empty")
         bt = 0.5 * FPS
-        beats_t = np.array([])
+        beats_t = pub_t = np.array([])
+        pub_s = 0.5
     else:
-        bt = per
-        beats_t = np.array([t_of(ph + per * k) + BEAT_LATENCY
-                            for k in range(int((n - 1 - ph) / per) + 1)])
-        beats_t = beats_t[beats_t <= dur]
-        out["beats"] = [round(float(v), 3) for v in beats_t]
-        out["bpm"] = round(60.0 * FPS / per, 1)
+        own = readings[0]                                    # sections are measured in this reading's bars
+        bt, beats_t = own["per"], own["grid"]
+        out["structure_bpm"] = own["bpm"]
+        out["tempo_readings"] = [{"bpm": r["bpm"], "from": r["from"], "beat_confidence": round(r["conf"], 2)}
+                                 for r in readings]
+        if bj:
+            pub_t, pub_s = np.array(bj["beats"]), float(bj["beat_s"])
+            out["bpm"] = round(float(bj["bpm"]), 1)
+        else:
+            pub_t, pub_s = beats_t, bt / FPS
+            out["bpm"] = own["bpm"]
+        out["beats"] = [round(float(v), 3) for v in pub_t]
         out["beat_confidence"] = round(conf, 2)
         out["bpm_candidates"] = cands
+        if bj and bj.get("tempo_change"):
+            warnings.append("the tempo changes: %s bpm (beats.py \"segments\"). \"bpm\" is the longest stretch's; between "
+                            "%s there is no grid. Use beats.py's JSON, not \"beats\" here, to place cuts on the beat."
+                            % (", then ".join("%.1f" % (60.0 / g["beat_s"]) for g in bj.get("segments") or []),
+                               " and ".join("%.0f-%.0f s" % (a_, b_) for a_, b_ in bj.get("unreliable") or [])))
+        if bj and bj.get("ambiguous"):
+            warnings.append("the tempo is ambiguous: %s bpm fit nearly as well as %s (beats.py margin %.2f). Drops "
+                            "are searched under every reading; check the tempo by ear before quoting it."
+                            % (", ".join(str(c["bpm"]) for c in bj["candidates"][1:3]), out["bpm"], bj["margin"]))
         if conf < 1.5:
             warnings.append("beat_confidence %.2f is near chance: no steady pulse found (speech, "
                             "venue sound or several tempos). Do not cut to 'beats'; use sections "
@@ -449,20 +730,66 @@ def analyse(x, drop_bars=2, note=None):
     ref_high = np.percentile(hdb_all, 95)
     whole_pulse = pulse(flux)
 
-    # ---- drops
-    drops = [] if dur < 5.0 else find_drops(low, rms2, high, flux, bt, ref_low, ref_rms, beats_t, warnings)
-    if drops and per is not None and conf < CONF_MIN:
+    # ---- drops: searched under every tempo reading (a bar is the search's yardstick, and the two readings
+    # differ on trap, drum and bass, afrobeats), then merged
+    found = []
+    if dur >= 5.0:
+        for r in readings:
+            found.append((r["bpm"], find_drops(low, rms2, high, flux, r["per"], r["grid"])))
+        if not readings:
+            found.append((None, find_drops(low, rms2, high, flux, bt, beats_t)))
+    drops = merge_drops(found)
+    risers = []
+    if dur >= 5.0 and conf >= CONF_MIN:
+        for r in readings:
+            for t_r, cliff, rise in find_riser_ends(low, high, lflux, r["per"]):
+                if all(abs(t_r - d["raw_t"]) > 4 * r["per"] / FPS for d in drops) \
+                        and all(abs(t_r - q["raw_t"]) >= 1.0 for q in risers):
+                    risers.append({"t": t_r, "raw_t": t_r, "kind": "riser-end", "low_jump_db": None,
+                                   "rms_jump_db": None, "high_jump_db": -cliff, "pulse": None,
+                                   "snapped_to_beat": False, "pickup_t": None,
+                                   "rejected": "candidate only: the highs build and cut off here while the bass "
+                                               "plays on; not counted as a drop without a look",
+                                   "found_under": [r["bpm"]], "alternatives": []})
+    for q in risers:
+        warnings.append("possible drop at %.2fs: the highs climb for two bars and cut off there while the bass "
+                        "keeps playing. If the kick plays through the build, THAT is the drop and any drop "
+                        "listed in the bars before it is only where the kick came in. Not counted; check it "
+                        "(--plot) and set it with --drop %.2f." % (q["t"], q["t"]))
+    if drops and readings and conf < CONF_MIN:
         warnings.append("%d bass jump(s) ignored: beat_confidence %.2f says there is no steady "
                         "pulse, so they are probably speech, bumps or a build with no landing, not "
                         "a drop. They are kept in drop_details with 'rejected' set."
                         % (len(drops), conf))
         for d in drops:
             d["rejected"] = "no steady pulse"
+    drops += risers
+    for T in pins:                                           # a drop set by hand replaces what was found near it
+        near = [d for d in drops if abs(d["raw_t"] - T) < 1.0]
+        drops = [d for d in drops if d not in near]
+        drops.append({"t": round(float(T), 3), "raw_t": round(float(T), 3), "kind": "pinned", "low_jump_db": None,
+                      "rms_jump_db": None, "high_jump_db": None, "pulse": None, "snapped_to_beat": False,
+                      "pickup_t": None, "rejected": None, "found_under": [],
+                      "alternatives": [d["raw_t"] for d in near if abs(d["raw_t"] - T) > 0.015]})
+    drops.sort(key=lambda d: d["raw_t"])
+    for d in drops:
+        d["stable"] = True if d["kind"] == "pinned" else None
+        d["lead_s"] = round(d["raw_t"], 2)
+        d["grid_t"] = d["grid_offset_ms"] = None
+        if len(pub_t):
+            k = int(np.argmin(np.abs(pub_t - d["raw_t"])))
+            d["grid_t"] = round(float(pub_t[k]), 3)
+            d["grid_offset_ms"] = round((d["raw_t"] - float(pub_t[k])) * 1000.0, 1)
     out["drop_details"] = drops
     drops = [d for d in drops if not d["rejected"]]
     for d in drops:
-        if len(beats_t) and d["kind"] == "bass-in":
-            off = float(np.min(np.abs(beats_t - d["raw_t"]))) / (bt / FPS)
+        if d["kind"] != "pinned" and d["raw_t"] < LEAD_MIN_S:
+            warnings.append("the drop at %.2fs has only %.1f s of audio before it: under %.1f s the search has "
+                            "too little quiet to compare with and the time is less sure. If the track was "
+                            "trimmed, analyse the untrimmed file and subtract the trim."
+                            % (d["t"], d["raw_t"], LEAD_MIN_S))
+        if d["grid_offset_ms"] is not None and d["kind"] == "bass-in":
+            off = abs(d["grid_offset_ms"]) / 1000.0 / pub_s
             if off > 0.2:
                 warnings.append("the drop at %.2fs lands %.2f of a beat off the beat grid, so the "
                                 "grid's phase or tempo is suspect here (bpm_candidates lists other "
@@ -470,17 +797,17 @@ def analyse(x, drop_bars=2, note=None):
     out["drops"] = [d["t"] for d in drops]
 
     # ---- downbeat guess
-    if len(beats_t):
+    if len(pub_t):
         if drops:
-            k = int(np.argmin(np.abs(beats_t - drops[0]["t"]))) % 4
+            k = int(np.argmin(np.abs(pub_t - drops[0]["t"]))) % 4
             out["downbeat_from"] = "first_drop"
         else:
             lf = np.maximum(np.diff(db(low + 1e-9), prepend=db(low[:1] + 1e-9)), 0)
-            fr = np.clip(np.round((beats_t * SR - WIN / 2.0) / HOP).astype(int), 0, n - 1)
+            fr = np.clip(np.round((pub_t * SR - WIN / 2.0) / HOP).astype(int), 0, n - 1)
             acc = np.array([max(lf[max(0, f - 1): f + 2].max(), 0) for f in fr])
             k = int(np.argmax([acc[p::4].mean() if len(acc[p::4]) else 0 for p in range(4)]))
             out["downbeat_from"] = "low_band_accent"
-        out["downbeat_guess"] = round(float(beats_t[k]), 3) if k < len(beats_t) else None
+        out["downbeat_guess"] = round(float(pub_t[k]), 3) if k < len(pub_t) else None
 
     # ---- section boundaries from a before/after novelty curve
     ldb = np.maximum(ldb_all, ref_low - 30.0)
@@ -528,7 +855,7 @@ def analyse(x, drop_bars=2, note=None):
         tt = t_of(refine(i))
         if any(abs(tt - d["t"]) <= 4 * bt_s for d in drops):
             continue                                   # the drop itself is the boundary
-        if len(beats_t) and conf >= 1.5:
+        if len(beats_t) and conf_own >= 1.5:
             tt = float(beats_t[int(np.argmin(np.abs(beats_t - tt)))])
         cuts.append(tt)
     cuts += [d["t"] for d in drops]
@@ -644,8 +971,13 @@ def analyse(x, drop_bars=2, note=None):
 
     # ---- first bars after each drop become "drop"
     final = []
+    pin_ts = set(d["t"] for d in drops if d["kind"] == "pinned")
     for g in segs:
-        if g["start"] in drop_ts and g["label"] == "groove":
+        if g["start"] in pin_ts and g["label"] != "groove":
+            # a drop set by hand is a drop whatever the level says: the sections are cut there as asked, and said
+            warnings.append("the drop set by hand at %.2fs sits where the music stays quiet (it reads as %s): the "
+                            "sections are cut there as asked. Check the time." % (g["start"], g["label"]))
+        if g["start"] in drop_ts and (g["label"] == "groove" or g["start"] in pin_ts):
             cut = g["start"] + min(drop_bars * 4 * bt_s, DROP_ZONE_MAX_S)
             if len(beats_t):
                 cut = float(beats_t[int(np.argmin(np.abs(beats_t - cut)))])
@@ -718,7 +1050,7 @@ def main(argv):
         sys.stderr.write(__doc__)
         sys.exit(0 if args else 2)
     need_ffmpeg("sections.py")
-    src, out_path, drop_bars, plot = None, None, 2, False
+    src, out_path, drop_bars, plot, pins = None, None, 2, False, []
     i = 0
     while i < len(args):
         a = args[i]
@@ -733,6 +1065,12 @@ def main(argv):
             except (IndexError, ValueError):
                 die("--drop-bars needs a whole number")
             i += 1
+        elif a == "--drop":
+            try:
+                pins.append(float(args[i + 1]))
+            except (IndexError, ValueError):
+                die("--drop needs a time in seconds, e.g. --drop 14.8")
+            i += 1
         elif a == "--plot":
             plot = True
         elif a.startswith("--"):
@@ -743,9 +1081,16 @@ def main(argv):
             die("one input file only")
         i += 1
     if src is None:
-        die("usage: sections.py <audio-or-video-file> [--json out.json] [--drop-bars N] [--plot]")
+        die("usage: sections.py <audio-or-video-file> [--json out.json] [--drop-bars N] [--drop T] [--plot]")
     x, note = decode(src)
-    res = analyse(x, drop_bars=drop_bars, note=note)
+    bad = [t for t in pins if not 0.0 < t < len(x) / SR - 1.0]
+    if bad:
+        die("--drop %g is outside the track (%.1f s; a drop needs at least a second after it)" % (bad[0], len(x) / SR))
+    B = beats_module()
+    tx = B.read_samples(src)[0] if B is not None and hasattr(B, "read_samples") else None
+    if tx is not None and abs(len(tx) - len(x)) > SR // 10:       # not the same stretch of sound: keep this script's own
+        tx = None
+    res = analyse(x, drop_bars=drop_bars, note=note, pins=tuple(sorted(pins)), tempo_x=tx)
     text = json.dumps(res)
     if out_path:
         try:
@@ -756,9 +1101,11 @@ def main(argv):
     try:
         if out_path:                       # the file holds the full result (energy and beat arrays run to several
             secs = res.get("sections") or []          # KB on one line): print only what an editor reads
-            print("%s: %.1f s, %d section(s), drops at %s" % (
-                out_path, float(res.get("duration") or 0), len(secs),
-                ", ".join("%.2f" % d for d in (res.get("drops") or [])) or "none"))
+            tag = {d["t"]: (" (set by hand)" if d["kind"] == "pinned" else " (NOT STABLE)" if d.get("stable") is False
+                            else "") for d in res.get("drop_details") or [] if not d.get("rejected")}
+            print("%s: %.1f s, %s bpm, %d section(s), drops at %s" % (
+                out_path, float(res.get("duration") or 0), res.get("bpm"), len(secs),
+                ", ".join("%.2f%s" % (d, tag.get(d, "")) for d in (res.get("drops") or [])) or "none"))
             for x in secs:
                 band = x.get("shot_s") or []
                 print("  %7.2f - %7.2f  %-9s energy %s%s" % (

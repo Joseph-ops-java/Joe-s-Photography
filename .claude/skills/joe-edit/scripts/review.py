@@ -209,6 +209,10 @@ def main():
         sys.exit("review.py: --rules must be the output of rules_check.py --json")
     tmp = tempfile.mkdtemp(prefix="joe-review-")
     atexit.register(shutil.rmtree, tmp, ignore_errors=True)    # also on an error exit: nothing is left behind
+    import signal                                              # ... and when told to stop: a signal skips atexit otherwise
+    for sig in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig), lambda num, frame: sys.exit(128 + num))
     st = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                                     "stream=r_frame_rate,width,height,nb_frames:format=duration", "-of", "json", film],
                                    capture_output=True, text=True).stdout)

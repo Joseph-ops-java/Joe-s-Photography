@@ -8,6 +8,8 @@
   edge_scan               black bars and wedges at the frame's edges and corners (black, with picture right beside)
   pregrade_stats, pregrade_share   does a source already carry a grade, and how much of the look it should get
   photo_signature, find_series, spread_order   near-duplicate photos and the same person in neighbouring shots
+  phase_shift, shift_residual, face_pose       camera movement between two frames to a fraction of a pixel, what
+                          still moves once the camera's move is taken out (the subject), and which way a face looks
 
 Needs numpy only. Every number here is a working value with its reason beside it; none was tuned on camera
 originals (none were to hand).
@@ -485,3 +487,112 @@ def spread_order(order, series, people):
         out.append(pick)
         left.remove(pick)
     return out, clashes
+
+
+# ---------------------------------------------------------------- camera movement between two frames
+_PHASE = {}
+
+
+def _phase_tools(shape):
+    """Window, frequency grids and low-pass for one frame size, built once."""
+    t = _PHASE.get(shape)
+    if t is None:
+        h, w = shape
+        fy, fx = np.fft.fftfreq(h)[:, None].astype(np.float32), np.fft.rfftfreq(w)[None, :].astype(np.float32)
+        lp = np.exp(-(fx ** 2 + fy ** 2) / (2 * 0.12 ** 2)).astype(np.float32)
+        ideal = float(np.fft.irfft2(lp, s=shape)[0, 0])                 # the peak two identical frames give
+        t = _PHASE[shape] = (np.outer(np.hanning(h), np.hanning(w)).astype(np.float32), fx, fy, lp, max(ideal, 1e-9))
+    return t
+
+
+def phase_shift(a, b):
+    """How far picture b is moved against picture a: (dx, dy, peak). dx > 0 = the content moved right, dy > 0 =
+    down, in pixels of the arrays, to a fraction of a pixel (phase correlation, a parabola through the log of the
+    peak and its neighbours). peak is 1.0 for two identical frames and falls toward 0 when there is nothing to
+    lock on (a cut, a strobe, a flat wall): under about 0.1 the shift is not to be trusted.
+    a, b: 2-D float arrays of one shape (grey). Shifts beyond half the frame wrap round."""
+    a, b = np.asarray(a, np.float32), np.asarray(b, np.float32)
+    win, fx, fy, lp, ideal = _phase_tools(a.shape)
+    A, B = np.fft.rfft2((a - a.mean()) * win), np.fft.rfft2((b - b.mean()) * win)
+    R = np.conj(A) * B
+    R /= np.abs(R) + 1e-3
+    c = np.fft.irfft2(R * lp, s=a.shape)
+    h, w = c.shape
+    py, px = np.unravel_index(int(np.argmax(c)), c.shape)
+    pk = float(c[py, px])
+
+    def sub(l0, l1, l2):
+        l0, l1, l2 = (np.log(max(float(v), 1e-9)) for v in (l0, l1, l2))
+        den = l0 - 2 * l1 + l2
+        return 0.0 if abs(den) < 1e-9 else float(np.clip(0.5 * (l0 - l2) / den, -0.5, 0.5))
+    dx = px + sub(c[py, (px - 1) % w], pk, c[py, (px + 1) % w])
+    dy = py + sub(c[(py - 1) % h, px], pk, c[(py + 1) % h, px])
+    return float(dx - w if dx > w / 2 else dx), float(dy - h if dy > h / 2 else dy), float(pk / ideal)
+
+
+def shift_residual(a, b, dx, dy):
+    """What still differs between a and b once a is moved by (dx, dy) onto b: the movement of what is IN the
+    picture, with the camera's own move taken out. Both frames are brought to the same mean and contrast first (a
+    strobe or an exposure step is not movement), the move is exact to a fraction of a pixel (a Fourier shift) and
+    the edges the move wrapped round are left out. Returns the mean difference in units of the picture's own
+    contrast (0 = nothing moved; about 1.1 = two unrelated pictures), or None when the move is over a quarter of
+    the frame (too little overlap to say)."""
+    a, b = np.asarray(a, np.float32), np.asarray(b, np.float32)
+    h, w = a.shape
+    if abs(dx) > w / 4 or abs(dy) > h / 4:
+        return None
+    _, fx, fy, _, _ = _phase_tools(a.shape)
+    za, zb = (a - a.mean()) / (a.std() + 4.0), (b - b.mean()) / (b.std() + 4.0)
+    moved = np.fft.irfft2(np.fft.rfft2(za) * np.exp(-2j * np.pi * (fx * dx + fy * dy)), s=a.shape)
+    my, mx = int(abs(dy)) + 8, int(abs(dx)) + 8
+    d = np.abs(moved - zb)[my:h - my, mx:w - mx]
+    return float(d.mean()) if d.size else None
+
+
+def face_pose(box, pts):
+    """Which way a detected face looks, from the detector's five landmarks. box = [x0, y0, x1, y1]; pts = right eye,
+    left eye, nose, right mouth corner, left mouth corner, each (x, y) in the box's units.
+    Returns {"eye": distance between the eyes over the box height, "turn": how far the nose sits from the middle of
+    the eyes, in eye distances (signed), "pose": "front" | "profile" | "away"}.
+    away: the eyes sit nearly on top of each other (under 0.06 of the box height): the back or the far side of a
+    head the detector still boxed. It is not a face to expose for or to rank on. profile: the nose is more than 0.8
+    eye distances off the middle: a side-on face, which is a label only (a profile can be the shot)."""
+    (rx, ry), (lx, ly), (nx, ny) = pts[0], pts[1], pts[2]
+    bh = max(float(box[3] - box[1]), 1e-6)
+    eye = float(np.hypot(lx - rx, ly - ry))
+    turn = float((nx - (rx + lx) / 2) / (eye + 1e-6))
+    ratio = eye / bh
+    return {"eye": round(ratio, 3), "turn": round(float(np.clip(turn, -9, 9)), 2),
+            "pose": "away" if ratio < 0.06 else "profile" if abs(turn) > 0.8 else "front"}
+
+
+def edge_width(y, n=400, r=4):
+    """How wide the picture's sharpest edges are, in pixels of the array: an absolute reading of focus that does
+    not depend on what else was shot that night. At the n strongest gradients the luma is read along the gradient,
+    r pixels either way; width = (the step's height there) / (its steepest slope). The lower quarter of those
+    widths is returned: a picture in focus has SOME edges about 2 px wide at 640 px, a picture out of focus has
+    none under 3. Movement blur widens edges too (a fast pan reads soft). None when the frame has no edge to read
+    (black, a flat wall). y: 2-D float array (grey)."""
+    y = np.asarray(y, np.float32)
+    h, w = y.shape
+    if h < 4 * r or w < 4 * r:
+        return None
+    gx, gy = np.zeros_like(y), np.zeros_like(y)
+    gx[:, 1:-1] = (y[:, 2:] - y[:, :-2]) / 2
+    gy[1:-1] = (y[2:] - y[:-2]) / 2
+    g = np.hypot(gx, gy)
+    g[:r], g[-r:], g[:, :r], g[:, -r:] = 0, 0, 0, 0
+    n = min(n, g.size // 50)
+    idx = np.argpartition(g.ravel(), -n)[-n:]
+    yy, xx = np.unravel_index(idx, g.shape)
+    gm = g[yy, xx]
+    keep = gm >= 4.0
+    if int(keep.sum()) < 20:
+        return None
+    yy, xx, gm = yy[keep], xx[keep], gm[keep]
+    ts = np.arange(-r, r + 1, dtype=np.float32)[None, :]
+    pa = np.clip(np.rint(yy[:, None] + ts * (gy[yy, xx] / gm)[:, None]).astype(int), 0, h - 1)
+    pb = np.clip(np.rint(xx[:, None] + ts * (gx[yy, xx] / gm)[:, None]).astype(int), 0, w - 1)
+    prof = y[pa, pb]
+    return float(np.percentile((prof.max(1) - prof.min(1)) / gm, 25))
+

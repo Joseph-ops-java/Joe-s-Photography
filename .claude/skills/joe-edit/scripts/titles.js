@@ -18,7 +18,21 @@ if (process.argv.length < 3 || process.argv[2] === '-h' || process.argv[2] === '
   process.exit(process.argv.length < 3 ? 2 : 0);
 }
 const lib = pw();
-if (process.argv[2] === '--check') process.exit(lib ? 0 : 1);
+if (process.argv[2] === '--check') {        // can a title be drawn here? the module AND the browser it starts
+  if (!lib) { console.error('playwright not found (npm i playwright, or set JOE_PLAYWRIGHT to the module folder)'); process.exit(1); }
+  let exe = '';
+  try { exe = lib.chromium.executablePath(); } catch (e) { /* no browser registered */ }
+  let shell = false;                        // newer Playwright starts a separate headless build: that counts too
+  try {
+    const root = require('path').resolve(exe, '..', '..', '..');
+    shell = fs.readdirSync(root).some(d => d.startsWith('chromium_headless_shell') && fs.readdirSync(root + '/' + d).length > 0);
+  } catch (e) { /* no browser folder */ }
+  if (!exe || !(fs.existsSync(exe) || shell)) {
+    console.error(`playwright is installed but its Chromium is not (${exe || 'no path'}): npx playwright install chromium`);
+    process.exit(1);
+  }
+  process.exit(0);
+}
 if (!lib) { console.error('playwright not found'); process.exit(1); }
 const s = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));

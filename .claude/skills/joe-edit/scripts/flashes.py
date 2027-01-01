@@ -18,7 +18,11 @@ and a "why" starting with "flash:" so rules_check.py counts it.
   --share S    blown share of the frame that counts (default 0.45; lower it for a torch that fills less of the frame)
   --json FILE  also write the runs as JSON: [{src, in, out, frames, fps, share, mean, kind ("blown"|"bright"), edl}]
 
-Exit 0 when it ran (also with nothing found: it then says to use "fx": "flash"), 2 on bad input.
+A file that cannot be read (a download cut short, a sound file) is named on stderr and skipped; the rest are still
+scanned. Frames are read 1,000 at a time, so a 20-minute clip costs megabytes, not gigabytes.
+
+Exit 0 when at least one file was read (also with nothing found: it then says to use "fx": "flash"), 2 on bad
+options or when no file could be read.
 Not checked here: that the frames look good. Look at them (probe.sh --dense, or ffmpeg -ss <in> -frames:v 1).
 numpy + ffmpeg only.
 """
@@ -33,6 +37,7 @@ except ImportError:
     sys.exit("flashes.py: needs numpy (python3 -m pip install numpy)")
 
 W, H = 160, 90
+CHUNK = 1000                 # frames read at a time
 
 
 def probe_fps(path):
@@ -56,14 +61,27 @@ def scan(path, share_min):
     fps = probe_fps(path)
     if not fps:
         return None, []
-    p = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-an", "-vf",
-                        f"scale={W}:{H}:flags=area:out_range=pc,format=gray", "-f", "rawvideo", "-"], capture_output=True)
-    n = len(p.stdout) // (W * H)
-    if not n:
-        return fps, []
-    a = np.frombuffer(p.stdout[:n * W * H], np.uint8).reshape(n, -1)
-    mean = a.mean(1)
-    share = (a >= 235).mean(1)
+    # read 1,000 frames at a time and keep two numbers a frame: a 20-minute clip at 50 fps is 60,000 frames, which
+    # held whole took 1.7 GB
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-nostdin", "-i", path, "-an", "-vf",
+                          f"scale={W}:{H}:flags=area:out_range=pc,format=gray", "-f", "rawvideo", "-"],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    means, shares = [], []
+    while True:
+        buf = p.stdout.read(CHUNK * W * H)
+        k = len(buf) // (W * H)
+        if k:
+            a = np.frombuffer(buf[:k * W * H], np.uint8).reshape(k, -1)
+            means.append(a.sum(1, dtype=np.int64) / float(W * H))      # not .mean(): that makes a float copy of the chunk
+            shares.append((a >= 235).sum(1, dtype=np.int64) / float(W * H))
+        if len(buf) < CHUNK * W * H:
+            break
+    p.stdout.close()
+    p.wait()
+    if not means:
+        return fps, None                                   # a picture stream, and not one frame of it could be read
+    mean, share = np.concatenate(means), np.concatenate(shares)
+    n = len(mean)
     k = max(int(round(fps / 4)), 1)                        # the half second around a frame, as a running median
     pad = np.pad(mean, k, mode="edge")
     around = np.array([np.median(pad[i:i + 2 * k + 1]) for i in range(n)])
@@ -126,25 +144,37 @@ def main():
     except (ValueError, IndexError) as e:
         print(f"flashes.py: {e}", file=sys.stderr)
         return 2
-    runs = []
-    for f in files:
+    runs, failed = [], []
+    for f in files:                                        # one file that cannot be read is named and skipped
+        why = None
         if not os.path.isfile(f):
-            print(f"flashes.py: file not found: {f}", file=sys.stderr)
-            return 2
-        fps, r = scan(f, share)
-        if fps is None:
-            print(f"flashes.py: no video in {f}", file=sys.stderr)
-            return 2
-        runs += r
+            why = "file not found"
+        else:
+            fps, r = scan(f, share)
+            if fps is None:
+                why = "no video in it, or it cannot be read (a download cut short?)"
+            elif r is None:
+                why = "no frame could be decoded (a download cut short?)"
+            else:
+                runs += r
+        if why:
+            failed.append({"src": f, "why": why})
+            print(f"flashes.py: skipped {f}: {why}", file=sys.stderr)
+    if len(failed) == len(files):
+        print("flashes.py: none of the files could be read", file=sys.stderr)
+        return 2
+    nfiles = len(files) - len(failed)
     runs.sort(key=lambda r: (r["kind"] != "blown", -r["share"], -r["mean"]))
     if out:
         json.dump(runs, open(out, "w"), indent=1)
+    if failed:
+        print(f"{len(failed)} file(s) could not be read and were skipped: " + ", ".join(os.path.basename(x["src"]) for x in failed))
     if not runs:
-        print(f"no overexposed frames in {len(files)} file(s): use \"fx\": \"flash\" on the drop image instead "
+        print(f"no overexposed frames in {nfiles} file(s): use \"fx\": \"flash\" on the drop image instead "
               "(or lower --share for a light that fills less of the frame)")
         return 0
     nb = sum(r["kind"] == "blown" for r in runs)
-    print(f"{nb} overexposed run(s) and {len(runs) - nb} bright-but-not-blown run(s) in {len(files)} file(s); "
+    print(f"{nb} overexposed run(s) and {len(runs) - nb} bright-but-not-blown run(s) in {nfiles} file(s); "
           f"the first {min(top, len(runs))}, blown ones first:")
     for r in runs[:top]:
         cut = f" (cut from a run of {r['run_frames']})" if r["run_frames"] > r["frames"] else ""
