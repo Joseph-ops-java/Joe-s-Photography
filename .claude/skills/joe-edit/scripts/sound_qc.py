@@ -28,15 +28,19 @@ code, so it can say whether an effect is heard over the music and how far a voic
              codec smears the sound either side into it); does a note start in the 80 ms before it
              (it would be heard as a chopped blip: the line says where to start the mute instead); and where
              the music's hit lands against the hole's end. The renderer ends a mute early when the hit starts
-             just before the black ends: the line then says by how much
+             just before the black ends: the line then says by how much. With "throw": true in the
+             edit list the reverb tail in the hole is expected; the silence checked is what follows it
   mix        (--edl) the film's sound against the mix the edit list builds, second by second: a constant offset
              (over 12 ms = out of step) and places where it slips (sound cut out or repeated: a splice)
   gaps       silences of 80 ms or more inside the film: each one a hole from the edit list, or unplanned (WARN)
-  drop       loudness of the 2 s after the drop against the 2 s before, full range and above 500 Hz. Under 4 dB
-             in both the drop does not jump (WARN); a jump in the bass only is a NOTE (it will not land on a
-             phone speaker)
+  drop       loudness of the 2 s after the drop against the 2 s before, full range and above 500 Hz. Under
+             style.json's sound.drop_jump_db (6 dB, the figure render.py warns at) above 500 Hz it is a WARN: the
+             drop barely jumps, or jumps in the bass only and will not land on a phone speaker. With --edl and a
+             spoken clip in the setup, the music and effects are measured without the line
   effects    (--edl) each effect against the music under it, in the effect's own strongest band and above
-             500 Hz: over -6 dB it is heard, under -15 dB it is masked (WARN: raise its gain or drop it)
+             500 Hz: over -6 dB it is heard, under -15 dB it is masked (WARN: raise its gain or drop it). A hit
+             (impact, subdrop, shutter) is judged over its first 0.15 s, a riser or swell over all of it. The line
+             also says how much the effect adds above 400 Hz (what a phone plays)
   speech     (--edl, clips with "nat" of 0.5 or more) the voice against the music in the speech band
              (300-3400 Hz): 10 dB or more is clear, under 6 dB it fights the music (WARN). A line that is part
              of the music file itself cannot be separated: NOTE
@@ -55,6 +59,10 @@ except ImportError:
 
 SR = 48000
 HERE = os.path.dirname(os.path.abspath(__file__))
+try:                                                       # the one figure render.py's drop warning uses too
+    LEAST = float(json.load(open(os.path.join(os.path.dirname(HERE), "style.json"), encoding="utf-8"))["sound"].get("drop_jump_db", 6))
+except (OSError, ValueError, KeyError, TypeError):
+    LEAST = 6.0
 
 
 def db(v):
@@ -276,7 +284,8 @@ def stems_from_edl(edl_path):
     info = {"total": r.total, "fps": fps, "cuts": [it["f0"] / fps for it in r.items][1:], "mute": [list(map(float, s)) for s in (edl.get("music") or {}).get("mute", [])],
             "music": edl.get("music") or {}, "sfx": [(os.path.basename(s), at, y) for s, at, y in r.stems["sfx_each"]],
             "speech": [], "nat": [], "card": None, "loop": float((edl.get("music") or {}).get("fade_out", 0.6)) == 0,
-            "guide": bool((edl.get("music") or {}).get("guide")), "mute_eff": r.stems.get("mute_eff", [])}
+            "guide": bool((edl.get("music") or {}).get("guide")), "mute_eff": r.stems.get("mute_eff", []),
+            "throw": r.stems.get("throw", [])}
     for it in r.items:
         c = it["c"]
         if it["kind"] == "clip" and float(c.get("nat", 0) or 0) > 0:
@@ -468,8 +477,16 @@ def main():
             # the codec smears sound across its 43 ms block: the last of the music into the start of the silence and
             # a loud hit back into its end. Both are left out, so a hole under about 0.1 s cannot be judged
             i0, i1 = int((a_ + 0.03) * SR), int((b_e - 0.045) * SR)
+            # "throw": true rings the last of the music on into the hole (the edit list asks for it): the silence
+            # that must hold is then what is left after the tail, the last 60 ms or more before the drop
+            thr_ = next((te for ta, te in info.get("throw", []) if abs(ta - a_) < 1e-6), None)
+            if thr_ is not None:
+                i0 = max(i0, int((thr_ + 0.01) * SR))
             inside = float(np.abs(x[i0:i1]).max()) if i1 > i0 else 0.0
             bits, ok = [f"{(b_e - a_) * 1000:.0f} ms of silence, " + ("nothing at all inside" if inside < 1e-6 else f"loudest sample inside {db(inside):.0f} dBFS")], True
+            if thr_ is not None:
+                bits[0] = (f"a reverb throw rings {1000 * (thr_ - a_):.0f} ms into the hole (\"throw\" in the edit list), then "
+                           f"{max(b_e - thr_, 0) * 1000:.0f} ms before the drop" + (" with nothing in them" if inside < 1e-6 else f", loudest sample {db(inside):.0f} dBFS"))
             if early:
                 bits.append(f"the renderer ended the mute {1000 * (b_ - b_e):.0f} ms before the black ends, so the music's hit is whole")
             if inside > 10 ** (-50 / 20):
@@ -573,20 +590,27 @@ def main():
         def lv(sig, t0, t1):
             return db(rms(sig[max(int(t0 * SR), 0):min(int(t1 * SR), N)]))
         t0 = max(drop - 2.5, 0)
-        c_full = lv(x, drop, drop + 2) - lv(x, t0, drop - 0.5)
-        c_hi = lv(hi, drop, drop + 2) - lv(hi, t0, drop - 0.5)
-        if max(c_full, c_hi) < 4:
-            ok, tail = "WARN", (": the drop barely jumps. Hold the setup quieter (\"filter_until\" up to the drop, venue sound "
-                                "only, or a spoken line)")
-        elif c_hi < 4:                                     # a jump in the bass only: a phone speaker plays little under 500 Hz
-            ok, tail = "NOTE", (": the jump is in the bass. On a phone speaker, which plays little under 500 Hz, the drop "
-                                "rises only that much: it will land on headphones and hardly at all on a phone")
-        elif c_full < 6 and c_hi < 6:
-            ok, tail = "NOTE", ": a small jump"
+        sx, shi, bed = x, hi, ""
+        # (--edl) a spoken line in the setup is levelled to be heard: what must jump is the music and effects under it
+        if (info and st is not None and isinstance(st.get("music"), np.ndarray)
+                and any(a_ < drop - 0.5 and b_ > t0 for a_, b_, _ in info["speech"])):
+            sx = st["music"] + (st["sfx"] if isinstance(st.get("sfx"), np.ndarray) else 0)
+            if sx.ndim == 1 and x.ndim == 2:
+                sx = np.stack([sx, sx], 1)
+            shi, bed = band(sx, lo=500), " (music and effects alone: a spoken clip fills the setup)"
+        c_full = lv(sx, drop, drop + 2) - lv(sx, t0, drop - 0.5)
+        c_hi = lv(shi, drop, drop + 2) - lv(shi, t0, drop - 0.5)
+        setup = ("Hold the setup back: \"music\": {\"filter\": {\"until\": <drop>}} (or the older \"filter_until\"), venue "
+                 "sound only, or a spoken line")
+        if c_hi < LEAST and c_full < 4:
+            ok, tail = "WARN", f": the drop barely jumps (under {LEAST:g} dB above 500 Hz). " + setup
+        elif c_hi < LEAST:                                 # a jump in the bass only: a phone speaker plays little under 500 Hz
+            ok, tail = "WARN", (f": above 500 Hz, which is nearly all a phone speaker plays, the drop rises under {LEAST:g} dB: "
+                                "it lands on headphones and hardly at all on a phone. " + setup)
         else:
             ok, tail = True, ""
         say(ok, "drop", f"at {drop:.2f} s ({how}): the 2 s after are {c_full:+.1f} dB against the 2 s before, {c_hi:+.1f} dB above 500 Hz"
-            + tail, full_db=round(c_full, 1), hi_db=round(c_hi, 1), at=drop)
+            + bed + tail, full_db=round(c_full, 1), hi_db=round(c_hi, 1), at=drop, least_db=LEAST)
     else:
         say("NOTE", "drop", "no drop time known (give --sections or --drop T)")
     # ---- effects against the music
@@ -604,11 +628,23 @@ def main():
                 continue
             act = np.where(e_ > e_.max() * 10 ** (-20 / 20))[0]
             s0, s1 = act[0] * 240, min(act[-1] * 240 + 480, n)
+            # a hit (half its peak within 0.15 s) is heard in its attack, not in its tail: it is judged over its
+            # first 0.15 s, where it has to stand over the music. A riser or a swell is judged over all of it
+            pk_ = np.abs(y[:n]).max(1)
+            on_ = int(np.argmax(pk_ > 0.5 * pk_.max()))
+            is_hit = on_ < int(0.15 * SR)
+            if is_hit:
+                s0, s1 = on_, min(on_ + int(0.15 * SR), n)
             seg_s, seg_m = y[s0:s1].mean(1), mus[a0 + s0:a0 + s1].mean(1)
             if len(seg_m) < len(seg_s):
                 seg_s = seg_s[:len(seg_m)]
             if rms(seg_m) < 1e-5:
                 say(True, "effects", f"{name} at {at:.2f} s: nothing under it, heard", sfx=name, at=at)
+                continue
+            tot_r = db(rms(seg_s)) - db(rms(seg_m))
+            if tot_r < -40:                                 # 40 dB under everything else: no band saves it
+                say("WARN", "effects", f"{name} at {at:.2f} s: {tot_r:.0f} dB against the music as a whole: masked, nobody hears it. "
+                    "Raise its gain or cut it", sfx=name, at=at, best_db=round(tot_r, 1))
                 continue
             best, bestb, hi_r = -99.0, None, -99.0
             for lo_, hi_ in edges:
@@ -619,16 +655,20 @@ def main():
                 if r_ > best:
                     best, bestb = r_, (lo_, hi_)
             hi_r = db(rms(band(seg_s, 500))) - db(max(rms(band(seg_m, 500)), 1e-7))
+            m4 = band(seg_m, 400)
+            adds = db(rms(band(seg_s, 400) + m4)) - db(max(rms(m4), 1e-7))     # what the effect adds where a phone plays
             ok = True if best >= -6 else ("WARN" if best < -15 else "NOTE")
             phone = ok is True and hi_r < -12               # heard on headphones, lost on a phone: not a plain PASS
             if phone:
                 ok = "NOTE"
-            say(ok, "effects", f"{name} at {at:.2f} s: {best:+.0f} dB against the music in its strongest band "
-                f"({bestb[0]}-{bestb[1]} Hz), {hi_r:+.0f} dB above 500 Hz"
+            say(ok, "effects", f"{name} at {at:.2f} s{' (a hit: its first 0.15 s)' if is_hit else ''}: {best:+.0f} dB against the music "
+                f"in its strongest band ({bestb[0]}-{bestb[1]} Hz), {hi_r:+.0f} dB above 500 Hz; with it the sound above 400 Hz is "
+                f"{adds:+.1f} dB"
                 + (": masked, nobody hears it. Raise its gain or cut it" if ok == "WARN" else
                    ": under the music, felt more than heard" if ok == "NOTE" and not phone else "")
                 + (": heard on headphones or a club system, masked on a phone speaker (it has little above 500 Hz: raise its gain, "
-                   "pick a brighter effect, or accept it)" if phone else ""), sfx=name, at=at, best_db=round(best, 1), hi_db=round(hi_r, 1))
+                   "pick a brighter effect, or accept it)" if phone else ""), sfx=name, at=at, best_db=round(best, 1), hi_db=round(hi_r, 1),
+                adds_db=round(adds, 1), hit=bool(is_hit))
     # ---- speech against the music
     if info and info["speech"] and st is not None:
         for a_, b_, ci in info["speech"]:

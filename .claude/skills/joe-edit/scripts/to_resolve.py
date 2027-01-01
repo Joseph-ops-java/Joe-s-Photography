@@ -7,7 +7,12 @@ The timeline comes from `render.py --plan`, so it is the film's own: its frame r
 names none), whole-frame clip lengths, bursts as one event per shot, ramp and freeze clips at their length on
 screen. What an EDL cannot say is written as a comment under the event: RAMP, FREEZE, REVERSE, and a SPLIT or
 GRID (a black event with the cells' sources listed, to be rebuilt by hand). Every source must be readable here:
-its frame rate and start timecode are needed for the source timecodes."""
+its frame rate and start timecode are needed for the source timecodes.
+
+A speed line is written as M2 with the rate as five characters (`025.0`, `-50.0`). A freeze is its own numbered
+event after the moving part. The file is NON-DROP FRAME: a source whose own timecode is drop-frame (written with
+`;`) stops the export, because its timecodes would drift from the ones written here; build the timeline with
+to_resolve_lua.py instead, which counts frames. Not imported into Resolve by the skill: untested there."""
 import json, os, subprocess, sys
 from fractions import Fraction
 
@@ -53,6 +58,9 @@ def src_info(path, tool="to_resolve.py"):
         die(f"{tool}: cannot read the frame rate of {path} (file missing or not a video): run this where the "
             "sources are")
     tcs = (st.get("tags") or {}).get("timecode") or (j.get("format", {}).get("tags") or {}).get("timecode") or "00:00:00:00"
+    if ";" in tcs and tool == "to_resolve.py":
+        die(f"{tool}: {os.path.basename(path)} carries drop-frame timecode ({tcs}); this EDL is non-drop-frame and its source "
+            "times would drift. Use to_resolve_lua.py (it counts frames, not timecode)")
     _info[path] = (fps, tcs)
     return _info[path]
 
@@ -103,7 +111,8 @@ def main():
     title = os.path.splitext(os.path.basename(str(plan.get("out") or edl.get("out") or "film")))[0]
     out = ["TITLE: " + title, "FCM: NON-DROP FRAME", ""]
     rec0, n = 3600 * round(fps), 0
-    for n, s in enumerate(plan["segments"], 1):
+    for s in plan["segments"]:
+        n += 1
         r0, r1 = rec0 + round(s["start"] * fps), rec0 + round(s["start"] * fps) + s["frames"]
         c = seg_clip(edl, s)
         if s["kind"] != "clip" or "src" not in s:
@@ -128,17 +137,18 @@ def main():
         if c.get("reverse") and not s.get("burst"):
             rate = -rate
         if abs(abs(rate) - sfps) > 0.02 * sfps or rate < 0:
-            out.append("M2   AX       %06.1f                %s" % (rate, tc(a, sfps)))
+            out.append("M2   AX       %05.1f                %s" % (rate, tc(a, sfps)))
         out.append("* FROM CLIP NAME: " + os.path.basename(s["src"]))
         for note in retime_notes(c, s):
             if not (hold and note.startswith("FREEZE")):
                 out.append("* " + note)
         if hold:                                                  # CMX freeze frame: one source frame at speed 0
             last = a if c.get("reverse") else b - 1
+            moving, n = n, n + 1                                  # an event number of its own
             out.append("%03d  AX       V     C        %s %s %s %s" % (n, tc(last, sfps), tc(last + 1, sfps), tc(r1, fps), tc(r1 + hold, fps)))
             out.append("M2   AX       000.0                %s" % tc(last, sfps))
             out.append("* FROM CLIP NAME: " + os.path.basename(s["src"]))
-            out.append("* FREEZE FRAME for %.3f s (second half of event %03d)" % (hold / fps, n))
+            out.append("* FREEZE FRAME for %.3f s (the end of event %03d)" % (hold / fps, moving))
     try:
         open(sys.argv[2], "w").write("\n".join(out) + "\n")
     except OSError as ex:

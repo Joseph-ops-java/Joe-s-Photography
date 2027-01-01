@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 // titles.js <spec.json> | --check : animated title as transparent PNG frames (the intro only; render.py holds the
 // last frame and fades it out). Needs Node + Playwright with Chromium; render.py falls back to drawtext without it.
-// spec: {template: "stagger"|"wipe"|"lowerthird", text, sub, pos: left|right|center|sub, y (0..1, optional), size (px), color, accent,
-//        font (ttf path), w, h, fps, out (folder)}
-// Templates are deliberately restrained (rules.md rule 5): one move, under half a second, no bounce.
+// spec: {template: "stagger"|"wipe"|"lowerthird"|"track"|"blur"|"outline", text, sub, pos: left|right|center|sub,
+//        y (0..1, optional), size (px), color, accent, font (ttf path), fallback (ttf path, optional: draws the
+//        characters the font lacks), shift ([dx, dy] px, optional), w, h, fps, out (folder)}
+// Templates are deliberately restrained (rules.md rule 5): one move, about half a second, no bounce.
+//   stagger: letters rise one after another. wipe: revealed left to right. lowerthird: bar, name, role.
+//   track: the letters come together from wide spacing. blur: comes into focus. outline: drawn as an outline,
+//   then filled. A leaving move is render.py's ("exit": true plays these frames backwards at the end).
 // Playwright is looked for as the module 'playwright', then at $JOE_PLAYWRIGHT (path to the module folder).
 const fs = require('fs');
 function pw() {
@@ -14,7 +18,7 @@ function pw() {
   return null;
 }
 if (process.argv.length < 3 || process.argv[2] === '-h' || process.argv[2] === '--help') {
-  console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(1, 7).map(l => l.replace(/^\/\/ ?/, '')).join('\n'));
+  console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(1, 11).map(l => l.replace(/^\/\/ ?/, '')).join('\n'));
   process.exit(process.argv.length < 3 ? 2 : 0);
 }
 const lib = pw();
@@ -58,6 +62,9 @@ if (s.template === 'stagger') {
     `<span class="c" style="animation-delay:${(i++ * 0.035).toFixed(3)}s">${c === ' ' ? '&nbsp;' : esc(c)}</span>`).join('')}</span>`);
   body = `<div class="t" style="${box}">${lines.join('<br>')}</div>`;
   dur = 0.36 + i * 0.035;
+} else if (s.template === 'track' || s.template === 'blur' || s.template === 'outline') {
+  body = `<div class="t" style="${box}"><span class="${s.template}">${br(s.text)}</span></div>`;
+  dur = s.template === 'outline' ? 0.56 : 0.5;
 } else if (s.template === 'wipe') {
   body = `<div class="t" style="${box}"><span class="w">${br(s.text)}</span></div>`;
   dur = 0.4;
@@ -66,9 +73,11 @@ if (s.template === 'stagger') {
     (s.sub ? `<div class="r"><span class="w2">${esc(s.sub)}</span></div>` : '') + `</div>`;
   dur = 0.6;
 }
-const html = `<html><style>@font-face{font-family:T;src:url(file://${s.font})}
+if (Array.isArray(s.shift)) body = `<div style="position:absolute;left:0;top:0;width:${W}px;height:${H}px;transform:translate(${+s.shift[0] || 0}px,${+s.shift[1] || 0}px)">${body}</div>`;
+const sw = Math.max(1.5, size * 0.03);      // the outline template's line
+const html = `<html><style>@font-face{font-family:T;src:url(file://${s.font})}${s.fallback ? `@font-face{font-family:F;src:url(file://${s.fallback})}` : ''}
 html,body{margin:0;width:${W}px;height:${H}px;background:transparent;overflow:hidden}
-.t{position:absolute;font-family:T;font-size:${size}px;line-height:1;color:${s.color};white-space:nowrap;text-shadow:0 ${Math.max(1, size / 24)}px ${Math.max(3, size / 10)}px rgba(0,0,0,.6),0 0 ${Math.max(2, size / 30)}px rgba(0,0,0,.55)}
+.t{position:absolute;font-family:T,F,sans-serif;font-size:${size}px;line-height:1;color:${s.color};white-space:nowrap;text-shadow:0 ${Math.max(1, size / 24)}px ${Math.max(3, size / 10)}px rgba(0,0,0,.6),0 0 ${Math.max(2, size / 30)}px rgba(0,0,0,.55)}
 .m{display:inline-block;overflow:hidden;padding:${size * 0.06}px ${size * 0.12}px;margin:0 ${-size * 0.12}px;vertical-align:top}
 .c{display:inline-block;animation:up .36s ${ease} both}
 .w{display:inline-block;clip-path:inset(0 100% 0 0);animation:wipe .4s ${ease} forwards}
@@ -76,6 +85,12 @@ html,body{margin:0;width:${W}px;height:${H}px;background:transparent;overflow:hi
 .lt .bar{height:${Math.max(3, size * 0.07)}px;width:0;background:${s.accent};margin-bottom:${size * 0.12}px;animation:bar .3s ${ease} forwards}
 .lt .n .w{animation-delay:.12s}
 .lt .r{font-size:${size * 0.5}px;color:#fff;margin-top:${size * 0.08}px}
+.track{display:inline-block;animation:track .5s ${ease} both}
+.blur{display:inline-block;animation:blur .5s ${ease} both}
+.outline{display:inline-block;-webkit-text-stroke:${sw}px ${s.color};paint-order:stroke fill;animation:ol .56s ${ease} both}
+@keyframes track{from{letter-spacing:${(size * 0.32).toFixed(1)}px;opacity:0}to{letter-spacing:0;opacity:1}}
+@keyframes blur{from{filter:blur(${(size * 0.18).toFixed(1)}px);opacity:0}to{filter:blur(0);opacity:1}}
+@keyframes ol{0%{color:transparent;opacity:0;-webkit-text-stroke-width:${sw}px}35%{color:transparent;opacity:1;-webkit-text-stroke-width:${sw}px}100%{color:${s.color};opacity:1;-webkit-text-stroke-width:0}}
 @keyframes up{from{transform:translateY(105%)}to{transform:none}}
 @keyframes wipe{to{clip-path:inset(0 0 0 0)}}
 @keyframes bar{to{width:${size * 1.6}px}}

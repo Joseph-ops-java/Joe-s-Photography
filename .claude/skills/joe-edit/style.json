@@ -9,7 +9,13 @@
       "fps": "source",
       "crf": 17,
       "maxrate": "12M",
-      "note": "9:16, only when Joe asks for a vertical version. Frame rate follows the footage (25/50 fps footage is not forced to 30: that conversion judders)"
+      "note": "9:16, only when Joe asks for a vertical version. Frame rate follows the footage (25/50 fps footage is not forced to 30: that conversion judders)",
+      "safe": {
+        "top": 0.12,
+        "bottom": 0.2,
+        "side": 0.06,
+        "note": "shares of a 9:16 frame the app draws over (name, caption, buttons). Titles and captions of a \"format\": \"reel\" film are moved inside and the render says so. Taken from published guides, NOT checked on a phone: post one privately and adjust"
+      }
     },
     "wide": {
       "size": [
@@ -42,6 +48,19 @@
         "key_on_cuts": true,
         "audio": "256k",
         "note": "DEFAULT. Highest quality file, for the site and for archive. No B-frames (with 3, grain on a moving still pulsed every fourth frame). A keyframe on the first frame of every shot (\"key_on_cuts\"). \"x264_grain\" (extra x264 options) is used when the grain on the finished picture's flat areas measures \"grain_from\" code levels or more (a photo film with the look's full grain measured 2.5, a film cut from an already graded export 0.9): there a keyframe coded 1.4x finer than the frames after it (the encoder's default) kept 99% of the grain against their 85%, so every shot opened sharp and went soft over 6 frames; ipratio 1.0 levels them, and on a picture with little grain it made the first frame slightly worse, hence the test. mbtree stays on: without it a clean still got a coarse keyframe that sharpened 5 frames later. \"x264\" would apply to every film. Measurements in encode_notes. If a master's frame sizes cycle (ffprobe -show_entries frame=pkt_size), raise crf, not the cap"
+      },
+      "site": {
+        "preset": "slow",
+        "crf": 22,
+        "maxrate": "6M",
+        "max_short": 1080,
+        "gop_s": 2,
+        "bframes": 0,
+        "x264_grain": "ipratio=1.0",
+        "grain_from": 1.5,
+        "key_on_cuts": true,
+        "audio": "192k",
+        "note": "The file the site page plays, small enough to live in the repository (the master does not: tens of MB for half a minute, and the host rejects a file over 100 MB). Short side capped at 1080, crf 22, capped at 6 Mbit/s. deliver.py makes the same file from a finished master without a second render"
       },
       "instagram": {
         "preset": "slow",
@@ -105,6 +124,45 @@
       "use": "only for spoken lines that carry a joke or the story"
     }
   },
+  "type": {
+    "note": "Title faces and the caption style. Numbers measured on frames of his own films (1920x1080): title capitals 72-74 px high, \"AFTRS\" 3.40 capital heights wide, 2.5% from the edge; subtitles white sentence case, letter size 61 px (height / 17.6), lines 79 px apart, block centred at 0.80 of the height, longest line seen 33 characters. His fonts are not known: these are open-licence look-alikes (fonts/NOTICE.txt). \"scale\" evens out the capital height between faces.",
+    "face": "passion",
+    "faces": {
+      "passion": {
+        "file": "PassionOne-Regular.ttf",
+        "scale": 1.03
+      },
+      "bebas": {
+        "file": "BebasNeue-Regular.ttf",
+        "scale": 1.0
+      },
+      "anton": {
+        "file": "Anton-Regular.ttf",
+        "scale": 0.82
+      },
+      "archivo": {
+        "file": "ArchivoBlack-Regular.ttf",
+        "scale": 1.0
+      },
+      "opensans": {
+        "file": "OpenSans-ExtraBold.ttf",
+        "scale": 0.98
+      }
+    },
+    "fallback": "OpenSans-SemiBold.ttf",
+    "captions": {
+      "style": "joe",
+      "font": "OpenSans-SemiBold.ttf",
+      "em": 0.0568,
+      "y": 0.8,
+      "y_reel": 0.7,
+      "pitch": 1.29,
+      "max_chars": 38,
+      "max_width": 0.86,
+      "ass_scale": 1.362,
+      "kinetic_face": "bebas"
+    }
+  },
   "devices": [
     "split-screen of vertical phone clips on black",
     "2x2 grid",
@@ -118,9 +176,30 @@
     "true_peak_db": -1.0,
     "true_peak_note": "Checked on the encoded file. If the AAC encode overshoots the ceiling the mix is limited and encoded again. Every film gets a 30 ms fade-in and 10 ms fade-out, because AAC overshoots by up to 4 dB when sound starts at full level on the first sample.",
     "duck_db": 10,
-    "duck_note": "Music drops this many dB (0.25 s ramps) under clips with nat >= 0.5, which are treated as speech. Quieter nat is ambience: no duck, no processing.",
-    "speech_chain": "highpass=f=110,lowpass=f=11000,equalizer=f=3000:t=q:w=1:g=3,acompressor=threshold=0.06:ratio=3:attack=8:release=120:makeup=2",
-    "speech_chain_note": "Applied to speech clips before the mix. Tested on synthetic speech only; set to \"\" to switch off.",
+    "duck_max_db": 18,
+    "duck_note": "Music drops duck_db (0.25 s ramps) under clips with nat >= 0.5, which are treated as speech; when the line still stands under 12 dB over the music in 1-4 kHz the duck deepens by itself, up to duck_max_db (an explicit \"duck\" in the edit list is used as written). The duck is released BY the next protected time (music start, end of a hole, end of the setup filter, first frame of a silent clip after the line): a drop never starts ducked. No duck where no music plays. Quieter nat is venue sound: no duck.",
+    "speech_chain": "highpass=f=110,lowpass=f=11000,equalizer=f=3000:t=q:w=1:g=3,acompressor=threshold={thr}:ratio=3:attack=8:release=120:makeup=2",
+    "speech_chain_note": "Applied to each speech clip on its own, after the clip is brought to one working level (speech band 300-4000 Hz at -20 dB while someone talks); {thr} is filled with a threshold 8 dB under that level, so the compressor does the same work on a loud and on a quiet recording. Tested on synthetic speech only; set to \"\" to switch off.",
+    "speech_under_lu": 3,
+    "speech_over_music_db": 12,
+    "speech_warn_gain_db": 15,
+    "speech_max_gain_db": 26,
+    "speech_note": "Every spoken clip is levelled to sit speech_under_lu under the music's loudness (2-4 LU under the film's target once the film is levelled), whatever level it was recorded at; \"nat\" trims it (1 = as levelled). A lift over speech_warn_gain_db is warned about (the noise comes up too) and speech_max_gain_db is the limit.",
+    "setup_filter": {
+      "type": "band",
+      "from_hz": 250,
+      "to_hz": 1500,
+      "db": -4,
+      "open_s": 0.4,
+      "note": "music.filter defaults: the setup is kept to the band a phone speaker plays and held 4 dB down, and opens over the last beat (\"beat\" of the edit list, else open_s). Measured on AFTRS: the drop rises 7.2 dB above 500 Hz against 2.3 dB unfiltered; the band alone (db 0) gave 3.6."
+    },
+    "drop_jump_db": 6,
+    "drop_jump_note": "The render prints how far the sound above 500 Hz rises at the drop (end of a hole, or end of the setup filter) and warns under this many dB.",
+    "venue_xfade_ms": 60,
+    "venue_match_db": 9,
+    "venue_highpass_hz": 120,
+    "ambience_gain": 0.25,
+    "venue_note": "Venue sound (nat under 0.5): consecutive clips cross over venue_xfade_ms at equal power, are pulled within venue_match_db of each other, and lose everything under venue_highpass_hz. \"ambience\" is one bed under the whole film at ambience_gain; it stops in a hole.",
     "sfx_duck": true,
     "sfx_duck_db": 2.5,
     "sfx_duck_hold_ms": 60,
@@ -130,7 +209,14 @@
       0.6,
       0.8
     ],
-    "sfx_note": "scripts/sfx.sh files are all peak-normalised to -3 dBFS stereo, so one gain range fits every sound. riser.wav is 3.0 s (audible rise in the last ~1 s) and swell.wav 1.5 s: place them at hit time minus their length."
+    "sfx_level": true,
+    "sfx_gain_nominal": 0.7,
+    "sfx_hit_db": 5.5,
+    "sfx_rise_db": -3,
+    "sfx_bass_over_db": 2,
+    "sfx_short_peak_db": -4,
+    "sfx_highpass_hz": 35,
+    "sfx_note": "A short hit (a shutter, a tick: 90% of its first 0.15 s of energy inside 80 ms) is measured over that length of its own (20 ms at least) against 0.15 s of the track, and its peak is held to sfx_short_peak_db (-4 dBFS): averaged over 0.15 s a 30 ms click read 7 dB low and was pushed to full scale under loud music. Under music an effect's level is set from the track above 400 Hz (all a phone speaker plays): a hit (half its peak within 0.15 s) sits sfx_hit_db over the track in its first 0.15 s, a riser, swell or whoosh sfx_rise_db under it in its loudest half second, never more than 6 dB over a bed that is held back (filtered, ducked); an effect that is mostly bass (its part above 400 Hz over 10 dB under its total) is set by its whole level instead, at most sfx_bass_over_db over the track's, so it does not boom; never with more sub than the track's loudest second, nothing under sfx_highpass_hz. \"gain\" in the edit list trims that by up to 6 dB either way around sfx_gain_nominal. Without music, or with \"sfx_level\": false on the music, \"gain\" is a plain multiplier as before. scripts/sfx.sh files have their true peak at -3 dBFS. riser.wav is 3.0 s (audible rise in the last ~1 s) and swell.wav 1.5 s: place them at hit time minus their length."
   },
   "grade_measured_before": {
     "saturation": 0.8,
@@ -199,6 +285,15 @@
   "looks_provisional": "PROVISIONAL until checked on a real raw shoot. Every LUT, strength and face_target here was tuned on film/*.mp4, which are Joe's finished exports: they already carry his matte grade (darkest 1% of luma at 26-29 on aftrs, 36-39 on the bus-station film, where a camera original sits near 0-16) and burned-in titles. The per-clip black point and face exposure run before the LUT so the look sees a similar input from any source, but that has only been simulated. On the first raw shoot, before trusting a look: take about 10 clips per scene type (club, room, street), give each a face box (scripts/selects.py prints one), render them with the look and with \"look\": \"none\", and compare face brightness, the black level and the share of clipped pixels; then set strength and face_target here and delete this note. Tell Joe the first raw grade is a first pass.",
   "grade": {
     "noisy_above": 1.0,
+    "grain_plate": {
+      "scale": 0.6667,
+      "blur": 1.0,
+      "preset_gain": {
+        "instagram": 0.7,
+        "site": 0.7
+      },
+      "note": "The look's grain goes on once, over the joined film, as a plate of luma noise made at `scale` of the frame, blurred by `blur` (sigma, plate pixels) and scaled up: grain nearer the size an encoder keeps. A grain value puts in what per-pixel noise of that value used to (grain 4 = 1.35 levels of 255). Measured on 1 s of 1080p50 club footage through the master encode, as the share of the grain put in that is found again in the encoded frames: per-pixel noise 6% at 8.5 Mbit/s, this plate 40% at 17 Mbit/s (clean picture: 7.5). scale 0.5 keeps 51% at 18 Mbit/s and scale 0.33 with blur 1.2 keeps 59%, each coarser to look at; nobody has compared them by eye. preset_gain scales the amplitude per delivery preset; the instagram and site figures are a first setting, not tested on an upload. scale 1 and blur 0 give the old fine grain back"
+    },
     "note": "Per clip: sources are converted to BT.709 first. Black point: the darkest 0.5% of the picture is pulled toward black_target (8/255) (by at most 16%, never raised). With a \"face\" box the clip gets a mid-tone lift so the face (brightest channel, measured on the frame of five where the box is brightest, so a face that drifts out of the box does not over-lift the shot) reaches the look's face_target; the lift is a curve that leaves the bottom 2% untouched, blends in up to 12%, and scales R, G and B together (hue and saturation kept, no saturation compensation needed); applied at 75%, equivalent gamma range 0.625-1, it only brightens. The target applies in full to a face at or under lift_full_below (source luma 60); from there it fades, and a face at lift_none_above (75) or more is only brought back to its source level after the black point (reaching for the target from a face at 77 washed out a night street shot). After the LUT and the halation a final step trims black again (the LUT and the lift can raise it: the trim is measured by running the clip's sampled pixels through the same LUT, at most 12%) and rolls highlights off from 80% to a ceiling of 245/255. Clips sharing a \"scene\" share one lift: use it for shots in the same room and light, not for a whole venue. The size of a scene's lift comes from the median face of its clips' boxes, so one clip's box changes its own picture only through that median. Two things are the clip's own: (1) when its face is darker than a frame that is already bright (frame median over 90 and 15 above the face) the lift is applied through a soft window on its face box and at a quarter strength elsewhere, so a lit room is not washed out; (2) when its face sits so close to the frame's black that the black point takes more than the lift returns, the black point and trim are eased until the face is no darker than in the source, or no darker than face_keep (50) when the source face was brighter than that (the render warns: that shot's black stays raised). Without a face box only the black point and the ceiling act, which makes a matte export darker. Clips measured noisy (flat-area residual above noisy_above) or lifted below gamma 0.75 get the strong denoise, no sharpen and deband. After the frame-wide exposure, a face (\"face\", \"faces\" or found by the detector) that would end under face_floor_aim gets a local lift through a feathered oval on its box (shadows only, tracked on video). The share of the look applied to a source that already carries a grade follows grade.pregrade. After every render the film is read back: darkest 1%, brightest 1% and every face's median per clip, burst entry, split panel and grid cell, with warnings above 20 (milky), above 250 (clipped) and for faces under face_floor (50), under 40 or within 8 of black; the same frames are scanned for black bars and wedges at the edges.",
     "black_target": 8,
     "lift_full_below": 60,

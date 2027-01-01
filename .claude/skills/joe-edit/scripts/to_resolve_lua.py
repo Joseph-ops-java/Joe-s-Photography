@@ -7,8 +7,12 @@ set, and drops markers where titles and sound effects go.
 The timeline comes from `render.py --plan` (the film's frame rate, whole-frame lengths, bursts shot by shot), so
 markers sit at film time. Each cut is placed at its film time; a gap (black, bars, split, grid) stays empty with a
 marker saying what belongs there. A clip with a speed, ramp, freeze or reverse is laid in at normal speed, cut to
-the room it has, with a marker saying how to retime it. Not run inside Resolve by the skill: check the first
-timeline it builds against the rendered film."""
+the room it has, with a marker saying how to retime it. A clip whose own sound is not in the film (`nat` 0 or
+absent) is laid in as picture only (`mediaType = 1`), so its camera sound does not land on A1. The music goes on
+audio track 1 and each sound effect on audio track 2 at their film times, when the files are in FOOTAGE too; each
+is tried inside `pcall`, and one that fails is printed and left as its marker. The last line printed is a BUILD
+CHECK: how many clips sit on the frame the film has them on. Not run inside Resolve by the skill: untested there,
+so check the first timeline it builds against the rendered film."""
 import json, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -72,8 +76,13 @@ def main():
         a = round(s["in"] * sfps)
         want = max(round(s["out"] * sfps) - a, 1)                  # source frames the film uses
         room = max(round(s["dur"] * sfps), 1)                     # source frames that fit the slot at normal speed
-        rows.append("  {file=%s, a=%d, b=%d, rec=%d, lut=%s}," % (
-            q(f), a, a + min(want, room) - 1, round(t * fps), q(look.get("lut", "") if isinstance(look, dict) else "")))
+        try:
+            nat = float(own.get("nat", 0) or 0)
+        except (TypeError, ValueError):
+            nat = 0.0
+        rows.append("  {file=%s, a=%d, b=%d, rec=%d, lut=%s, pic=%s}," % (
+            q(f), a, a + min(want, room) - 1, round(t * fps), q(look.get("lut", "") if isinstance(look, dict) else ""),
+            "false" if nat > 0 else "true"))
         notes = retime_notes(c, s)
         sp = (s["out"] - s["in"]) / s["dur"] if s["dur"] else 1
         if not notes and abs(sp - 1) > 0.02:
@@ -87,6 +96,15 @@ def main():
     for x in edl.get("sfx") or []:
         if isinstance(x, dict) and "at" in x:
             marks.append((float(x["at"]), "Green", "SFX", os.path.basename(str(x.get("src", "?")))))
+    # sound: music on A1, effects on A2, by frames of the file at the timeline rate (Resolve conforms audio to it)
+    audio = []
+    m_ = edl.get("music")
+    if isinstance(m_, dict) and m_.get("src") and not m_.get("guide"):
+        at, st = float(m_.get("at", 0) or 0), float(m_.get("start", 0) or 0)
+        audio.append((os.path.basename(str(m_["src"])), round(st * fps), round((st + max(plan["total"] - at, 0)) * fps) - 1, round(at * fps), 1))
+    for x in edl.get("sfx") or []:
+        if isinstance(x, dict) and "at" in x and x.get("src"):
+            audio.append((os.path.basename(str(x["src"])), 0, -1, round(float(x["at"]) * fps), 2))
     marks.sort(key=lambda m: m[0])
     seen, uniq = set(), []
     for m in marks:                                               # Resolve holds one marker per frame
@@ -101,6 +119,8 @@ def main():
            "local FPS = %s                -- the film's frame rate: set the project's timeline frame rate to this first" % ("%.3f" % fps).rstrip("0").rstrip("."),
            "local FILES = {" + ", ".join(q(f) for f in files) + "}",
            "local CUTS = {", *rows, "}",
+           "-- sound: the music (track 1) and effects (track 2). Put these files in FOOTAGE too, or they are skipped. b = -1 means the whole file",
+           "local AUDIO = {", *["  {file=%s, a=%d, b=%d, rec=%d, track=%d}," % (q(a_[0]), a_[1], a_[2], a_[3], a_[4]) for a_ in audio], "}",
            "local MARKS = {", *["  {f=%d, color=%s, name=%s, note=%s}," % (m[0], q(m[1]), q(m[2]), q(m[3])) for m in uniq], "}",
            """
 local sep = package.config:sub(1, 1)
@@ -109,6 +129,7 @@ if not project then print("Open a project first"); return end
 local pool = project:GetMediaPool()
 local paths = {}
 for _, f in ipairs(FILES) do table.insert(paths, FOOTAGE .. sep .. f) end
+for _, a in ipairs(AUDIO) do table.insert(paths, FOOTAGE .. sep .. a.file) end
 local imported = pool:ImportMedia(paths)
 if not imported or #imported == 0 then print("No clips found in " .. FOOTAGE .. " - set FOOTAGE at the top of this script"); return end
 local byName = {}
@@ -126,7 +147,9 @@ local built = 0
 for i, c in ipairs(CUTS) do
   local item = byName[c.file]
   if item then
-    local added = pool:AppendToTimeline({{mediaPoolItem = item, startFrame = c.a, endFrame = c.b, trackIndex = 1, recordFrame = start + math.floor(c.rec * scale + 0.5)}})
+    local info = {mediaPoolItem = item, startFrame = c.a, endFrame = c.b, trackIndex = 1, recordFrame = start + math.floor(c.rec * scale + 0.5)}
+    if c.pic then info.mediaType = 1 end   -- picture only: this clip's own sound is not in the film
+    local added = pool:AppendToTimeline({info})
     if added and added[1] then built = built + 1 end
     if LUT_DIR ~= "" and c.lut ~= "" and added and added[1] then
       pcall(function() added[1]:SetLUT(1, LUT_DIR .. sep .. c.lut:gsub("/", sep)) end)
@@ -135,8 +158,27 @@ for i, c in ipairs(CUTS) do
     print("Missing clip: " .. c.file)
   end
 end
+local sound = 0
+for _, a in ipairs(AUDIO) do
+  local item = byName[a.file]
+  local ok, err = pcall(function()
+    if not item then error("not in FOOTAGE") end
+    while timeline:GetTrackCount("audio") < a.track do timeline:AddTrack("audio") end
+    local info = {mediaPoolItem = item, mediaType = 2, trackIndex = a.track, recordFrame = start + math.floor(a.rec * scale + 0.5)}
+    if a.b >= 0 then info.startFrame = math.floor(a.a * scale + 0.5); info.endFrame = math.floor(a.b * scale + 0.5) end
+    local added = pool:AppendToTimeline({info})
+    if not (added and added[1]) then error("Resolve did not place it") end
+  end)
+  if ok then sound = sound + 1 else print("Sound not placed: " .. a.file .. " (" .. tostring(err) .. "). Lay it in by hand at its marker.") end
+end
 for _, m in ipairs(MARKS) do timeline:AddMarker(math.floor(m.f * scale + 0.5), m.color, m.name, m.note, 1) end
-print("Built " .. built .. " of " .. #CUTS .. " cuts and " .. #MARKS .. " markers")
+print("Built " .. built .. " of " .. #CUTS .. " cuts, " .. sound .. " of " .. #AUDIO .. " sounds and " .. #MARKS .. " markers")
+-- build check: is every clip on the frame the film has it on?
+local okc, items = pcall(function() return timeline:GetItemListInTrack("video", 1) end)
+local at, right = {}, 0
+if okc and items then for _, it in ipairs(items) do at[it:GetStart()] = true end end
+for _, c in ipairs(CUTS) do if at[start + math.floor(c.rec * scale + 0.5)] then right = right + 1 end end
+print("BUILD CHECK: " .. right .. " of " .. #CUTS .. " clips start on their film frame" .. (right == #CUTS and "" or ". Compare the timeline with the rendered film before trusting it"))
 """ % q(name)]
     try:
         open(sys.argv[2], "w").write("\n".join(lua))

@@ -6,7 +6,7 @@ full edit-list syntax and validates every key), `rules.md` for limits, this file
 
 Contents: 1 Edit list · 2 Recipes · 3 Looks and grade · 4 Delivery and frame rates · 5 Photo films · 6 Sound ·
 7 Warnings · 8 Environment · 9 Recutting an export · 10 Resolve hand-off · 11 Untested · 12 Intake tools and
-their files · 13 Music files
+their files · 13 Music files · 14 Judgement loop and delivery set
 
 ## 1. Edit list
 
@@ -21,14 +21,18 @@ in the working directory, then beside the edit list; a relative `"out"` is writt
 | `out` | required | File to write (`.mp4`, `.mov`, `.m4v`). Scratch folder; `film/` only for approved films. |
 | `format` | `"native"` | `native` = shape and frame rate of the footage holding the most seconds, 1080p-1440p. `wide` = 1920x1080. `reel` = 1080x1920. |
 | `fps`, `size` | from footage | Overrides. `fps` 1-60, a number or `"30000/1001"`; `size` `[w, h]`, even. |
+| `shutter` | `"full"` | `full`: a clip that runs 2x or more averages the source frames each film frame spans (section 15). `sharp`: frames are dropped, as before. Also a clip key. |
+| `letterbox` | none | `2.39` or `{"ratio", "open_at", "open_s": 0.3}`: black bars over the whole film; with `open_at` they slide away at that second. Drawn after grain, before titles. |
 | `deliver` | `["master"]` | Any of `master`, `instagram`, `youtube`; extra files are `name.<preset>.mp4`. |
 | `look` | `"club"` | Default look: `club`, `room`, `street`, `none`. |
 | `looks` | style.json | Per-edit overrides of look keys (section 3). |
 | `pregrade` | `"auto"` | Whole-film answer to "is the source already graded" (section 3). |
 | `lufs` | -14 | Loudness target, one static gain; a limiter only if peaks need it. |
 | `beat` | none | `0.469` or `{"period", "offset"}`: beat grid for a clip's `"punch"`. |
-| `font` | shipped Bebas Neue | Title font file. |
+| `face` | `passion` | Title family for the film: `passion`, `bebas`, `anton`, `archivo`, `opensans` (section 16). |
+| `font` | none | A title font file of your own; used when no `face` is given. |
 | `sfx_dir` | env `JOE_SFX` | Kit folder where the sign-off finds `impact.wav`. |
+| `ambience` | none | `{"src", "in", "out", "gain": 0.25, "at": 0}`: one bed of venue sound under the film (a room recording). High-passed at 120 Hz, faded 0.25 s at both ends, silent in a hole (`music.mute`). |
 | `signoff_clip` | none | Joe's tag file for every sign-off card (see "Gaps and cards"). |
 | `music`, `clips`, `sfx`, `titles`, `captions` | | Below. |
 
@@ -40,12 +44,18 @@ in the working directory, then beside the edit list; a relative `"out"` is writt
 | `start` / `at` | 0 / 0 | Offset into the track / timeline time it starts. `at - start` = drop on the timeline minus drop in the track. |
 | `gain` | 1.0 | |
 | `fade_in` / `fade_out` | 0.02 / 0.6 | Seconds. `fade_out: 0` = hard stop (a loop: ask Joe). The film always ends on a 10 ms fade. |
-| `duck` | 10 | dB the music drops under speech clips (0 = never). |
+| `duck` | 10, deepening to 18 | dB the music drops under speech clips (0 = never). Left out, the duck deepens by itself until the line stands 12 dB over the music in 1-4 kHz; written, it is used as written. Released BY the next protected time (section 6). |
+| `duck_mid` | 0 | dB taken off the music's speech band (300-4000 Hz) under speech, on top of `duck`: the bass keeps going. |
 | `sfx_duck` | true | 2.5 dB dip for about 0.1 s under the attack of a hit; never under a riser, whoosh or tail. |
 | `mute` | none | `[[from, to]]` drop-outs (the hole). 5 ms down-ramp on the start, full level on the end. When the track's own hit starts up to 45 ms before the end, the mute ends just before the hit and the render says so. |
-| `filter_until` | none | Music muffled (low-passed) until this time, opening over 0.15 s. |
+| `filter` | none | The setup filter: `{"until": t, "type": "band", "from_hz": 250, "to_hz": 1500, "db": -4, "open_s"}`. `type` is `band`, `lp` (under `to_hz`) or `hp` (over `from_hz`); `db` holds the setup that much down; over the last `open_s` (one `beat`, else 0.4 s) before `until` the band and the level open, and from `until` the track is untouched. The render prints the drop's jump (section 6). |
+| `filter_until` | none | Shorthand kept as it was: low-passed at `filter_hz` until this time, opening over 0.15 s. |
 | `filter_hz` | 900 | How muffled: cutoff in Hz, 200-4000. Under about 500 a phone speaker plays almost nothing, so the opening is silent on a phone; `sound_qc.py` `opening` measures it. |
 | `tape_stop` | none | `{"at", "dur": 0.6, "resume"}`: slows to a stop, silent, optionally back in at `resume`. |
+| `tape_stop_lp` | false | With `tape_stop`: the top rolls off as the music slows (16 kHz down to 250 Hz). |
+| `throw`, `tail` | false, the hole less 60 ms | Option, Joe's say-so: the last 0.3 s before each hole ring on into it through a reverb for `tail` seconds, gone 60 ms before the drop. Rule 3's hole is silent by default; `sound_qc.py` expects the tail when this is set. |
+| `sfx_level` | true | false = effects play at file level times `gain`, as before 4.3 (section 6). |
+| `licence`, `source`, `credit` | none | Text: what the track may be used for, where it came from, how to credit it. Not rendered; kept with the edit. |
 | `guide` | false | Timing guide only: left out of the file. Speech and effects stay, levelled alone to `lufs`. The result is a picture lock. |
 
 ### Video clip
@@ -59,9 +69,10 @@ in the working directory, then beside the edit list; a relative `"out"` is writt
 | `reverse`, `freeze` | off | Backwards (clip under 6 s); hold the last frame (seconds or `{"dur", "flash"}`). Joe's say-so. |
 | `nat` | 0 | Natural sound 0..1. 0.5 or more = speech (cleaned, music ducks). Not on ramp/reverse; 0.25x-4x speed only. |
 | `a_lead`, `a_tail` | 0 | Sound starts before / runs past the picture. |
-| `duck` | 10 when `nat` >= 0.5 | Music duck under this clip, dB. |
+| `duck` | 10 when `nat` >= 0.5 | Music duck under this clip, dB (see `music.duck`). |
+| `duck_mid` | `music.duck_mid` | Extra dB off the music's 300-4000 Hz under this spoken clip. |
 | `subs_in_picture` | false | The source already shows subtitles for this line: no captions drawn, rule 5 stops asking. |
-| `fit` | `"cover"` | `cover`, `pillar` (inside black), `fisheye`; photos also `blur`. |
+| `fit` | `"cover"` | `cover`, `pillar` (inside black), `fisheye` (square bulge insert), `fisheye-full` (the bulge filling the frame); photos also `blur`. |
 | `focus`, `focus_y` | 0.5 | Crop centre 0..1 when the frame is cropped (9:16, panels). |
 | `look` | film's | Per-clip look. |
 | `face` | none | `[x0, y0, x1, y1]`, 0..1 of the SOURCE frame: the clip is exposed for it. `false` = looked at, nothing to expose for; faces are still found, read and warned about. |
@@ -71,9 +82,11 @@ in the working directory, then beside the edit list; a relative `"out"` is writt
 | `denoise` | by look | `off`, `light`, `strong`, `hero`. |
 | `log`, `input_lut` | none | `"slog3"` or your own LUT file. HLG/PQ convert by themselves. |
 | `fps_mode` | none | `"blend"` (frame-blend another rate: smoother, softer) or `"flow"` (optical-flow slow motion; plain slowed clip only). |
-| `fx` | none | `bw`, `flash`, `strobe`, `shake`, `invert`, `cctv`, or a list. |
+| `fx` | none | `bw`, `flash`, `strobe`, `shake`, `invert`, `cctv`, `camcorder`, `trails`, `rgb`, `weave`, `leak`, or a list (section 15). |
+| `stabilise` | none | `"light"`: a stabiliser pass, kept only when measured jitter falls by a fifth (section 15). |
+| `inset` | none | A second picture on this clip (section 15). |
 | `punch` | none | 0..1 zoom pulse on every beat (needs `beat`), else once at the head. Joe's say-so. |
-| `trans`, `trans_dur` | hard cut, 0.2 | `whip`, `whip-right`, `whip-up`, `whip-down`, `dissolve` INTO this clip. |
+| `trans`, `trans_dur` | hard cut, 0.2 | `whip`, `whip-right`, `whip-up`, `whip-down`, `zoom`, `dissolve` INTO this clip (section 15). |
 | `snap`, `in_min`, `out_max` | | For `snap.py` only (section 2). |
 
 ### Photo clip
@@ -116,12 +129,18 @@ A still (`.jpg .png .webp .tif .bmp`) is a clip on screen for `out - in` seconds
 
 ### sfx, titles, captions
 
-- `sfx`: `[{"src", "at", "gain"}]`, `at` on the final timeline.
-- `titles`: `[{"text", "start", "end", "pos": "left"|"right"|"center"|"sub", "y", "anim", "size", "color", "sub"}]`.
-  `y` 0.04-0.96 (default mid-height; `sub` at 0.80). `anim`: `fade` (default), `pop`, `rise`, and `stagger`,
-  `wipe`, `lowerthird` (need Node + Playwright; else drawn as `rise` with a warning). `color` `"#RRGGBB"`.
-- `captions`: `{"words": {"<clip src>": "<word file>"}, "max_words": 3, "color", "size", "y": 0.84}`. Drawn only
-  on clips of that source with `nat` above 0. Word-file shapes: `captions.py -h`.
+- `sfx`: `[{"src", "at", "gain"}]`, `at` on the final timeline. Under music `gain` is a trim around 0.7 (0.35 to
+  1.4 = 6 dB either way; outside that it is held and warned about), because the level is set from the music
+  (section 6). Optional: `in`, `out` (seconds of the file to play), `fade_in`, `fade_out` (seconds), `pan` (-1
+  left to 1 right, constant power), `reverse` (true = played backwards).
+- `titles`: `[{"text", "start", "end", "pos": "left"|"right"|"center"|"sub", "y", "anim", "size", "color", "sub",
+  "face", "exit"}]`. `y` 0.04-0.96 (default mid-height; `sub` at 0.80). `anim`: `fade` (default), `pop`, `rise`,
+  and the animated `stagger`, `wipe`, `lowerthird`, `track`, `blur`, `outline` (need Node + Playwright; else drawn
+  as `rise` with a warning). `exit`: true = an animated title leaves by its own move played backwards (default:
+  it fades). `face`: this title's family. `color` `"#RRGGBB"`.
+- `captions`: `{"words": {"<clip src>": "<word file>"}, "style": "joe"|"kinetic", "fix": {"heard": "meant"},
+  "max_chars": 38, "max_words": 3, "color", "size", "y"}`. Drawn only on clips of that source with `nat` above 0
+  (the words in the clip's `a_lead` / `a_tail` too). Section 16. Word-file shapes: `captions.py -h`.
 
 ## 2. Recipes
 
@@ -153,8 +172,8 @@ A still (`.jpg .png .webp .tif .bmp`) is a clip on screen for `out - in` seconds
 
 One grade, applied by the renderer. Chain per clip: BT.709 → denoise → black point (darkest 0.5% pulled toward
 8/255, never raised) → face lift (mid-tones, black pinned, hue kept) → local face lift → LUT at `strength` →
-halation → black trim and a soft ceiling at 245 → saturation → sharpen → grain → vignette (not on split or grid
-cells). `"look": "none"` skips all of it.
+halation → black trim and a soft ceiling at 245 → saturation → sharpen → vignette (not on split or grid
+cells). Grain goes on once, over the joined film (section 15). `"look": "none"` skips all of it.
 
 The local face lift is an exposure gain of at most 1.6 (`grade.spot`) through a feathered oval, less where the
 ring round the face would rise more than 8 levels (`grade.halo_max`): a face at 27 ends near 44 and is warned
@@ -215,6 +234,7 @@ shoot follow `looks_provisional` in `style.json` (about 10 clips per scene type,
 | `master` | Site and archive, default | crf 17, cap 60M, no B-frames, AAC 256k |
 | `instagram` | Upload file | crf 18, cap 10M, short side capped at 1080 (16:9 stays 1920x1080), level 4.2, AAC 256k |
 | `youtube` | Upload file | crf 16, cap 16M (24M above 30 fps), AAC 384k |
+| `site` | The file the site page plays | crf 22, cap 6M, short side capped at 1080, AAC 192k (section 14) |
 
 Every preset: x264 `slow`, a keyframe on the first frame of each shot (`key_on_cuts`), no B-frames, and
 `ipratio=1.0` only when grain on the film's flat areas measures 1.5 code levels or more (`x264_grain`,
@@ -285,8 +305,36 @@ sound that leads into a hole (a swell) ends on the hole's start, not on the hit.
 ## 6. Sound
 
 - **Effects kit** (`sfx.sh <dir>`): whoosh, whoosh_rev, impact, subdrop, riser (3.0 s), swell (1.5 s), shutter,
-  tick; all peak-normalised to -3 dBFS. `riser.wav` at hit minus 3.0 s, `swell.wav` at hit minus 1.5 s;
-  `impact.wav` or `subdrop.wav` on the drop; `whoosh.wav` under a whip. Prefer a real pack if Joe gives one.
+  tick; true peak at -3 dBFS, the same files on every run. `riser.wav` at hit minus 3.0 s, `swell.wav` at hit
+  minus 1.5 s; `impact.wav` or `subdrop.wav` on the drop; `whoosh.wav` under a whip. The impact is built for a
+  phone (sub at half, 160 Hz knock, 300-2200 Hz punch, 2.2-9 kHz crack: 7 dB of its first 0.15 s is above
+  400 Hz, the first kit had 16); the sub drop carries 120-400 Hz harmonics. Rebuild a kit made before this.
+  Prefer a real pack if Joe gives one.
+- **Effect levels** are set from the music, not from `gain`: a hit (half its peak inside 0.15 s) sits 5.5 dB over
+  the track above 400 Hz in its first 0.15 s, a riser, swell or whoosh 3 dB under it in its loudest half
+  second; never more than 6 dB over a bed that is held back (filtered, ducked); no more sub than the track's
+  loudest second; nothing under 35 Hz. The render lists each (`effects set from the music above 400 Hz: ...`).
+  Numbers in style.json `sound` (`sfx_hit_db`, `sfx_rise_db`). With no music, `gain` is a plain multiplier.
+  A short hit (a shutter, a tick: 90% of its energy inside 80 ms) is measured over that length of its own, 20 ms
+  at least, and its peak is held to -4 dBFS (`sfx_short_peak_db`); the list says `short hit, over its own N ms`.
+  Measured under a loud groove: shutter and tick peaks 0.94 of full scale before, 0.63 now.
+- **Speech** (`nat` 0.5 or more): each clip is brought to one working level, cleaned (style.json
+  `speech_chain`, compressor 8 dB under the line), and placed 3 LU under the music's loudness, whatever level it
+  was recorded at; `nat` then trims (1 = as levelled). In a film that is mostly talk the talk is the body and
+  lands at `lufs`. The render prints `speech: clip N +x dB, +y dB over music` and, for a line in the first 3 s,
+  `hook z LU under the body`. A lift over 15 dB is warned about (noise comes up); 26 dB is the limit.
+- **The duck** comes down over 0.25 s before a line and is back at full level BY the nearest protected time
+  after it: the music's start, the end of a hole, the end of the setup filter, or the first frame of a clip
+  without speech that follows the line (80 ms are enough). No duck where no music plays.
+- **The drop's jump**: the render prints `drop at T s: +x dB above 500 Hz, +y dB full range` for the end of each
+  hole (or of the setup filter when there is no hole) and warns under 6 dB above 500 Hz (`sound.drop_jump_db`;
+  `sound_qc.py` uses the same figure). When a spoken clip fills the 2.5 s before the drop the jump is measured
+  on the music and effects alone (`music and effects alone: clips[N] speaks in the setup`): the levelled line is
+  louder above 500 Hz than any drop, and it stops there anyway. A band filter alone
+  hardly moves it when the track's own mids carry the setup (AFTRS: 2.3 dB unfiltered, 3.6 with the band, 7.2
+  with the band 4 dB down, which is the default of `"filter"`).
+- **Venue sound** (`nat` under 0.5): clips that follow each other cross over 60 ms at equal power, are pulled
+  within 9 dB of each other (the render says which), and lose everything under 120 Hz.
 - **What the renderer does by itself:** takes a constant offset out of the music (and says so), ends a mute
   just before the track's own hit, fades the first 30 ms and last 10 ms, limits only when the encoded peak
   would pass -1 dBTP.
@@ -299,8 +347,10 @@ sound that leads into a hole (a swell) ends on the hole's start, not on the hit.
   film's sound against the rebuilt mix second by second, so a splice or a slip of over 12 ms shows), `hole`
   (really silent; a note chopped in the 80 ms before it; where the hit lands), `gaps` (silences of 80 ms or
   more not in the edit list), `drop` (2 s after against 2 s before, full
-  range and above 500 Hz: under 4 dB in both = WARN, bass only = NOTE), `effects` (each against the music:
-  over -6 dB heard, under -15 dB masked: a NOTE, since the effect is then not heard on a phone), `speech` (voice against music at 300-3400 Hz: 10 dB clear, under
+  range and above 500 Hz: under 6 dB above 500 Hz = WARN, which the gate counts, whether nothing jumps or only
+  the bass; with `--edl` and a spoken line in the setup, measured on the music and effects), `effects` (each against the music:
+  over -6 dB heard, under -15 dB masked: a NOTE, since the effect is then not heard on a phone; a hit is judged
+  over its first 0.15 s, and the line says what the effect adds above 400 Hz), `speech` (voice against music at 300-3400 Hz: 10 dB clear, under
   6 dB WARN), `ending` (cut dead = WARN unless `fade_out: 0`). `--sections` gives the drop; `--drop T` sets it.
 - **Tell Joe once:** his exports are louder than platforms play them (-8.7 to -12.8 LUFS) and three of four
   peak above 0 dBTP, which can distort on Instagram.
@@ -335,11 +385,27 @@ in the render summary). Fix, or say in the report why it stays.
 | `kinetic titles need` / `title "...": the animated ... could not be made` | No browser for the animated title (or it hung): drawn plain. | Install Node + Playwright, or accept. |
 | `title "...": the picture under it is bright` | | Move with `"y"`. |
 | `nat:` / `captions:` | Sound or captions that will not be made, and why. | Fix the clip. |
+| `captions: N word(s) the transcript was unsure of` | Words under 0.6 confidence will be burned in as transcribed; each is marked `*` in the caption list. | Listen; `"fix"`. |
+| `captions: "fix" has "..."` | That key matches no word. | Correct the key. |
+| `captions: "<word>" starts at T s, inside clips[N], but most of it is said after the clip's out` | The word is not captioned. | Move the clip's `out` past the word, or cut before it. |
+| `captions: N caption(s) stay up under 0.5 s` | Quick one-word sentences in the kinetic style, or a caption the next one cuts short. | `"style": "joe"` joins them; or leave them. |
+| `drop at T s: under the spoken line (clips[N]) the music and effects rise only` | With the voice left out the music itself does not jump. | `"db": -6` in `"filter"`, or another passage. |
+| `text: ... not in <face>; drawn in <family>` | The face lacks those characters; another font draws them. | Accept, or pick a face that has them. |
+| `text: dropped ...` | No font on the machine has the character. | Change the text. |
+| `text: A and B are on screen together ... and overlap` | Two text blocks share pixels at the same time. | Move one (`"y"`), or change its times. |
+| `reel: ... moved` | Text sat where the app draws over a reel. | Nothing; or set `"y"` inside the safe area. |
 | `end card at T s ...` | How the sign-off arrives and why. | `signoff_in` to override. |
 | `end card: ... its last N s are cut off` / `"signoff_clip" is set on the film but no clip is a sign-off card` | The tag is longer than its card / never shown. | Lengthen the black; add `"signoff"`. |
 | `"subject" changes nothing here` | The photo is held whole. | Nothing, or give it a move. |
 | `sign-off has no impact sound` | No kit found. | Set `sfx_dir`. |
 | `hole a-b s: the music's hit starts N ms before` | The mute was ended early to keep the hit whole. | Nothing; or move the hole. |
+| `drop at T s: the sound above 500 Hz rises only` | The drop does not jump on a phone (under 6 dB). | `"filter": {"until": T}`; if already filtered, `"db": -6` or a quieter setup passage. |
+| `speech: clips[N] is recorded low` / `very low` | The line needed over 15 dB (or over the 26 dB limit) of lift. | Listen for noise; another take; `nat` up to 4 if clean. |
+| `speech: clips[N] stands only N dB over the music` | Under 12 dB in 1-4 kHz even with the duck. | A deeper `duck`, `duck_mid`, or move the line. |
+| `speech: the opening line ... plays N LU under the body` | The hook is over 6 LU quieter than the film. | Raise its `nat`; lower the music's `gain`. |
+| `loudness: the film lands at` | Five limiter passes could not reach `lufs` within 0.3 LU; the line names the second holding the peak. | Lower what sounds there, or `lufs`. |
+| `sfx[N]: gain ... is outside` | Under music `gain` only trims 6 dB either way around 0.7. | Use 0.35-1.4, or `"sfx_level": false`. |
+| `music.throw:` / `music.tail` / `music.tape_stop_lp` / `music.filter:` / `ambience:` | An option with nothing to act on, or a bed that ends early. | Fix the key it names. |
 | `a constant offset of N% ... taken out` | The track carried an offset. | Nothing. |
 | `encode: grain ... measures N` | The grain option set was used (printed only then; no line = the plain options). | Nothing. |
 | `LUT not found` | `JOE_LUTS` unset or wrong; a full render stops. | `luts_fetch.sh`. `--no-luts` is never delivered. |
@@ -382,7 +448,8 @@ with `probe.sh <film> <dir> --dense 10 --from S --to S`. Expect `flat picture`, 
 reduced share and faces near black (`BLACK EASED`, "under 40"): say so to Joe. Look for burned-in text on the
 dense sheets: trim around it, never put a second title over it, and bound snapped cuts with `in_min`/`out_max`.
 If the track already holds the speech, keep `"nat": 0` on those clips (no captions, no ducking) and do not put
-`filter_until` across the line; rule 2's setup check then only WARNs. If the spoken clip already has subtitles
+`filter_until` across the line (a `"filter"` band of 250-1500 Hz keeps a voice telephone-thin, not gone: nobody
+has heard whether a given line survives it, so say so); rule 2's setup check then only WARNs. If the spoken clip already has subtitles
 in the picture, set `"subs_in_picture": true` (with `"nat": 1` when the film has no other music under it).
 Nothing detects burned-in subtitles: look. A burned-in title counts for rule 5 though no check sees it.
 
@@ -392,6 +459,12 @@ Joe's free DaVinci Resolve cannot be driven from outside. `to_resolve_lua.py <ed
 script he runs from Workspace > Scripts: it rebuilds the cut with LUTs, and markers for titles, sound effects,
 splits, grids and retimes. `to_resolve.py <edl.json> <out.edl>` writes a plain CMX3600 EDL as a fallback. He
 sets the project frame rate first. Neither is confirmed in his Resolve: ask how it went.
+
+The script lays a clip whose own sound is not in the film (`nat` 0) as picture only, puts the music on audio
+track 1 and each effect on audio track 2 when those files are in his FOOTAGE folder too (each attempt is
+guarded: one that fails is printed and stays a marker), and ends with `BUILD CHECK: n of m clips start on
+their film frame`. The EDL writes a speed as `M2 ... 025.0`, gives a freeze its own event number, and stops
+on a source with drop-frame timecode (use the script there: it counts frames).
 
 ## 11. Untested on real material
 
@@ -471,3 +544,253 @@ on the sheet; `levels` reads a listed box that the detector never confirms where
 - **`guide.py --bpm B --drop T [--len 40] [--half-time] --out dir`** writes `guide.wav` (a metronome with a
   drop: `"guide": true`, never delivered), computed `sections.json` and `beats.json`, and `sync.txt`.
   `beats.py` reads a fast guide back at half its tempo (174 as 87, `alt_bpm` lists 174).
+
+## 14. Judgement loop and delivery set
+
+**`draft.py <sections.json> <beats.json> <selects.json | photos.json> --track T --out edl.json [--len 28]
+[--fps F] [--look room] [--sfx-dir DIR]`** writes a first edit list on the song's grid, with `brief.json` and
+`log.json` beside it.
+
+- The drop is `drop_details[0]` of the sections file. Slots are whole beats only when `sections.py` and
+  `beats.py` agree on one tempo (`confidence` 0.45 or more, not `ambiguous`, no `tempo_change`); otherwise
+  they are seconds from the section bands and the brief says so.
+- Setup: whole bars, 3-8 s, ending in a hole of about a quarter second with the same span in `music.mute`, and
+  `filter_until` at the drop (the older low-pass; change it to `"filter": {"until": T}` if the drop warning asks). Drop image two beats, a burst of quarter-beat shots (`frames` =
+  beat / 4 x fps), then two, one-and-a-half and one beat shots with a cut on every section start, one quiet
+  2-6 s shot, the body ending on a bar line, a 2 s sign-off card, an impact on the drop when `--sfx-dir` has
+  one.
+- Picks go to the scarce roles first (quiet shot, drop image, hook), then by rank in running order; the burst
+  takes what is left. A slot no take can fill is split in two. A photo loses rank when a pick up to two slots
+  away shows the same person, and more when it is within two frames of it in shooting order or in its `series`
+  (near-identical frames): it is then used only if nothing else fits.
+- Sources named in the selects file that cannot be found stop it (exit 2, the first one named): run it where
+  `selects.py` ran, or give absolute paths.
+- `brief.json` names, per drop, a `ramp_candidate` (a steady 50/60 fps moment with a paste-ready clip) and a
+  `whip_pair` (two `whips` of the selects file moving the same way). It places neither: "none" means do not
+  fake one.
+- Every `why` starts `DRAFT:`. It is arithmetic and a ranking, not a choice: nobody has looked at a film made
+  this way. Swap shots, rewrite every why, then gate.
+
+**`sheet.py <edl> <film> <outdir> [--levels levels.json | --no-levels] [--tile 480] [--rows 5]`** writes
+`cut-NN.jpg` pages and `sheet.json` (each row's tile `frames` included). One row per shot: first, middle and
+last frame (beside a transition the first or last tile is taken just inside it); a burst is one row of
+small tiles; a black is a thin strip. The label gives the clip index, times, source, look, `p1` / `p99`,
+`face N` (the darkest face the edit names) and `others N` (faces the detector found), and flags
+`FACE UNDER 50`, `FACE UNDER 40`, `OTHER FACE UNDER 40`, `MILKY`, `CLIPPED`. Face boxes are drawn on the
+middle frame: green at 50 or more, amber under 50, red under 40. Needs Pillow.
+
+**`gate.py <edl> --sections s.json [--beats b.json] [--selects f] [--out DIR] [--film FILM] [--final]
+[--weak TEXT]... [--label NAME]`** runs eight steps and writes `DIR/gate.json` with each step's own output
+beside it (`check.txt`, `rules.json`, `cuts.txt`, `qc.json`, `sound.txt`, `levels.json`, `sheet/`).
+
+| Verdict | Means | Exit |
+|---|---|---|
+| `BLOCKED` | something in the blocking list: fix it, gate again | 1 |
+| `REVISE` | nothing blocks: read every sheet page, write three weaknesses (`--weak`), revise, gate again | 0 |
+| `STOP` | nothing blocks and the round changed no clip, or round 3 is done: show Joe, then gate one alternative | 0 |
+| `STOP-BLOCKED` | round 3 and something still blocks: show Joe and say what | 1 |
+
+Blocking kinds in `gate.json`: `check`, `rule`, `repeat`, `draft-why`, `render`, `unseen-cut`, `qc`, `sound`,
+`face`, `milky`, `clipped`, `edges`, `levels`, `sheet`. Everything else is listed under `warnings`.
+
+- **Levels block on the numbers**, whatever the look (`"look": "none"`, B&W and `cctv` clips included for
+  faces): a named face under 50; a face the detector found under 40 when it is at least half the size of the
+  biggest named face (a co-subject; `"faces": false` on the clip says they are not subjects); darkest 1% over 20
+  (`milky`) and brightest 1% over 250 (`clipped`), these two not on `bw`, `cctv` or `camcorder` clips.
+- **`unseen-cut`** blocks on "NO change in the picture", and on any unseen cut whose two sides are one take
+  (same source, the second starting where the first ends, same speed, look and framing keys, no `trans`): the
+  small change two consecutive frames of moving footage show is not a cut.
+- **Rounds.** `gate.json` has `run` (every call), `round`, `counted` and `not_counted_because`. A run is a
+  round only when a film was judged: not when `--check` or the render failed, and not while a `DRAFT:` why
+  blocks. The draft and `--final` count their own three. `STOP-BLOCKED` needs three counted rounds, so a typo
+  never ends the loop and "Show Joe" is never printed without a film.
+- An edit list gated clean and not changed since answers `STOP` without rendering. `--film` gates a file
+  already rendered; `--final` gates the master at delivery limits. Levels lines the draft render printed are
+  not listed a second time beside those of `--levels`.
+
+**`rules_check.py`**: a `zoom` transition counts as the film's one whip (`3.whip`); `fisheye-full`,
+`camcorder` (with lo-fi), a film-wide `letterbox` and the fx `trails`, `rgb`, `weave`, `leak` each count as a
+texture device (`6.texture`, cap 1); the setup is read from `music.filter.until` as well as `filter_until`;
+`0.series` WARNs when two photos up to two slots apart are near-identical (one `series` of the selects file, or
+within two frames in shooting order with a person in common).
+
+**`qc.py --edl <edl>`** adds `freeze`: a picture standing still for 0.2 s or more inside a moving video shot
+(photos, freezes, blacks and the end card are left out; read blind, a photo film gives a hit on every photo).
+`flicker` is always measured: the worst second for whole-picture light/dark alternations, WARN over 3. The
+mono fold-down is measured by `sound_qc.py` (`mono`), not here.
+
+**`review.py --beats b.json`** draws beat ticks and bar-one marks on the ruler, adds a Click button (off
+until pressed; key C) and one question under the viewer. Each answer writes a line into Notes:
+
+| Joe's answer | Line written | Do |
+|---|---|---|
+| Yes, both | tempo confirmed by ear | nothing |
+| Between the beats | `beats.py <track> --shift-half` | rerun beats, re-snap |
+| Wrong speed | `beats.py <track> --bpm-hint N` | ask which way, rerun with the hint |
+| Drop is at the playhead | `sections.py <track> --drop T` (track time) | rerun sections, move the drop image |
+
+`--prev <old edl>` adds a Changes tab (clips new, removed, swapped or changed, each a button that jumps
+there). Notes is a plain text box; "Note" starts a line `clips[14] 00:00:16:04 `. Copy and keeping the text
+between visits are extras a panel may block.
+
+**`deliver.py <edl> <film> <outdir> [--sections s.json] [--name slug] [--title T] [--date D] [--note N]
+[--role R] [--year Y] [--poster-at T] [--preview-at T]`** writes `<slug>.mp4` (the `site` preset: copied from
+`<name>.site.mp4` when the render made one with `"deliver": ["master", "site"]`, else encoded from the film
+given), `<slug>-preview.mp4` (6 s from the drop, 960 px long side), `<slug>.jpg` (poster), `<slug>-cover-3x4.jpg`
+(the poster frame as a profile grid crops it: look at it) and `<slug>.post.txt`, then prints the line for the
+site's film list and where each file goes, with `on the site now: <file> EXISTS (would be replaced)` or `is new`
+for each. It never writes into the site. `--site DIR` names the site's folder (default: the repository the
+skill sits in). When `film/<slug>.mp4`, its preview or `web/film/<slug>.jpg` is already there, the set is written
+as `<slug>-recut` (then `-recut-2` ...) with a `WARN`; with `--name` the name is kept and the WARN says it
+REPLACES a published film. Measured on a 25 s 1080p50 film:
+master 26 MB, site file 14 MB (4.5 Mbit/s). A site file over 50 MB is a WARN, over 100 MB an error.
+
+**Jobs.** Keep a job's edit list, sections, beats and reports outside the repository (the working folder, or a
+folder Joe names): the repository is a public site, and edit lists written by `draft.py` and the gate carry
+absolute folder paths. Nothing in the skill strips them.
+
+**Not seen or heard:** a draft-built film in motion, the Click against a real track by ear, the review page
+on Joe's phone, the delivery set on the site, either Resolve hand-off in Resolve.
+
+## 15. Motion and look
+
+Nothing here was watched in motion; every claim is a measurement on frames or a strip of stills that was read.
+
+**Shutter.** A clip that runs at 2x or more of the film's rate (the fast part of a ramp, `speed` 2 and up, 50 fps
+footage in a 25 fps film) is rendered at k times the film rate and each film frame is the average of the k source
+frames it spans (k up to 8). Where the whole picture pans, each frame is also smeared along the measured pan to
+close the gaps between the copies. When footage and film share a rate, frames at 1x are bit-identical to
+`"shutter": "sharp"`. **A 25 fps film cut from 50 fps footage is the exception, and a default change:** every
+normal-speed shot is then the average of two source frames (measured 8% softer than dropping frames, with a double
+edge on a moving hand); `--check` says so per clip (`shutter: clips[N] ... is 50 fps footage in a 25 fps film`),
+and `"shutter": "sharp"` on the film gives the old sharp frames. Neither finished film is affected (both run at
+their footage's rate). Not applied when the
+source cuts or flashes inside the span (two shots would mix; `--check` says so) unless the clip says `"shutter":
+"full"`. Limit: something small crossing a still frame at 4x shows as 4 copies, not a streak.
+
+**Transitions.** `whip*`: both shots travel together on an eased path, 12 sub-frames a frame, so blur follows speed:
+none at the ends, widest in the middle, with a 2.5% swell. `zoom`: the old shot grows 4x and the new one arrives from
+a quarter size, its edge pixels drawn outwards as streaks for the 2-3 frames it is smaller than the frame. `dissolve`: a plain mix. All run over `trans_dur` centred on the cut and read source
+past the outgoing clip's `out` and before the incoming clip's `in`; `--check` prints those seconds
+(`transition: ... handles`). If the source cuts or flashes inside a handle, the clip's own first or last frame is
+held instead and a warning says so. A ramp on the incoming clip is still refused. One whip or zoom a film.
+
+**Flash and strobe.** The flash is gain about the graded black plus bloom from the lights, decaying over 0.12 s: the
+darkest 1% stays within 10 levels, lights clip to white. `freeze: {"flash": true}` uses the same. The strobe is 2
+pulses at about 6 a second, set in seconds, so 25, 50 and 59.94 fps films get the same count.
+
+**Grain.** The look's `grain` is put on once, over the joined film, as a plate of luma noise made at two thirds
+of the frame, blurred and scaled up (`grade.grain_plate` in style.json: `scale`, `blur`, `preset_gain`). Grain 4
+puts in 1.35 code levels, what the old per-pixel noise did; per clip it follows the clip's look and its `pregrade`
+share; none on gaps and cards. The render prints `<preset>: grain: X code levels went on, Y% of it is in the encoded
+film` and `Mean brightness +x levels against the picture without grain`: grain cannot go under black, so a dark
+film can lift a little (measured on the two finished films: -0.10 and -0.02 levels, nothing to see). Measured on 1 s of 1080p50 club footage through the master encode: per-pixel noise 6% left, this plate 40%
+(17 Mbit/s against 8.5). Under grain 1.5 little survives any of it (12%). Lossless parts carry no grain.
+
+**Inset.** `"inset": {"src": "b.mp4", "in": 3.0}` puts a second clip at 38% size, bottom right, white border, landing
+with a small pop. Keys: `src` (`"self"` = this clip whole over a blurred, darkened copy of itself, 62%), `in`,
+`speed`, `scale` 0.15-0.8, `at` `[x, y]` centre 0-1, `border` px at 1080, `color`, `pop`, `look`, `focus`, `focus_y`,
+`fit`. Video clips only, not with `trans`. The inset is silent.
+
+**fx.** `camcorder`: soft picture over the whole frame, lifted blacks, no text (it does not change the shape: add `"fit": "pillar"` for a 4:3 picture between black sides; it counts as a lo-fi insert in rule 6). `cctv` no longer draws a clock (it was invented).
+`trails` (light streaks behind movement), `rgb` (colour fringes), `weave` (interlace tear), `leak` (a warm light
+drifting in from the left): off unless asked, one texture device a film.
+
+**`"focus": "track"`.** A cover crop follows the clip's face (its `face` box through the detector), smoothed over
+0.8 s. Without it, a clip whose face travels more than 35% of the frame's width in a narrow crop gets the warning
+`focus: clips[N] ... the face travels`.
+
+**`"stabilise": "light"`.** vidstab with small limits over the frames the clip reads. Jitter (the change in the
+picture's shift from frame to frame) is measured before and after; the pass is kept when it falls by a fifth
+(`note: stabilise: ... jitter a px a frame before, b after`), otherwise the clip is left alone with a warning. Under
+strobe light or where nothing can be measured it is refused. Not on photos or reversed clips.
+
+**Cadence.** A 50 or 60 fps film with half-speed shots gets `note: cadence:` at `--check` with both choices: keep the
+rate (slowed shots show each frame twice), or `"fps": 25` (slow motion smooth, 1x shots averaged from two frames).
+
+| Message | Meaning | Do |
+|---|---|---|
+| `transition: clips[N] ...: the whip would show ...` | A handle would cross a cut or flash in the source. | Nothing (the frame is held), or move the cut. |
+| `stabilise: ... left as shot` | The pass did not help or could not be measured. | Drop the key. |
+| `letterbox: the film is ... already as wide` | The bars would have no height. | Drop the key. |
+| `letterbox: the film is ..., taller than wide` | A reel: 2.39:1 bars would leave a strip a quarter of the frame. No bars are drawn. | Take `letterbox` out of the reel. |
+| `inset: the inset at [...] runs under the letterbox bar` | An `at` you wrote puts its border under a bar. | Move `at`, or leave it out (the default place stays between the bars). |
+| `inset: at scale ... taller than the picture between the letterbox bars` | It cannot fit. | Lower `scale`. |
+| `clips[N]: "trans": ... follows a black gap or card` | A transition needs a picture on both sides; it is a hard cut. | Drop `trans`, or move the gap. |
+| `encode: <preset>: frame sizes cycle every N frames` | The encoded grain may pulse. | Look at the file; lower `grain`. |
+
+## 16. Type
+
+Nothing here was watched in motion. Sizes and positions were measured on frames of his films and of test
+renders; `film/` holds four exports with his own type burned in.
+
+**What his films measure (1920x1080).**
+
+| | Title ("AFTRS", "28/11") | Subtitles (bus-station film) |
+|---|---|---|
+| Face | heavy condensed sans, capitals | humanist semibold, sentence case, full stops kept |
+| Size | capital height 72-74 px (height / 14.7) | letters 45 px ascender to baseline (letter size 61 px, height / 17.6) |
+| Width | "AFTRS" 3.40 capital heights; stem 0.28 of the capital height | 33 characters = 940 px on the longest line seen |
+| Place | 2.5% from the left / right edge, mid-height | centred, block centre at 0.80-0.81 of the height, lines 79 px apart |
+| Colour | orange (250, 176, 78); black over a white wall | white, soft dark shadow, no outline, no coloured word |
+
+The AFTRS film also has small orange condensed captions in capitals at 0.94 of the height; that second style is
+not built (use `"style": "kinetic"` with `"size"` and `"y"`, or `sub` titles).
+
+**Faces.** His fonts are not known. These are open-licence look-alikes, chosen by measuring (fonts/NOTICE.txt):
+
+| `face` | Family | "AFTRS" width / capital height | Stem of "I" / capital height |
+|---|---|---|---|
+| `passion` (default) | Passion One | 3.41 (his 3.40) | 0.27 (his 0.28) |
+| `bebas` | Bebas Neue (the default before) | 2.62 | 0.16 |
+| `anton` | Anton | 2.51 | 0.20 |
+| `archivo` | Archivo Black | 5.17 | 0.32 |
+| `opensans` | Open Sans ExtraBold (near the "BACK OUTSIDE II" card) | 4.25 | 0.27 |
+
+A title takes its own `face`, else the film's `face`, else the film's `font` file, else `passion`. The default
+changed from Bebas Neue: a title or sign-off text in an older edit list is now drawn heavier and about a third
+wider; `"face": "bebas"` gives the old look. Drawn titles keep their dark edge and drop shadow (his have none;
+he turns the title black over a light wall instead).
+
+**Captions, `"style": "joe"` (default).** A sentence at a time, as transcribed (sentence case), white, in Open
+Sans SemiBold at letter size = the frame's short side / 17.6, centred at `y` 0.80 (0.70 upright), lines 1.29
+letter sizes apart. One line up to `max_chars` (38), else two balanced lines; a sentence too long for two lines
+is cut into near-equal captions; a short sentence that follows within 0.3 s becomes the second line ("But all
+of us have work tomorrow." over "That's crazy"). A trailing comma is dropped, a full stop kept. A line wider than
+86% of the frame wraps, and is shrunk only if it still does not fit. `color` recolours the text; `size` scales it.
+Side by side with his on the same frame: lines 45 px tall and 942 px wide against his 45 and 940, 80 px apart
+against 79.
+
+**`"style": "kinetic"`** is the look before: up to `max_words` (3) words in capitals in Bebas Neue (or the
+film's `font`), the spoken word in `color`. A trailing `. , ;` is dropped; a phrase too wide is set on two lines
+before it is shrunk.
+
+**Both styles.** No caption is one word long unless the sentence is. Each stays up at least 0.5 s unless the
+next one starts sooner: `joe` joins short sentences that follow at once, `kinetic` does not, so quick one-word
+sentences can be up for 0.3 s there. `warning: captions: N caption(s) stay up under 0.5 s` names the first. Words
+in a clip's `a_lead` / `a_tail` are captioned when they are heard; a word that starts inside the clip but is mostly
+said after its out is left out, with `warning: captions: "<word>" starts at ... is not captioned`.
+
+**Read before burning.** `--check` (and the render) lists every caption: `note: captions: 12.40- 14.10 s "But
+all of us have work *tomorrow. / That's crazy"  unsure: tomorrow. 0.41`. `*` marks a word the transcript gave
+under 0.6 confidence (hand-typed files carry none). Put a word right with `"fix": {"tomorow": "tomorrow"}`: the
+key is the word as transcribed, any case, punctuation ignored; several words replace a run; `""` removes the
+word. The list is what is burned in.
+
+**Characters a face lacks.** Kept when any font can draw them: the shipped fallback (Open Sans SemiBold: Latin,
+Cyrillic, Greek), then an installed font found through fontconfig (colour emoji fonts are left out). A plain
+title sets that whole line in the other font; an animated title and captions only those letters. The warning
+names the family. A character no font has is dropped with a warning; if that would remove a whole word, `--check`
+stops with an error (`no font here can draw ...`).
+
+**Animated titles.** `track` (letters come together from wide spacing), `blur` (comes into focus), `outline`
+(drawn as an outline, then filled): one move of about half a second each, like `stagger`, `wipe`, `lowerthird`.
+Rule 5 still allows one title.
+
+**Overlap and the reel safe area.** Two text blocks on screen together whose boxes intersect are warned about
+(a left and a right title, and two captions, are never compared with each other). For `"format": "reel"` only,
+titles and captions are kept inside style.json `delivery.reel.safe` (top 12%, bottom 20%, sides 6% of the frame:
+from published guides, not checked on a phone) and the render says what it moved.
+
+**Not done or not proven:** his real fonts; his second (orange capitals) caption style; a per-word font
+fallback in plain titles; the safe area on a phone; how any of it reads in motion.

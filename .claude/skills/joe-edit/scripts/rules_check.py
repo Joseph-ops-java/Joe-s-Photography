@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""rules_check.py <edl.json> [--sections sections.json] [--json]
+"""rules_check.py <edl.json> [--sections sections.json] [--beats beats.json] [--selects selects.json] [--json]
 
 Test an edit list against the editing rules in ../rules.md and say, rule by rule, PASS, WARN or FAIL with the
 numbers, the offending clip indexes and their timeline times.
@@ -7,8 +7,19 @@ numbers, the offending clip indexes and their timeline times.
   --sections FILE  output of scripts/sections.py for the music track. Turns on the checks that need the song:
                    shot length per section, a cut on every section start and on every drop, where the effects
                    and the burst sit. Track times are moved to the timeline by music.at - music.start.
-                   Without it the drop is taken from music.filter_until if set, else those checks say WARN.
+                   Without it the drop is taken from music.filter.until (or the older music.filter_until) if set,
+                   else those checks say WARN.
+  --beats FILE     output of scripts/beats.py: its bar lines ("downbeats") are used for the check that the film
+                   ends on a bar line (1.end-bar). Without it the bars are counted from sections.json's beats.
+  --selects FILE   selects.json or photos.json from scripts/selects.py: adds 0.selects, the share of screen time
+                   that comes from its 20 top-ranked moments (a number to read, never a FAIL: the ranking is
+                   unvalidated).
   --json           print one JSON object instead of text
+
+Rule 0 is the edit itself, whatever the song: a shot used twice (FAIL unless its "why" starts "callback:"), a
+"why" too short to be a reason, a length outside the social cut (unless the edit list says "_cut": "long"), a
+first shot with no face box that is not marked "hook:", and any "why" still starting "DRAFT:" (draft.py's
+placeholder: the shot has not been chosen by anyone yet).
 
 Exit code: 0 = no FAIL (WARNs allowed), 1 = at least one FAIL, 2 = the input could not be read.
 
@@ -30,6 +41,15 @@ from fractions import Fraction
 # wins and this table is the bug. Lines marked "ours" are choices this checker needed that rules.md does not state.
 # ---------------------------------------------------------------------------------------------------------------
 LIMITS = {
+    # rule 0: the edit itself (SKILL.md "Edit rules")
+    "repeat_overlap": 0.5,            # two uses of one source overlapping over half the shorter one = the same shot
+    "why_words_min": 3,
+    "social_len": (20.0, 35.0),       # whole film; "_cut": "long" (the site cut) switches the check off
+    "selects_top": 20,
+    # photosensitivity: light/dark alternations a second across black inserts, strobe, flash and invert
+    "flicker_max": 3,
+    "strobe_fx_period": 0.16,         # render.py's fx strobe when the edit list sets no beat
+    "end_bar_frames": 2,              # the picture ends within 2 frames of a bar line unless the music fades out
     # rule 1: cut to the song's sections (seconds per shot)
     "bands": {"intro": (1.5, 3.0), "build": (1.0, 2.0), "groove": (0.5, 1.5), "breakdown": (2.0, 6.0),
               "outro": (1.5, 4.0)},
@@ -100,6 +120,17 @@ LIMITS = {
     "slow_len": (1.5, 4.0),
     "slow_min_fps_hfr_timeline": 24,  # on a 50/60 fps timeline 24 source frames a second pass if Joe accepts it
 }
+TEXTURE_FX = ("trails", "rgb", "weave", "leak")             # "camcorder" and "cctv" are lo-fi inserts
+
+
+def filter_until(m):
+    """Where the music's setup filter ends: "filter": {"until": t}, or the older "filter_until": t."""
+    f = m.get("filter") if isinstance(m, dict) else None
+    if isinstance(f, dict) and f.get("until") is not None:
+        return f["until"]
+    return m.get("filter_until") if isinstance(m, dict) else None
+
+
 WHY_TAGS = ("flash", "strobe", "burst", "whip", "ramp", "slow", "hold", "texture-bw", "texture-lofi", "endcard", "hole")
 NOT_CHECKED = [
     "grade on the pixels: black point, highlight ceiling, face brightness (rule 4: read the levels table render.py "
@@ -227,9 +258,10 @@ def clip_dur(c, where):
 
 # ------------------------------------------------------------------------------------------------ the checker
 class Checker:
-    def __init__(self, edl, edl_path, sections=None, sections_path=None):
+    def __init__(self, edl, edl_path, sections=None, sections_path=None, beats=None, selects=None):
         self.edl, self.base = edl, os.path.dirname(os.path.abspath(edl_path))
         self.sec_raw, self.sections_path = sections, sections_path
+        self.beats_raw, self.selects_raw = beats, selects
         self.checks, self.notes = [], []
         self.hard_image = None
 
@@ -456,13 +488,13 @@ class Checker:
                         r.add("slow")
                 except (TypeError, ValueError):
                     pass
-            if str(c.get("trans", "")).startswith("whip") or it["tag"] == "whip":
-                r.add("whip")
+            if str(c.get("trans", "")).startswith(("whip", "zoom")) or it["tag"] == "whip":
+                r.add("whip")                               # a zoom transition is counted with the whips: one such move a film
             if "bw" in it["fx"] or it["tag"] == "texture-bw":
                 r.add("bw")
-            if c.get("fit") == "pillar" or "cctv" in it["fx"] or it["tag"] == "texture-lofi":
+            if c.get("fit") == "pillar" or "cctv" in it["fx"] or "camcorder" in it["fx"] or it["tag"] == "texture-lofi":
                 r.add("lofi")
-            if c.get("fit") == "fisheye":
+            if c.get("fit") in ("fisheye", "fisheye-full"):
                 r.add("fisheye")
             if it["nat"] > 0:
                 r.add("spoken")
@@ -510,10 +542,11 @@ class Checker:
             self.drop_src = "sections"
             for w in s.get("warnings") or []:
                 self.notes.append(f"sections.py warning: {w}")
-        elif m.get("filter_until") is not None:
-            d = num(m["filter_until"], "music.filter_until")
+        elif filter_until(m) is not None:
+            key = "music.filter.until" if isinstance(m.get("filter"), dict) and m["filter"].get("until") is not None else "music.filter_until"
+            d = num(filter_until(m), key)
             if 0 < d < self.total:
-                self.drops, self.drop_src = [d], "music.filter_until"
+                self.drops, self.drop_src = [d], key
         self.zones = []
         for d in self.drops:
             z = next((x for x in self.sections if x["label"] == "drop" and abs(x["start"] - d) < 0.2), None)
@@ -531,6 +564,248 @@ class Checker:
     def need_song(self, cid, title, what):
         self.add(cid, title, "WARN", f"not checked: {what} needs the song's sections. Run scripts/sections.py on "
                  "the track and pass --sections")
+
+    # -- rule 0: the edit itself
+    def uses(self):
+        """Every use of a source: (where, index, path, in, out, why). Burst, split and grid entries count."""
+        out = []
+        for it in self.items:
+            c, w = it["c"], str(it["c"].get("why") or "")
+            if "endcard" in it["roles"]:
+                continue
+            if it["kind"] == "clip":
+                src = c.get("src")
+                if not isinstance(src, str):
+                    continue
+                parent = self.edl["clips"][it["idx"]]
+                if it.get("burst"):
+                    w = str(parent.get("why") or "")
+                try:
+                    a = float(c.get("in", 0) or 0)
+                    b = float(c["out"]) if "out" in c else a + it["dur"] * abs(float(c.get("speed", 1) or 1))
+                except (TypeError, ValueError):
+                    continue
+                out.append((it, os.path.normpath(self.path(src)), a, b, w,
+                            f"clips[{it['idx']}]" + (f".burst[{it['sub']}]" if it.get("burst") else "")))
+            elif it["kind"] in ("split", "grid"):
+                for j, x in enumerate(as_list(c.get(it["kind"]))):
+                    if isinstance(x, dict) and isinstance(x.get("src"), str):
+                        try:
+                            a = float(x.get("in", 0) or 0)
+                        except (TypeError, ValueError):
+                            a = 0.0
+                        out.append((it, os.path.normpath(self.path(x["src"])), a, a + it["dur"], w,
+                                    f"clips[{it['idx']}].{it['kind']}[{j}]"))
+        return out
+
+    def r0(self):
+        L = LIMITS
+        e = self.edl
+        cb = lambda w: w.strip().lower().startswith("callback:")
+        # repeat
+        us, offs = self.uses(), []
+        for i in range(len(us)):
+            for j in range(i + 1, len(us)):
+                x, y = us[i], us[j]
+                if x[1] != y[1] or cb(x[4]) or cb(y[4]) or (x[0]["idx"] == y[0]["idx"] and x[0]["kind"] != "clip"):
+                    continue
+                if x[0]["idx"] == y[0]["idx"] and not x[0].get("burst"):
+                    continue
+                if is_photo(x[1]):
+                    note = f"the same photo as {x[5]} ({os.path.basename(x[1])})"
+                else:
+                    ov, sh = min(x[3], y[3]) - max(x[2], y[2]), min(x[3] - x[2], y[3] - y[2])
+                    if sh <= 0 or ov <= L["repeat_overlap"] * sh + 1e-9:
+                        continue
+                    note = (f"the same {ov:.2f} s of {os.path.basename(x[1])} as {x[5]} "
+                            f"({x[2]:.2f}-{x[3]:.2f} against {y[2]:.2f}-{y[3]:.2f})")
+                offs.append(self.off(y[0], note + "; a planned repeat starts its why \"callback:\""))
+        seen, uniq = set(), []
+        for o in offs:
+            if (o["clip"], o["t"]) not in seen:
+                seen.add((o["clip"], o["t"]))
+                uniq.append(o)
+        self.add("0.repeat", "No shot used twice", "FAIL" if uniq else "PASS",
+                 f"{len(us)} uses of {len({u[1] for u in us})} source file(s); {len(uniq)} repeat(s)"
+                 + ("" if not uniq else ": the viewer sees the same picture again"), {"repeats": len(uniq)}, uniq)
+        # why
+        top = {}
+        for it in self.items:
+            if it["kind"] in ("clip", "split", "grid") and "endcard" not in it["roles"]:
+                top.setdefault(it["idx"], it)
+        short = [it for i, it in sorted(top.items())
+                 if len(str(e["clips"][i].get("why") or "").replace(":", " ").split()) < L["why_words_min"]]
+        self.add("0.why", "Every cut has a reason", "WARN" if short else "PASS",
+                 f"{len(top)} shots, {len(short)} with a \"why\" under {L['why_words_min']} words"
+                 + ("" if not short else ": a shot nobody can give a reason for is the first to cut"),
+                 {"short": len(short)}, [self.off(it, repr(str(e["clips"][it["idx"]].get("why") or ""))[:60]) for it in short[:12]])
+        drafts = [it for i, it in sorted(top.items()) if str(e["clips"][i].get("why") or "").lstrip().upper().startswith("DRAFT:")]
+        if drafts:
+            self.add("0.draft", "No placeholder left from draft.py", "WARN",
+                     f"{len(drafts)} of {len(top)} shots still carry a \"DRAFT:\" why: draft.py placed them by rank and "
+                     "arithmetic, nobody chose them. Look at each on the sheet, keep or swap it, and write the reason",
+                     {"drafts": len(drafts)}, [self.off(it) for it in drafts[:40]])
+        # length
+        long_cut = str(e.get("_cut", e.get("cut", ""))).lower() == "long"
+        lo, hi = L["social_len"]
+        ok = long_cut or lo - self.hf <= self.total <= hi + self.hf
+        self.add("0.length", "Length of a social cut", "PASS" if ok else "WARN",
+                 f"{self.total:.2f} s" + (" (marked \"_cut\": \"long\", the site cut: not held to the social length)" if long_cut
+                                          else f"; social cuts run {lo:g}-{hi:g} s" + ("" if ok else
+                                          ". Cut it down, or mark the site cut with \"_cut\": \"long\"")),
+                 {"total": round(self.total, 3), "long": long_cut})
+        # selects
+        if self.selects_raw is not None:
+            self.r0_selects()
+
+    def r0_selects(self):
+        L, S = LIMITS, self.selects_raw
+        rows = (S.get("moments") or S.get("photos") or []) if isinstance(S, dict) else []
+        ranked = sorted((m for m in rows if isinstance(m, dict) and isinstance(m.get("rank"), (int, float))), key=lambda m: m["rank"])
+        topn = ranked[:L["selects_top"]]
+        if not topn:
+            self.add("0.selects", "Screen time from the top selects", "WARN", "the --selects file holds no ranked moments or photos")
+            return
+        key = lambda p: os.path.basename(str(p)).lower()
+        from_top = on = 0.0
+        used = set()
+        for it, src, a, b, _, _ in self.uses():
+            if it["start"] >= self.body_end:
+                continue
+            on += it["dur"]
+            for m in topn:
+                if key(m.get("src", "")) != key(src):
+                    continue
+                if "in" not in m or is_photo(src) or min(b, float(m.get("take_out", m["out"]))) - max(a, float(m.get("take_in", m["in"]))) > 0:
+                    from_top += it["dur"]
+                    used.add(m["rank"])
+                    break
+        self.r0_series(rows)
+        share = from_top / on if on else 0.0
+        self.add("0.selects", "Screen time from the top selects", "PASS",
+                 f"{share * 100:.0f}% of the picture ({from_top:.1f} of {on:.1f} s) comes from the {len(topn)} top-ranked "
+                 f"moments; {len(used)} of them are used. A number to read, not a rule: the ranking is unvalidated",
+                 {"share": round(share, 3), "used": len(used), "top": len(topn)})
+
+    def r0_series(self, rows):
+        """Photos only: two shots up to two slots apart that selects.py put in one "series" (near-identical frames),
+        or that were taken within two frames of each other and show a person in common. The viewer reads the second
+        as the first again. Bursts are left out: a series run as a burst is the device."""
+        key = lambda p: os.path.basename(str(p)).lower()
+        ph = sorted((m for m in rows if isinstance(m, dict) and is_photo(str(m.get("src", "")))), key=lambda m: key(m["src"]))
+        if not ph:
+            return
+        no = {key(m["src"]): k for k, m in enumerate(ph)}
+        info = {key(m["src"]): m for m in ph}
+        seq = [(it, key(src)) for it, src, _, _, _, _ in self.uses()
+               if it["kind"] == "clip" and not it.get("burst") and key(src) in info and it["start"] < self.body_end]
+        offs = []
+        for i, (x, a) in enumerate(seq):
+            for y, b in seq[i + 1:i + 3]:
+                if a == b:
+                    continue
+                ser = [key(q) for q in info[a].get("series") or []]
+                near = abs(no[a] - no[b]) <= 2 and set(info[a].get("people") or []) & set(info[b].get("people") or [])
+                if b in ser or near:
+                    offs.append(self.off(y, f"{os.path.basename(str(info[b]['src']))} so soon after {os.path.basename(str(info[a]['src']))}: "
+                                            + ("one series of near-identical frames" if b in ser else
+                                               "taken within two frames of it with a person in common") + "; look at both"))
+        self.add("0.series", "No near-identical photos side by side", "WARN" if offs else "PASS",
+                 f"{len(offs)} pair(s) of photos up to two slots apart that look like one moment shot twice"
+                 + ("" if not offs else ": keep the better one, or run them as a burst"), {"pairs": len(offs)}, offs)
+
+    def bar_lines(self):
+        """Bar-one times on the timeline, from beats.py's "downbeats" or every fourth beat of sections.json."""
+        off = getattr(self, "offset", None)
+        if off is None:
+            m = self.edl.get("music") if isinstance(self.edl.get("music"), dict) else {}
+            try:
+                off = float(m.get("at", 0) or 0) - float(m.get("start", 0) or 0)
+            except (TypeError, ValueError):
+                off = 0.0
+        try:
+            if isinstance(self.beats_raw, dict) and self.beats_raw.get("downbeats"):
+                return [float(t) + off for t in self.beats_raw["downbeats"]], "beats.py"
+            s = self.sec_raw if isinstance(self.sec_raw, dict) else {}
+            beats = [float(t) for t in s.get("beats") or []]
+            if len(beats) >= 8:
+                g = float(s.get("downbeat_guess", beats[0]))
+                k0 = min(range(len(beats)), key=lambda k: abs(beats[k] - g))
+                return [t + off for k, t in enumerate(beats) if (k - k0) % 4 == 0], "sections.py (a guess at bar one)"
+        except (TypeError, ValueError):
+            pass
+        return [], None
+
+    def r1_end_bar(self):
+        L = LIMITS
+        m = self.edl.get("music") if isinstance(self.edl.get("music"), dict) else {}
+        bars, src = self.bar_lines()
+        if not m or m.get("guide") or not bars:
+            return
+        try:
+            fade = float(m.get("fade_out", 0) or 0)
+        except (TypeError, ValueError):
+            fade = 0.0
+        t = self.body_end
+        near = min(bars, key=lambda b: abs(b - t))
+        fr = abs(near - t) * self.fps
+        ok = fr <= L["end_bar_frames"] + 0.5 or fade > 0
+        self.add("1.end-bar", "The picture ends on a bar line", "PASS" if ok else "WARN",
+                 f"the last picture ends at {t:.2f} s, {fr:.0f} frame(s) from the bar line at {near:.2f} s ({src})"
+                 + (f"; the music fades out over {fade:g} s" if fade > 0 else "")
+                 + ("" if ok else f": the track is cut mid-bar under the end card. End the picture on {near:.2f} s or give the "
+                    "music a \"fade_out\""), {"end": round(t, 3), "bar": round(near, 3), "frames": round(fr, 1)},
+                 [] if ok else [self.off(self.seg_at(max(t - self.hf * 2, 0)), "last picture")])
+
+    def r2_licence(self, m):
+        if not m or not isinstance(m.get("src"), str) or m.get("guide"):
+            return
+        lic = m.get("licence", m.get("_licence"))
+        self.add("2.licence", "The track is cleared", "PASS" if lic else "WARN",
+                 f"music \"licence\": {lic!r}" if lic else "the music has no \"licence\" (or \"_licence\") line: write "
+                 "where the track comes from and why it can be used (Joe's own, a library he licenses, cleared by the "
+                 "client), or mark a timing guide \"guide\": true. Never a ripped commercial song", {})
+
+    def r3_flicker(self):
+        """Light/dark alternations a second, counted from what the edit list asks for (the picture is not read:
+        qc.py --edl measures the rendered film). One alternation = the picture going dark or bright and back."""
+        L = LIMITS
+        ev = []                                                 # (time, clip index): one change of light each
+        for it in self.items:
+            r = it["roles"]
+            if it["kind"] == "black" and ("strobe" in r or "hole" in r) and it["dur"] <= 0.5:
+                ev += [(it["start"], it), (it["end"], it)]
+            elif it["kind"] == "clip":
+                if "flash" in r:
+                    a = it["start"]
+                    ev += [(a, it), (min(a + 0.12, it["end"]), it)]
+                if "invert" in it["fx"] and "flash" not in r:
+                    ev += [(it["start"], it), (it["end"], it)]
+                if "fx-strobe" in r:
+                    per = L["strobe_fx_period"]
+                    try:
+                        b = self.edl.get("beat")
+                        per = float(b["period"]) / 2 if isinstance(b, dict) and float(b.get("period", 0)) > 0 else per
+                    except (TypeError, ValueError, KeyError):
+                        pass
+                    per = max(per, 2 / self.fps)
+                    k = 0
+                    while it["start"] + k * per / 2 < it["end"] - 1e-9:
+                        ev.append((it["start"] + k * per / 2, it))
+                        k += 1
+        ev.sort(key=lambda x: x[0])
+        worst, at, who = 0.0, None, None
+        for i, (t, it) in enumerate(ev):
+            n = sum(1 for u, _ in ev[i:] if u < t + 1.0 - 1e-9)
+            if n / 2 > worst:
+                worst, at, who = n / 2, t, it
+        ok = worst <= L["flicker_max"] + 1e-9
+        self.add("3.flicker", "Flicker a viewer can stand", "PASS" if ok else "WARN",
+                 (f"at most {worst:g} light/dark alternation(s) in any one second" + (f" (from {at:.2f} s)" if at is not None else "")
+                  if ev else "no black insert, strobe, flash or invert")
+                 + ("" if ok else f": over {L['flicker_max']} a second is the level photosensitivity guidance warns about. "
+                    "Use fewer inserts or space them out; measure the rendered film with qc.py --edl"),
+                 {"worst_per_s": round(worst, 2)}, [] if ok else [self.off(who, "the busiest second starts here")])
 
     # -- rule 1
     def r1(self):
@@ -561,6 +836,7 @@ class Checker:
         self.r1_sections()
         self.r1_bursts()
         self.r1_slow_passage()
+        self.r1_end_bar()
         # rising pace: the slow passage is the film's one deliberate rest, so it is not part of the trend
         third = self.body_end / 3
         fast = [s for s in shots if s["n"] not in self.slow_ids]
@@ -672,9 +948,8 @@ class Checker:
             if lab == "drop":
                 inside = [s for s in inside if s["n"] not in images]
             n_slow = 0
-            if lab in ("groove", "drop"):                     # the slow passage sits in the groove when the song has
-                n_slow = sum(s["n"] in self.slow_ids for s in inside)        # no breakdown: judged by 1.slow-passage
-                inside = [s for s in inside if s["n"] not in self.slow_ids]
+            n_slow = sum(s["n"] in self.slow_ids for s in inside)   # the slow passage sits in the groove or after it
+            inside = [s for s in inside if s["n"] not in self.slow_ids]   # when the song has no breakdown: 1.slow-passage judges it
             name = f"{lab} {x['start']:.1f}-{x['end']:.1f}"
             if n_slow:
                 name += f" ({n_slow} slow-passage shot{'s' if n_slow > 1 else ''} not counted)"
@@ -823,6 +1098,12 @@ class Checker:
             m = s["start"] + s["dur"] / 2
             return any(x["start"] <= m < x["end"] for x in secs)
         gshots = [] if first is None else [s for s in self.shots if in_secs(s, loud)]
+        if not brk and first is not None and not [s for s in gshots if self.inside(s["dur"], band)] \
+                and not [s for s in slowed if in_secs(s, loud)]:
+            # No breakdown and no quiet shot inside a loud section: the quiet beat may sit in ANY section from the
+            # first groove to the end card (an outro under the last shots is where SKILL.md's shape puts it)
+            gshots = [s for s in self.shots if s["start"] + s["dur"] / 2 >= first - self.hf and s["start"] < self.body_end]
+            loud = [{"start": first - self.hf, "end": self.body_end}]
         gruns = self.slow_runs(gshots)
         if brk:
             big = max(brk, key=lambda x: x["end"] - x["start"])
@@ -846,7 +1127,7 @@ class Checker:
                                  "and judge the slow passage by hand", {}, [])
         elif len(gruns) == 1:
             keep(gruns[0])
-            self.slow_verdict = ("PASS", "no breakdown in the song; one run of 2-6 s shots in the groove at "
+            self.slow_verdict = ("PASS", "no breakdown in the song; one run of 2-6 s shots after the first groove at "
                                  f"{where(gruns[0])}" + last_note(gruns[0]), {"groove_runs": 1}, [])
         else:
             lone = [s for s in gshots if self.inside(s["dur"], band)]
@@ -919,10 +1200,27 @@ class Checker:
                      + (": picture runs on without the track" if st == "FAIL" else
                         ": it stops under the end card. Use a longer track, a lower \"start\", or a shorter card"), nums)
 
+    def r2_hook(self):
+        """The film opens on a person or a gag: a first shot with a face box, or one whose why says "hook:"."""
+        it = self.items[0]
+        c = self.edl["clips"][it["idx"]]
+        why = str(c.get("why") or "").strip()
+        face = isinstance(it["c"].get("face"), (list, tuple)) or bool(it["c"].get("faces"))
+        hook = why.lower().startswith("hook:")
+        ok = it["kind"] in ("clip", "split", "grid") and (face or hook)
+        self.add("2.hook", "Opens on a person or a gag", "PASS" if ok else "WARN",
+                 (f"clips[0] has {'a face box' if face else 'no face box'}" + (" and a \"hook:\" why" if hook else ""))
+                 if it["kind"] == "clip" else f"the film opens on a {it['kind']}"
+                 + ("" if ok else ". Open on a top-ranked moment with a readable face and give it the \"face\" box, or, when "
+                    "the opening is a gag or a thing, start its why \"hook:\" and say what stops the thumb"),
+                 {"face": bool(face), "hook": bool(hook)}, [] if ok else [self.off(it, why[:60])])
+
     def r2(self):
         L = LIMITS
         m = self.edl.get("music") if isinstance(self.edl.get("music"), dict) else {}
         self.r2_track(m)
+        self.r2_licence(m)
+        self.r2_hook()
         if not self.drops:
             if self.sec_raw is None:
                 self.need_song("2.setup", "Setup before the drop", "this")
@@ -972,7 +1270,7 @@ class Checker:
             st = "FAIL"
             bits.append(f"{len(ramps)} ramps before the drop (one allowed)")
         # how the film opens
-        fu = m.get("filter_until")
+        fu = filter_until(m)
         opens = []
         if self.items[0]["nat"] > 0:
             opens.append("natural sound on the first clip")
@@ -981,7 +1279,7 @@ class Checker:
             try:
                 if not any(abs(float(fu) - x) <= 0.1 for x in self.drops):
                     st = max(st, "WARN", key=ORDER.get)
-                    bits.append(f"filter_until {fu} is not on a drop")
+                    bits.append(f"the music's filter ends at {fu} s, which is not on a drop")
             except (TypeError, ValueError):
                 pass
         try:
@@ -1005,6 +1303,7 @@ class Checker:
     def r3(self):
         L = LIMITS
         items = self.items
+        self.r3_flicker()
         flashes = [s for s in items if "flash" in s["roles"]]
 
         def fnote(s):
@@ -1089,7 +1388,7 @@ class Checker:
         # whip
         whips = [s for s in items if "whip" in s["roles"]]
         self.add("3.whip", "Whip transitions", "FAIL" if len(whips) > L["whip_max"] else "PASS",
-                 f"{len(whips)} whip(s) (cap {L['whip_max']})" + ("" if not whips else " at " + ", ".join(
+                 f"{len(whips)} whip(s) (cap {L['whip_max']}; a zoom transition counts as one)" + ("" if not whips else " at " + ", ".join(
                      f"{s['start']:.2f} s" for s in whips)), {"whips": len(whips)},
                  [self.off(s, "whip") for s in whips] if len(whips) > L["whip_max"] else [])
         # ramps
@@ -1386,13 +1685,19 @@ class Checker:
             for k in ("bw", "lofi", "fisheye"):
                 if k in s["roles"]:
                     kinds.setdefault(k, []).append(s)
+            for k in TEXTURE_FX:                           # the look effects: each is a device of its own
+                if k in s["fx"]:
+                    kinds.setdefault(k, []).append(s)
             if s["kind"] in ("bars", "split", "grid"):
                 kinds.setdefault(s["kind"], []).append(s)
+        lb = self.edl.get("letterbox")
+        if lb and kinds.get("letterbox") is None and items:      # bars over the whole film are the film's one device too
+            kinds["letterbox"] = [items[0]]
         st, offs, bits = "PASS", [], []
         if len(kinds) > L["texture_kinds_max"]:
             st = "FAIL"
             for k, v in kinds.items():
-                offs.append(self.off(v[0], f"{k}: {len(v)} clip(s), first here"))
+                offs.append(self.off(v[0], f"{k}: {len(v)} clip(s), first here" if k != "letterbox" else "letterbox over the film"))
         if "bw" in kinds:
             v = kinds["bw"]
             runs = 1 + sum(1 for a, b in zip(v, v[1:]) if b["n"] != a["n"] + 1)
@@ -1420,9 +1725,11 @@ class Checker:
                 if s["dur"] > L["lofi_len_max"] + self.hf:
                     st = "FAIL"
                     offs.append(self.off(s, f"lo-fi insert longer than {L['lofi_len_max']} s"))
-        for k in ("bars", "split", "grid", "fisheye"):
+        for k in ("bars", "split", "grid", "fisheye") + TEXTURE_FX:
             if k in kinds:
                 bits.append(f"{k}: {len(kinds[k])}")
+        if "letterbox" in kinds:
+            bits.append("letterbox over the film")
         self.add("6.texture", "One texture device", st,
                  f"{len(kinds)} kind(s) of texture device (cap {L['texture_kinds_max']})"
                  + (": " + "; ".join(bits) if bits else ""), {"kinds": sorted(kinds)}, offs)
@@ -1510,6 +1817,7 @@ class Checker:
             g = x.get("gain", 1)
             self.sfx.append({"i": i, "at": num(x["at"], f"sfx[{i}].at"), "gain": num(g, f"sfx[{i}].gain"),
                              "name": os.path.basename(str(x.get("src", "?")))})
+        self.r0()
         self.r1()
         self.r2()
         self.r3()
@@ -1543,7 +1851,7 @@ def text_report(r):
                               if r["drops"] else "none known" + ("" if r["sections"] else " (no --sections)")))
     out.append("")
     rule = None
-    names = {1: "Cut to the song's sections", 2: "Set up the drop", 3: "Fewer effects, placed harder",
+    names = {0: "The edit itself", 1: "Cut to the song's sections", 2: "Set up the drop", 3: "Fewer effects, placed harder",
              4: "Club grade", 5: "Titles nearly gone", 6: "One texture device", 7: "Slow motion sparingly"}
     for c in r["checks"]:
         if c["rule"] != rule:
@@ -1579,6 +1887,7 @@ def load(path, what):
 
 def main(argv):
     args, sec, as_json, k = [], None, False, 0
+    extra = {"--beats": None, "--selects": None}
     while k < len(argv):
         a = argv[k]
         if a in ("-h", "--help"):
@@ -1593,14 +1902,23 @@ def main(argv):
             sec = argv[k]
         elif a.startswith("--sections="):
             sec = a.split("=", 1)[1]
+        elif a in extra:
+            k += 1
+            if k >= len(argv):
+                raise Bad(f"{a} needs a file")
+            extra[a] = argv[k]
         elif a.startswith("-") and a != "-":
-            raise Bad(f"unknown option {a}. Usage: rules_check.py <edl.json> [--sections sections.json] [--json]")
+            raise Bad(f"unknown option {a}. Usage: rules_check.py <edl.json> [--sections sections.json] "
+                      "[--beats beats.json] [--selects selects.json] [--json]")
         else:
             args.append(a)
         k += 1
     if len(args) != 1:
-        raise Bad("usage: rules_check.py <edl.json> [--sections sections.json] [--json]")
-    ch = Checker(load(args[0], "edit list"), args[0], load(sec, "sections file") if sec else None, sec)
+        raise Bad("usage: rules_check.py <edl.json> [--sections sections.json] [--beats beats.json] "
+                  "[--selects selects.json] [--json]")
+    ch = Checker(load(args[0], "edit list"), args[0], load(sec, "sections file") if sec else None, sec,
+                 load(extra["--beats"], "beats file") if extra["--beats"] else None,
+                 load(extra["--selects"], "selects file") if extra["--selects"] else None)
     ch.edl_name = args[0]
     r = ch.run()
     print(json.dumps(r, indent=1) if as_json else text_report(r))

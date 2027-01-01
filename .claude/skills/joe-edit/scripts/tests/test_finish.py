@@ -123,7 +123,7 @@ def test(ctx):
     for name, xx in (("hole_steady", steady + 0.02), ("hole_hit", hitm)):
         mp = os.path.join(work, name + ".wav"); write_wav(mp, xx)
         edl = {"out": os.path.join(work, name + ".mp4"), "look": "none", "fps": FPS, "size": [W, H], "lufs": -20,
-               "music": {"src": mp, "mute": [[1.2, 1.5]], "fade_out": 0.3},
+               "music": {"src": mp, "mute": [[1.2, 1.5]], "fade_out": 0.3, "sfx_level": False},   # the effect at the level written
                "sfx": [{"src": os.path.join(kit, "impact.wav"), "at": 2.5, "gain": 0.002}],
                "clips": [{"src": cnt, "in": 0.0, "out": 1.2}, {"black": 0.3, "why": "hole: test"}, {"src": cnt, "in": 0.0, "out": 2.0}]}
         pth, err = render(edl, name, work, env)

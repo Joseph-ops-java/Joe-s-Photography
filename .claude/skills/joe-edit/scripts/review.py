@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""review.py <edl.json> <film.mp4> <out.html> [--stage "Rough cut"] [--sections sections.json] [--rules rules.json] — one self-contained, view-only page laid out like a
+"""review.py <edl.json> <film.mp4> <out.html> [--stage "Rough cut"] [--sections sections.json] [--rules rules.json] [--beats beats.json] [--prev old-edl.json] — one self-contained, view-only page laid out like a
 video editor, for Joe to watch inside Claude Code: viewer, inspector (the reason for each cut, clip field "why") with a
 cut list, transport, and a timeline with titles, video thumbnails, the music waveform and sound effects.
 
@@ -8,7 +8,20 @@ cut list, transport, and a timeline with titles, video thumbnails, the music wav
   --rules FILE     output of `rules_check.py <edl> --sections ... --json`: adds a Rules tab to the side panel (PASS /
                    WARN / FAIL per rule, each offending clip a button that jumps to it) and marks offending clips on
                    the timeline (red = FAIL, amber = WARN). Without --sections its own section list is drawn.
-Both are optional; the page is the same as before without them.
+  --beats FILE     output of beats.py for the edit's music: beat ticks and bar-one marks on the ruler, a Click
+                   button (off until pressed: a Web Audio tick on every beat while the film plays, higher on bar
+                   one) and ONE question under the viewer, "are the clicks on the beat, is the DROP line on the
+                   hit?". This is the hearing check nobody here can do. Each answer writes a line into the Notes
+                   tab with the command it maps to: sections.py --drop T, beats.py --bpm-hint N or --shift-half
+  --prev FILE      the edit list of the version Joe saw last: adds a Changes tab (clips added, removed, moved and
+                   changed, each a button that jumps to it; music, sfx and title changes as lines)
+All four are optional; the page is the same as before without them.
+
+The Notes tab is a plain text box: "Note here" starts a line with the clip and timecode under the playhead
+(`clips[14] 00:00:16:04 `), Joe types, then selects the text and pastes it to Claude. Copy (clipboard) and keeping
+the text between visits (localStorage) are extras that some panels block; the box itself always works.
+Touch: one tap on a clip selects it and, when the film is paused, moves the playhead to it; clips narrower than
+16 px are picked within 8 px; under 720 px the transport buttons are 40 px or more.
 
 Cut times come from `render.py <edl> --plan` (the renderer's own whole-frame timeline: bursts shot by shot, splits and
 grids, ramps, freezes, clips trimmed for a burst "at"), so the markers sit on the frames the film was built with. If
@@ -198,6 +211,7 @@ def main():
     need_ffmpeg("review.py")
     stage = opt(args, "--stage") or "Edit"
     sec_path, rules_path = opt(args, "--sections"), opt(args, "--rules")
+    beats_path, prev_path = opt(args, "--beats"), opt(args, "--prev")
     if len(args) != 3 or any(a.startswith("--") for a in args):
         sys.exit(__doc__.split(" — ")[0])
     edl = load(args[0], "the edit list"); film, out = args[1], args[2]
@@ -205,6 +219,10 @@ def main():
         sys.exit("review.py: film not found: " + film)
     song = load(sec_path, "--sections") if sec_path else None
     rules = load(rules_path, "--rules") if rules_path else None
+    beats_j = load(beats_path, "--beats") if beats_path else None
+    prev_edl = load(prev_path, "--prev") if prev_path else None
+    if prev_edl is not None and not isinstance(prev_edl.get("clips"), list):
+        sys.exit("review.py: --prev must be an edit list (the version shown last)")
     if rules is not None and not isinstance(rules.get("checks"), list):
         sys.exit("review.py: --rules must be the output of rules_check.py --json")
     tmp = tempfile.mkdtemp(prefix="joe-review-")
@@ -404,6 +422,70 @@ def main():
         except (KeyError, TypeError, ValueError):
             sys.exit("review.py: --sections must be the output of sections.py (sections with start, end, label; drops)")
 
+    # beats.py: beat and bar-one times on the timeline, for the ruler marks and the Click
+    beats, bars, bq, clk = [], [], "", ""
+    if beats_j is not None:
+        try:
+            off_b = float(mm_.get("at", 0) or 0) - float(mm_.get("start", 0) or 0)
+            beats = [round(float(t) + off_b, 4) for t in beats_j.get("beats") or [] if 0 <= float(t) + off_b < total]
+            down = [round(float(t) + off_b, 4) for t in beats_j.get("downbeats") or [] if 0 <= float(t) + off_b < total]
+        except (TypeError, ValueError):
+            sys.exit("review.py: --beats must be the output of beats.py (beats, downbeats)")
+        bars = [k for k, t in enumerate(beats) if any(abs(t - d) < 0.03 for d in down)]
+        bpm_b = beats_j.get("bpm")
+        bq = ('<div class="bq" id="bq"><span><b>Hearing check.</b> Press <u>Click</u> and play across the drop: are the clicks on the beat, and is the '
+              'DROP line on the hit?</span><button data-a="ok">Yes, both</button><button data-a="half" title="The clicks fall between the beats">Between the beats</button>'
+              '<button data-a="tempo" title="The clicks run at the wrong speed">Wrong speed</button><button data-a="drop" title="Park the playhead on the hit first">Drop is at the playhead</button></div>')
+        clk = ('<button class="ib" id="clk" title="Click on every beat while playing (C): %s bpm from beats.py. Off until you press it" '
+               'aria-label="Beat click" aria-pressed="false"><svg viewBox="0 0 16 16"><path d="M6 1h4l3 13H3zm1.2 2L5.4 12h5.2L8.8 3zM7.5 4h1v6h-1z"/></svg></button>'
+               % ESC(str(bpm_b)))
+    # --prev: what changed since the version shown last
+    ctab = cpane = ""
+    if prev_edl is not None:
+        import difflib
+        sig = lambda c: json.dumps({k: v for k, v in c.items() if k not in ("why", "note", "notes")}, sort_keys=True) if isinstance(c, dict) else "?"
+        ident = lambda c: (os.path.basename(str(c.get("src", ""))) + (" %s-%s" % (c.get("in"), c.get("out")) if "out" in c and "src" in c else "")) if "src" in c \
+            else "burst x%d" % len(c["burst"]) if "burst" in c else "end card" if c.get("signoff") else next((k for k in ("black", "bars", "split", "grid") if k in c), "entry")
+        old, new = prev_edl["clips"], edl["clips"]
+        first_f = {}
+        for c in cuts:
+            first_f.setdefault(c["clip"], c["f"])
+        btn = lambda i, text: '<button class="ro" data-f="%d"><b>clips[%d]</b> %s</button>' % (first_f.get(i, 0), i, ESC(text))
+        out_, n_chg = [], 0
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, [sig(c) for c in old], [sig(c) for c in new], autojunk=False).get_opcodes():
+            if tag == "equal":
+                out_ += [btn(j, "why rewritten") for i, j in zip(range(i1, i2), range(j1, j2))
+                         if isinstance(old[i], dict) and isinstance(new[j], dict) and old[i].get("why") != new[j].get("why")]
+                continue
+            pairs = min(i2 - i1, j2 - j1) if tag == "replace" else 0
+            for k in range(pairs):
+                o, n = old[i1 + k], new[j1 + k]
+                keys = sorted(x for x in set(o) | set(n) if o.get(x) != n.get(x) and x not in ("why", "note", "notes"))
+                if o.get("src") != n.get("src") or ("src" in o) != ("src" in n):
+                    out_.append(btn(j1 + k, "swapped: %s (was %s)" % (ident(n), ident(o))))
+                else:
+                    out_.append(btn(j1 + k, "changed: " + ", ".join("%s %s to %s" % (x, json.dumps(o.get(x))[:24], json.dumps(n.get(x))[:24]) for x in keys[:5])))
+                n_chg += 1
+            for j in range(j1 + pairs, j2):
+                out_.append(btn(j, "new: " + ident(new[j]))); n_chg += 1
+            for i in range(i1 + pairs, i2):
+                out_.append('<p class="rgone">removed: %s (was clips[%d])</p>' % (ESC(ident(old[i])), i)); n_chg += 1
+        top_ = []
+        for k in sorted(set(prev_edl) | set(edl)):
+            if k == "clips" or prev_edl.get(k) == edl.get(k):
+                continue
+            a_, b_ = prev_edl.get(k), edl.get(k)
+            if isinstance(a_, dict) and isinstance(b_, dict):
+                top_ += ["%s.%s: %s to %s" % (k, x, json.dumps(a_.get(x))[:40], json.dumps(b_.get(x))[:40]) for x in sorted(set(a_) | set(b_)) if a_.get(x) != b_.get(x)]
+            elif isinstance(a_, list) and isinstance(b_, list):
+                top_.append("%s: %d entries, was %d%s" % (k, len(b_), len(a_), "" if len(a_) != len(b_) else " (values changed)"))
+            else:
+                top_.append("%s: %s to %s" % (k, json.dumps(a_)[:40], json.dumps(b_)[:40]))
+        cpane = ('<div class="pane" id="pnx" role="tabpanel"><div class="rsum">Since the last version: %d clip change%s, %d other</div>%s%s</div>'
+                 % (n_chg, "" if n_chg == 1 else "s", len(top_), "".join(out_) or '<p class="rok">No clip changed.</p>',
+                    "".join('<p class="rgone">%s</p>' % ESC(x) for x in top_)))
+        ctab = '<button id="tbx" role="tab" aria-selected="false" aria-controls="pnx">Changes · %d</button>' % (n_chg + len(top_))
+
     fr = lambda t: max(0, min(nf - 1, int(round(t * fps))))
     same = {}
     for x in edl.get("titles", []):
@@ -464,7 +546,7 @@ def main():
                  % (cls(x), i, pos2(x), ESC("Sound effect · " + x["txt"] + also(x)), ' data-more="+%d"' % len(x["more"]) if x["more"] else "", ESC(x["txt"])) for i, x in enumerate(sfx))
     # a guide track is cut to but left out of the film: the waveform drawn is the film's own sound (speech, effects)
     a1name = ("Film sound without the guide track (%s is a timing guide, not in the film)" % music["src"] if guide
-              else music["src"] if music else "Film audio")
+              else "Mix: the film's own sound (music %s, speech, effects)" % music["src"] if music else "Film audio")
     a1 = ('<div class="clip mu" tabindex="0" data-k="m" data-i="0" style="left:0;width:100%%" title="%s"><svg viewBox="0 0 %d 100" preserveAspectRatio="none" aria-hidden="true">'
           '<path d="%s"/></svg><span class="lb">%s</span></div>') % (ESC(a1name), wn, wpath, ESC(a1name))
     step = next(s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600, 10 ** 9) if total / s <= 9)
@@ -481,16 +563,19 @@ def main():
     legend = "".join('<span><i class="sw" style="background:%s"></i>%s</span>' % (look_col(k), ESC(k)) for k in kinds[:6]) + \
         ('<span title="%s">+%d</span>' % (ESC(", ".join(kinds[6:])), len(kinds) - 6) if len(kinds) > 6 else "")
     heads = ('<div class="h hsg"><b>S</b><span>Song</span></div>' if sections or drops else "") + ('<div class="h hv2"><b>V2</b><span>Titles</span></div>' if titles else "") + '<div class="h hv1"><b>V1</b><span>Video</span></div>' + \
-        '<div class="h ha1"><b>A1</b><span>%s</span></div>' % ("Guide" if guide else "Music" if music else "Audio") + ('<div class="h ha2"><b>A2</b><span>SFX</span></div>' if sfx else "")
+        '<div class="h ha1"><b>A1</b><span>%s</span></div>' % ("Mix" if music and not guide else "Mix (no guide)" if guide else "Audio") + ('<div class="h ha2"><b>A2</b><span>SFX</span></div>' if sfx else "")
     tracks = ('<div class="track tsg" id="sg">%s</div>' % sg if sections or drops else "") + ('<div class="track tv2" id="t1">%s</div>' % v2 if titles else "") + '<div class="track tv1" id="v1">%s</div>' % v1 + \
         '<div class="track ta1" id="a1">%s</div>' % a1 + ('<div class="track ta2" id="a2">%s</div>' % a2 if sfx else "")
     c0 = cuts[0]
     data = json.dumps({"cuts": cuts, "titles": titles, "sfx": sfx, "music": music, "font": font, "frames": nf, "fn": fn, "fd": fd,
-                       "sections": sections, "drops": drops},
+                       "sections": sections, "drops": drops, "beats": beats, "bars": bars,
+                       "moff": round(float(mm_.get("at", 0) or 0) - float(mm_.get("start", 0) or 0), 4) if isinstance(mm_, dict) else 0,
+                       "bpm": (beats_j or {}).get("bpm")},
                       ensure_ascii=False).replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     name = ESC(os.path.splitext(os.path.basename(edl.get("out", film)))[0])
     sub = {"NAME": name, "STAGE": ESC(stage), "META": ESC(meta), "THUMBS": "".join(css), "LEGEND": legend, "HEADS": heads,
-           "TRACKS": tracks, "DROPS": dps, "RTAB": rtab, "RPANE": rpane, "RCHIP": rchip, "TICKS": ticks, "ROWS": rows, "TL": str(tl), "SL": str(sl), "NCUTS": str(len(cuts)),
+           "TRACKS": tracks, "DROPS": dps, "RTAB": rtab, "RPANE": rpane, "RCHIP": rchip, "CTAB": ctab, "CPANE": cpane, "BQ": bq, "CLK": clk,
+           "BTS": "".join('<i class="bt%s" style="left:%s%%"></i>' % (" b1" if k in bars else "", pc(t * fps)) for k, t in enumerate(beats)), "TICKS": ticks, "ROWS": rows, "TL": str(tl), "SL": str(sl), "NCUTS": str(len(cuts)),
            "IT": "Cut 1 of %d" % len(cuts), "ICHIP": chip(c0), "IM": "%.2fs · %s" % (c0["nf"] / fps, tc(c0["f"])),
            "WHY": ESC(c0["why"] or "No note for this cut."), "DUR": tc(nf), "DATA": data, "POSTER": poster, "PF": '<div class="pf" id="pf">%s</div>' % ESC(pf) if pf else "", "SW": "clamp(250px,42vw,520px)" if int(s0["height"]) > int(s0["width"]) else "clamp(250px,32vw,380px)", "VIDEO": b64(proxy)}
     page = re.sub(r"__([A-Z]+)__", lambda mm: sub.get(mm.group(1), mm.group(0)), PAGE)
@@ -509,7 +594,7 @@ PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name
  --tl:__TL__;--sl:__SL__;--hw:92px;--sw:__SW__;--lane:22px;--hv:clamp(40px,9vh,68px);--ha:clamp(26px,6vh,46px)}
 *{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:#3a3e46 transparent}[hidden]{display:none!important}
 html{height:100%;overflow:auto;background:var(--bg)}
-body{margin:0;height:100%;min-width:0;color:var(--ink);font:12px/1.4 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:30px minmax(150px,1fr) auto auto;user-select:none;-webkit-user-select:none}
+body{margin:0;height:100%;min-width:0;color:var(--ink);font:12px/1.4 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:30px minmax(150px,1fr) auto auto auto;user-select:none;-webkit-user-select:none}
 button{font:inherit;color:var(--ink);background:none;border:0;padding:0;cursor:pointer}
 :focus{outline:none}:focus-visible{outline:2px solid var(--accent);outline-offset:1px;z-index:9}
 header{display:flex;align-items:center;gap:10px;padding:0 10px;background:var(--panel);border-bottom:1px solid var(--line);min-width:0;white-space:nowrap;overflow:hidden}
@@ -531,7 +616,7 @@ video,.still{position:absolute;inset:0;width:100%;height:100%;object-fit:contain
 .tabs button[aria-selected=true]{color:var(--ink);border-bottom-color:var(--accent)}html:not(.js) .tabs{display:none}
 .panes{overflow:auto;min-height:0}.pane{padding:10px}
 .ih{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin-bottom:8px}.ih b{font-size:15px}.ih .im{color:var(--dim);font-variant-numeric:tabular-nums}
-.go{margin-left:auto;border:1px solid var(--line);background:var(--panel2);border-radius:5px;padding:1px 8px}
+.go{margin-left:auto;border:1px solid var(--line);background:var(--panel2);border-radius:5px;padding:1px 8px}.go.nq{margin-left:0}.go[hidden]+.nq{margin-left:auto}html:not(.js) .nq{display:none}
 .nl{font-size:10px;text-transform:uppercase;letter-spacing:.07em;color:var(--dim);margin:0 0 4px}
 .note{background:var(--panel2);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:5px;padding:8px 10px;font-size:13px;line-height:1.45;user-select:text;-webkit-user-select:text;margin-bottom:10px;overflow-wrap:anywhere}
 .kv{display:grid;grid-template-columns:64px minmax(0,1fr);gap:3px 8px;font-variant-numeric:tabular-nums}.kv>span:nth-child(odd){color:var(--dim)}.kv>span{overflow-wrap:anywhere}
@@ -583,6 +668,12 @@ button.tc:hover{background:var(--panel2)}input.tc{width:128px;background:#000;bo
 .rt{display:flex;gap:7px;align-items:baseline}.rt b{overflow-wrap:anywhere}.rc p{margin:4px 0 5px;color:var(--dim);overflow-wrap:anywhere}
 .ro{display:block;width:100%;text-align:left;padding:3px 6px;margin-top:3px;border:1px solid var(--line);border-radius:4px;background:var(--panel);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.ro:hover{border-color:var(--accent)}html:not(.js) .ro{cursor:default}
 #pnr details{margin-top:8px;color:var(--dim)}#pnr summary{cursor:pointer}#pnr ul{margin:4px 0;padding-left:18px}.rok{color:var(--dim)}
+.bt{position:absolute;bottom:0;width:0;height:5px;border-left:1px solid #8d939e;pointer-events:none}.bt.b1{height:10px;border-left:2px solid #e6e7ea}
+.bq{padding:5px 10px;background:var(--panel2);border-top:1px solid var(--line);display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;user-select:text;-webkit-user-select:text}.bq u{text-decoration:none;color:var(--accent);font-weight:700}.bq span{flex:1 1 260px;min-width:0}
+.bq button{border:1px solid var(--line);background:var(--panel);border-radius:5px;padding:3px 9px;min-height:28px}.bq button:hover{border-color:var(--accent)}html:not(.js) .bq button{display:none}
+#pnn{display:grid;grid-template-rows:auto minmax(120px,1fr) auto;gap:6px;height:100%}#nt{width:100%;min-height:120px;resize:vertical;background:#0b0c0e;color:var(--ink);border:1px solid var(--line);border-radius:5px;padding:8px;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;user-select:text;-webkit-user-select:text}
+.nb{display:flex;flex-wrap:wrap;gap:6px}.nb button{border:1px solid var(--line);background:var(--panel2);border-radius:5px;padding:4px 10px;min-height:32px}.nh{color:var(--dim);margin:0}
+.rgone{margin:3px 0;padding:3px 6px;color:var(--dim);overflow-wrap:anywhere}#pnx{user-select:text;-webkit-user-select:text}
 .ph{position:absolute;top:0;bottom:0;width:0;border-left:1px solid var(--accent);box-shadow:1px 0 0 var(--accent);z-index:6;pointer-events:none}
 .ph:before{content:"";position:absolute;left:-7px;top:0;border:6px solid transparent;border-top:9px solid var(--accent)}.ph.snap{border-color:#fff;box-shadow:1px 0 0 #fff,0 0 6px 1px #fff}.ph.snap:before{border-top-color:#fff}
 html:not(.js) .ph{display:none}
@@ -591,22 +682,23 @@ html:not(.js) .ph{display:none}
 html:not(.js) .top{grid-template-columns:minmax(0,1fr) var(--sw)}
 @media(max-width:860px){.kb{display:none}}
 @media(max-width:719px){.top{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(120px,1fr) clamp(104px,25vh,240px)}.side{border-left:0;border-top:1px solid var(--line)}
- body{grid-template-rows:30px minmax(240px,1fr) auto auto}.status{display:none}.tabs button{padding:4px 10px}.pane{padding:8px 10px}.note{margin-bottom:8px;padding:6px 9px}
+ body{grid-template-rows:30px minmax(240px,1fr) auto auto auto}.bar{height:48px}.ib{width:40px;height:40px}.ib.pl{width:48px}.ib svg{width:18px;height:18px}.bq button{min-height:40px}.nb button{min-height:40px}.status{display:none}.tabs button{padding:4px 10px}.pane{padding:8px 10px}.note{margin-bottom:8px;padding:6px 9px}
  html:not(.js) .top{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:560px){.legend,.dur{display:none}.bar{padding:0 6px;gap:4px}}
-@media(max-width:499px){:root{--hw:44px}.bar{display:flex;justify-content:space-between}.h{padding:0;justify-content:center}.h span,#zf,#snap{display:none}.bar>div{gap:1px}.tc{font-size:14px;padding:2px 4px}}
-@media(max-width:379px){#start,#end{display:none}}
+@media(max-width:499px){:root{--hw:44px}.bar{display:flex;justify-content:space-between}.h{padding:0;justify-content:center}.h span,#zf,#snap,#start,#end{display:none}.bar>div{gap:1px}.tc{font-size:14px;padding:2px 4px}}
+@media(max-width:379px){#loop,#fs{display:none}}
 </style><style>__THUMBS__</style></head><body>
 <header><b title="__META__">__NAME__</b><span class="stage">__STAGE__</span>__RCHIP__<span class="legend" title="Colour grade of each shot (the strip under each clip)">Grade__LEGEND__</span>
 <span class="kb"><span class="hf"><u>Space</u> play · <u>←→</u> frame · <u>↑↓</u> cut · <u>J K L</u> shuttle</span><span class="nf">Click the panel to use the keyboard</span></span></header>
 <div class="top"><div class="viewer" id="vw"><video id="v" playsinline controls preload="auto"__POSTER__ src="data:video/mp4;base64,__VIDEO__"></video><div class="still" id="still"></div>
 <button class="bp" id="bp" aria-label="Play" tabindex="-1"><svg viewBox="0 0 16 16" fill="#fff"><path d="M3 1.5v13l11-6.5z"/></svg></button>
 __PF__<div class="msg" id="msg" hidden>The preview video is blocked in this panel. The timeline and notes still work; open the HTML file in a browser to watch it.</div><div class="toast" id="toast" hidden></div></div>
-<aside class="side"><div class="tabs" role="tablist"><button id="tbi" role="tab" aria-selected="true" aria-controls="pni">Inspector</button><button id="tbc" role="tab" aria-selected="false" aria-controls="pnc">Cuts · __NCUTS__</button>__RTAB__</div>
-<div class="panes" id="panes"><div class="pane" id="pni" role="tabpanel"><div class="ih"><b id="it">__IT__</b><span id="ic">__ICHIP__</span><span class="im" id="im">__IM__</span><button class="go" id="gt" hidden title="Move the playhead here (or double-click the clip)">Go to</button></div>
+<aside class="side"><div class="tabs" role="tablist"><button id="tbi" role="tab" aria-selected="true" aria-controls="pni">Inspector</button><button id="tbc" role="tab" aria-selected="false" aria-controls="pnc">Cuts · __NCUTS__</button>__RTAB____CTAB__<button id="tbn" role="tab" aria-selected="false" aria-controls="pnn">Notes</button></div>
+<div class="panes" id="panes"><div class="pane" id="pni" role="tabpanel"><div class="ih"><b id="it">__IT__</b><span id="ic">__ICHIP__</span><span class="im" id="im">__IM__</span><button class="go" id="gt" hidden title="Move the playhead here (or double-click the clip)">Go to</button><button class="go nq" id="nad2" title="Start a note for Claude at this clip and timecode">Note</button></div>
 <p class="nl" id="nl">Why this cut</p><div class="note" id="why">__WHY__</div><div class="kv" id="kv"></div></div>
-<div class="pane" id="pnc" role="tabpanel">__ROWS__</div>__RPANE__</div><div class="status" title="__META__">__META__</div></aside></div>
-<div class="bar"><div class="bl"><button class="tc" id="tcb" title="Timecode. Click to type a time: 1200 or 12:00 = 12 s 00 frames, 12.5s = seconds, +2s / -10 = relative">00:00:00:00</button><input class="tc" id="tci" hidden aria-label="Go to timecode" spellcheck="false" autocomplete="off"><span class="sh" id="sh"></span></div>
+<div class="pane" id="pnc" role="tabpanel">__ROWS__</div>__RPANE____CPANE__<div class="pane" id="pnn" role="tabpanel"><p class="nh">Your notes for Claude. Press Note here, type, then select the text and paste it into the chat.</p>
+<textarea id="nt" spellcheck="true" aria-label="Notes" placeholder="clips[14] 00:00:16:04 hold this one longer"></textarea><div class="nb"><button id="nadd">Note here</button><button id="ncopy">Copy all</button></div></div></div><div class="status" title="__META__">__META__</div></aside></div>
+__BQ__<div class="bar"><div class="bl"><button class="tc" id="tcb" title="Timecode. Click to type a time: 1200 or 12:00 = 12 s 00 frames, 12.5s = seconds, +2s / -10 = relative">00:00:00:00</button><input class="tc" id="tci" hidden aria-label="Go to timecode" spellcheck="false" autocomplete="off"><span class="sh" id="sh"></span></div>
 <div class="bc"><button class="ib" id="start" title="Go to start (Home)" aria-label="Go to start"><svg viewBox="0 0 16 16"><path d="M2 2h2v12H2zM14 2v12L5 8z"/></svg></button>
 <button class="ib" id="prev" title="Previous cut (↑)" aria-label="Previous cut"><svg viewBox="0 0 16 16"><path d="M8 2v12L1 8zM15 2v12L8 8z"/></svg></button>
 <button class="ib pl" id="play" title="Play / pause (Space, or L and K). J plays backwards" aria-label="Play or pause"><svg class="a" viewBox="0 0 16 16"><path d="M4 2v12l10-6z"/></svg><svg class="b" viewBox="0 0 16 16"><path d="M3 2h4v12H3zM9 2h4v12H9z"/></svg></button>
@@ -614,11 +706,11 @@ __PF__<div class="msg" id="msg" hidden>The preview video is blocked in this pane
 <button class="ib" id="end" title="Go to end (End)" aria-label="Go to end"><svg viewBox="0 0 16 16"><path d="M12 2h2v12h-2zM2 2v12l9-6z"/></svg></button>
 <button class="ib" id="loop" title="Loop the current shot (/)" aria-label="Loop the current shot" aria-pressed="false"><svg viewBox="0 0 16 16"><path d="M4 4h7V2l3 3-3 3V6H5v2H3V5a1 1 0 0 1 1-1zm8 8H5v2l-3-3 3-3v2h6V8h2v3a1 1 0 0 1-1 1z"/></svg></button></div>
 <div class="br"><span class="dur" title="Film length">__DUR__</span>
-<button class="ib on" id="snap" title="Snap to cuts while scrubbing (N). Hold Shift to scrub freely" aria-label="Snapping" aria-pressed="true"><svg viewBox="0 0 16 16"><path d="M2 2h4v6a2 2 0 0 0 4 0V2h4v6A6 6 0 0 1 2 8zm1 1v2h2V3zm8 0v2h2V3z"/></svg></button>
+__CLK__<button class="ib on" id="snap" title="Snap to cuts while scrubbing (N). Hold Shift to scrub freely" aria-label="Snapping" aria-pressed="true"><svg viewBox="0 0 16 16"><path d="M2 2h4v6a2 2 0 0 0 4 0V2h4v6A6 6 0 0 1 2 8zm1 1v2h2V3zm8 0v2h2V3z"/></svg></button>
 <button class="ib" id="mute" title="Mute (M)" aria-label="Mute" aria-pressed="false"><svg class="a" viewBox="0 0 16 16"><path d="M2 6h3l4-3v10L5 10H2zM11 5a4 4 0 0 1 0 6v-1.4a2.6 2.6 0 0 0 0-3.2zM12.5 2.6a7 7 0 0 1 0 10.8l-.8-.9a5.8 5.8 0 0 0 0-9z"/></svg><svg class="b" viewBox="0 0 16 16"><path d="M2 6h3l4-3v10L5 10H2zM10.6 6l1.4 1.4L13.4 6l.9.9L12.9 8.3l1.4 1.4-.9.9L12 9.2l-1.4 1.4-.9-.9 1.4-1.4-1.4-1.4z"/></svg></button>
 <button class="ib" id="fs" title="Full screen viewer (F)" aria-label="Full screen viewer"><svg viewBox="0 0 16 16"><path d="M2 2h5v2H4v3H2zm7 0h5v5h-2V4H9zM2 9h2v3h3v2H2zm10 0h2v5H9v-2h3z"/></svg></button></div></div>
 <div class="tl"><div class="heads"><div class="zc"><button id="zo" title="Zoom out (-)" aria-label="Zoom timeline out">−</button><button id="zf" title="Fit the whole film (Shift+Z)" aria-label="Fit whole film">Fit</button><button id="zi" title="Zoom in (+). Ctrl/Alt + wheel zooms at the cursor" aria-label="Zoom timeline in">+</button></div>__HEADS__</div>
-<div class="scroll" id="sc"><div class="inner" id="in"><div class="ruler" id="ru"><div id="tk">__TICKS__</div><div class="lp" id="lp" hidden></div></div>__TRACKS____DROPS__<div class="ph" id="ph"></div></div></div></div>
+<div class="scroll" id="sc"><div class="inner" id="in"><div class="ruler" id="ru"><div id="tk">__TICKS__</div><div id="bts">__BTS__</div><div class="lp" id="lp" hidden></div></div>__TRACKS____DROPS__<div class="ph" id="ph"></div></div></div></div>
 <div class="tip" id="tip" hidden></div>
 <script>
 (()=>{'use strict';
@@ -729,10 +821,13 @@ function scrubTo(x,shift){const r=inner.getBoundingClientRect();let f=clamp(Math
   const L=a?SN[a-1]:-1e9,U=a<SN.length?SN[a]:1e9,rad=Math.min(6,(U-L)*ppf/6),p=f-L<=U-f?L:U;if(rad>=1.5&&Math.abs(p-f)*ppf<=rad){f=p;s=true}}ph.classList.toggle('snap',s);go(f)}
 function edge(){const r=sc.getBoundingClientRect();if(drag.x>r.right-24){setSL(sc.scrollLeft+14);scrubTo(drag.x,drag.shift)}else if(drag.x<r.left+24&&sc.scrollLeft>0){setSL(sc.scrollLeft-14);scrubTo(drag.x,drag.shift)}}
 let lastPick=null,lastT=0;
-function pick(el){const t=performance.now();if(el===lastPick&&t-lastT<420)jump(el);else setSel(el);lastPick=el;lastT=t}
-function jump(el){const {k,o}=item(el);if(k==='m')return;if(!v.paused||rev)pause();if(k==='c')seek(o.f);else{seek(o.f,true);setSel(el)}}
+/* one tap selects; when the film is paused the same tap also moves the playhead there (no double tap needed on a phone) */
+function pick(el){const t=performance.now(),idle=(dead||v.paused)&&!rev;if(el.dataset.k!=='m'&&(idle||(el===lastPick&&t-lastT<420)))jump(el);else setSel(el);lastPick=el;lastT=t}
+function jump(el){const {k,o}=item(el);if(k==='m')return;if(!v.paused||rev)pause();seek(o.f,true);setSel(el)}
+/* a clip narrower than 16 px is picked within 8 px of its middle */
+function nearClip(e){if(!e.target.closest('#v1'))return null;let best=null,bd=9;for(const c of vclips){const r=c.getBoundingClientRect();if(r.width>=16)continue;const d=Math.abs((r.left+r.right)/2-e.clientX);if(d<=8&&d<bd){bd=d;best=c}}return best}
 const endDrag=()=>{drag=null;ph.classList.remove('snap')};
-inner.addEventListener('pointerdown',e=>{if(e.button!==0)return;hideTip();const clip=e.target.closest('.clip'),touch=e.pointerType==='touch',onR=!!e.target.closest('#ru');
+inner.addEventListener('pointerdown',e=>{if(e.button!==0)return;hideTip();const clip=nearClip(e)||e.target.closest('.clip'),touch=e.pointerType==='touch',onR=!!e.target.closest('#ru');
  if(clip&&!onR)drag={mode:'pend',x0:e.clientX,x:e.clientX,el:clip,touch};
  else if(onR||!touch){drag={mode:'scrub',x:e.clientX,shift:e.shiftKey};scrubTo(e.clientX,e.shiftKey);kick()}
  else drag={mode:'tap',x0:e.clientX,x:e.clientX,touch};
@@ -760,10 +855,36 @@ function syncMute(){$('mute').classList.toggle('alt',v.muted);$('mute').classLis
 function setLoop(){loop=!loop;loopI=at(curF);$('loop').classList.toggle('on',loop);$('loop').setAttribute('aria-pressed',loop);band()}
 function setSnap(){snapOn=!snapOn;$('snap').classList.toggle('on',snapOn);$('snap').setAttribute('aria-pressed',snapOn)}
 function full(){if(document.fullscreenElement)document.exitFullscreen();else if(vw.requestFullscreen)vw.requestFullscreen().catch(()=>toast('Full screen is not allowed in this panel.'))}
-function tab(n){[['i',$('tbi'),$('pni')],['c',$('tbc'),$('pnc')],['r',$('tbr'),$('pnr')]].forEach(([k,b,p])=>{if(!b)return;b.setAttribute('aria-selected',k===n);p.hidden=k!==n});$('panes').scrollTop=0;rowView()}
+function tab(n){[['i',$('tbi'),$('pni')],['c',$('tbc'),$('pnc')],['r',$('tbr'),$('pnr')],['x',$('tbx'),$('pnx')],['n',$('tbn'),$('pnn')]].forEach(([k,b,p])=>{if(!b)return;b.setAttribute('aria-selected',k===n);p.hidden=k!==n});$('panes').scrollTop=0;rowView()}
 on('play',toggle);on('bp',toggle);v.addEventListener('click',toggle);$('still').addEventListener('click',toggle);on('prev',prev);on('next',next);on('start',()=>seek(0));on('end',()=>seek(NF-1));
 on('loop',setLoop);on('snap',setSnap);on('mute',()=>{v.muted=!v.muted;syncMute()});on('fs',full);if(!document.fullscreenEnabled)$('fs').hidden=true;
-on('zi',()=>zoomBy(1.6));on('zo',()=>zoomBy(1/1.6));on('zf',()=>zoom(0));on('tbi',()=>tab('i'));on('tbc',()=>tab('c'));if($('tbr'))on('tbr',()=>tab('r'));
+on('zi',()=>zoomBy(1.6));on('zo',()=>zoomBy(1/1.6));on('zf',()=>zoom(0));on('tbi',()=>tab('i'));on('tbc',()=>tab('c'));if($('tbr'))on('tbr',()=>tab('r'));if($('tbx')){on('tbx',()=>tab('x'));document.querySelectorAll('#pnx .ro').forEach(b=>b.addEventListener('click',()=>{if(!v.paused||rev)pause();seek(+b.dataset.f);const e=vclips[at(+b.dataset.f)];if(e)setSel(e)}))}
+/* notes: a plain text box is the whole feature; clipboard and localStorage are extras a panel may block */
+const nt=$('nt'),NK='joe-notes:'+document.title;
+function noteLine(s){nt.value+=(nt.value&&!nt.value.endsWith('\n')?'\n':'')+s;try{localStorage.setItem(NK,nt.value)}catch(_){}}
+try{const s=localStorage.getItem(NK);if(s)nt.value=s}catch(_){}
+nt.addEventListener('input',()=>{try{localStorage.setItem(NK,nt.value)}catch(_){}});
+const addNote=()=>{noteLine('clips['+C[cur].clip+'] '+tc(curF)+' ');tab('n');nt.focus();nt.setSelectionRange(nt.value.length,nt.value.length)};
+on('tbn',()=>tab('n'));on('nadd',addNote);on('nad2',addNote);
+on('ncopy',()=>{nt.focus();nt.select();const ok=()=>toast('Notes copied. Paste them into the chat.'),no=()=>toast('Copy is blocked here: the text is selected, copy it by hand.');
+ if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(nt.value).then(ok,no);else{try{document.execCommand('copy')?ok():no()}catch(_){no()}}});
+/* beats: a Web Audio click on every beat while the film plays (off until pressed), and the one question */
+let clkOn=false,actx=null,clkNext=0;window.__clicks=[];
+/* the clicks to schedule now: every beat inside the next 0.25 s of film time, as [beat time, audio-clock time, bar one?] */
+function clkPlan(vnow,cnow,rate,from){const out=[];for(let k=0;k<D.beats.length;k++){const t=D.beats[k];if(t<from||t<vnow-0.005)continue;if(t>=vnow+0.25*rate)break;out.push([t,cnow+(t-vnow)/rate,D.bars.includes(k)])}return out}
+window.__clkPlan=clkPlan;
+function clkTick(){if(!clkOn||!actx||dead||v.paused||rev)return;const pl=clkPlan(v.currentTime,actx.currentTime,v.playbackRate||1,clkNext);
+ for(const [t,w,b1] of pl){const o=actx.createOscillator(),g=actx.createGain();o.frequency.value=b1?1760:1175;g.gain.setValueAtTime(0.0001,w);g.gain.exponentialRampToValueAtTime(0.5,w+0.002);g.gain.exponentialRampToValueAtTime(0.0001,w+0.04);
+  o.connect(g).connect(actx.destination);o.start(w);o.stop(w+0.05);clkNext=t+0.001;window.__clicks.push({t,when:w,bar:b1})}}
+if($('clk')){on('clk',()=>{clkOn=!clkOn;$('clk').classList.toggle('on',clkOn);$('clk').setAttribute('aria-pressed',clkOn);
+  if(clkOn){try{actx=actx||new (window.AudioContext||window.webkitAudioContext)();actx.resume()}catch(_){clkOn=false;toast('Sound is blocked in this panel: open the HTML file in a browser for the click.')}}clkNext=0});
+ setInterval(clkTick,50);v.addEventListener('seeked',()=>{clkNext=0});v.addEventListener('play',()=>{clkNext=0});
+ const trk=f=>((f+.5)/FPS-D.moff).toFixed(2);
+ document.querySelectorAll('#bq button').forEach(b=>b.addEventListener('click',()=>{const a=b.dataset.a;
+  noteLine('beat check at '+tc(curF)+': '+(a==='ok'?'clicks are on the beat and the drop line is on the hit (tempo '+D.bpm+' bpm confirmed by ear)':
+   a==='half'?'clicks fall between the beats -> beats.py <track> --shift-half':
+   a==='tempo'?'clicks run at the wrong speed (say: twice too fast, or too slow) -> beats.py <track> --bpm-hint N':
+   'the drop is at the playhead -> sections.py <track> --drop '+trk(curF)+' (track time; film time '+((curF+.5)/FPS).toFixed(2)+' s)'));tab('n');toast('Written to Notes. Paste the notes to Claude.')}))}
 on('gt',()=>{if(sel)jump(sel)});rows.forEach(r=>r.addEventListener('click',()=>{if(!v.paused||rev)pause();seek(C[+r.dataset.i].f)}));
 
 /* type a timecode */
@@ -776,13 +897,13 @@ function editTC(open,apply){if(open){tci.value=tcb.textContent;tcb.hidden=true;t
 on('tcb',()=>editTC(true));tci.addEventListener('keydown',e=>{e.stopPropagation();if(e.key==='Enter'){e.preventDefault();editTC(false,true);tcb.focus()}else if(e.key==='Escape'){editTC(false,false);tcb.focus()}});tci.addEventListener('blur',()=>editTC(false,false));
 
 /* keyboard: Space always plays, even with a button focused */
-document.addEventListener('keydown',e=>{if(e.target===tci||e.ctrlKey||e.metaKey||e.altKey)return;const k=e.key.length===1?e.key.toLowerCase():e.key,s=e.shiftKey;let h=true;
+document.addEventListener('keydown',e=>{if(e.target===tci||e.target===nt||e.ctrlKey||e.metaKey||e.altKey)return;const k=e.key.length===1?e.key.toLowerCase():e.key,s=e.shiftKey;let h=true;
  if(e.repeat&&(e.code==='Space'||(k.length===1&&' kljmnf/'.includes(k)))){e.preventDefault();return}
  if(e.code==='Space'||k===' ')toggle();else if(k==='ArrowLeft'||k===',')step(s&&k!==','?-NB:-1);else if(k==='ArrowRight'||k==='.')step(s&&k!=='.'?NB:1);
  else if(k==='ArrowUp')prev();else if(k==='ArrowDown')next();else if(k==='Home')seek(0);else if(k==='End')seek(NF-1);
  else if(k==='k')pause();else if(k==='l')shuttle(1);else if(k==='j')shuttle(-1);
  else if(k==='+'||k==='=')zoomBy(1.6);else if(k==='-'||k==='_')zoomBy(1/1.6);else if(k==='z'&&s)zoom(0);
- else if(k==='n')setSnap();else if(k==='m'){v.muted=!v.muted;syncMute()}else if(k==='f')full();else if(k==='/')setLoop();else if(k==='Escape')setSel(null);else h=false;
+ else if(k==='n')setSnap();else if(k==='m'){v.muted=!v.muted;syncMute()}else if(k==='f')full();else if(k==='c'&&$('clk'))$('clk').click();else if(k==='/')setLoop();else if(k==='Escape')setSel(null);else h=false;
  if(h)e.preventDefault()});
 const fz=()=>R.classList.toggle('nofocus',!document.hasFocus());addEventListener('focus',fz);addEventListener('blur',fz);fz();
 document.addEventListener('pointerdown',()=>{if(!document.hasFocus())window.focus();setTimeout(fz,0)},true);

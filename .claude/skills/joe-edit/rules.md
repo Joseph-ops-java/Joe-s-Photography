@@ -4,6 +4,15 @@ Read before writing an edit list. This file beats SKILL.md; Joe's instructions b
 
 Times are seconds on the final timeline. Keys are defined in the `scripts/render.py` docstring (`render.py -h`) and tabled in `reference.md`; `render.py <edl> --check` validates them and prints the timeline (`--plan` as JSON). Start the `"why"` of a counted device with `flash:`, `strobe:`, `burst:`, `whip:`, `ramp:`, `slow:`, `hold:`, `texture-bw:` or `texture-lofi:`; black gaps use `strobe:`, `hole:` or `endcard:`.
 
+## The edit itself (checked as rule 0)
+
+These come before the numbered rules: a film can pass every limit below and still be the same shot twice.
+
+- No shot twice. The same source with overlapping in/out (more than 0.5 s shared, or the same photo) appears once, unless the second use is a deliberate callback and its `"why"` starts `callback:`. FAIL (`0.repeat`).
+- Every clip has a `"why"` of at least three words, in the editor's own words. A why that still starts `DRAFT:` (written by `scripts/draft.py`) means nobody chose that shot: WARN (`0.draft`), and `scripts/gate.py` will not pass it.
+- A social cut runs 20-35 s before the end card. A longer site cut says so with `"_cut": "long"` at the top of the edit list. WARN (`0.length`).
+- With `--selects`, the report states what share of the screen time comes from the 20 best-ranked moments (`0.selects`, information only: the ranking is a hint, but a film built from the bottom of the list needs a reason).
+
 ## 1. Cut to the song's sections
 
 - Bands, seconds per shot (as `shot_band` in sections.py; this file wins): intro 1.5-3; build 1-2, no shot longer than the one before; groove 0.5-1.5, median 0.8-1.2; breakdown 2-6; outro 1.5-4.
@@ -14,6 +23,7 @@ Times are seconds on the final timeline. Keys are defined in the `scripts/render
 - A cut within 3 frames of every section start, unless a hold or spoken line crosses it.
 - Edit list: a burst is `{"burst": [...], "frames": n}` placed after the drop image, n = seconds times fps. It adds no flash unless it carries `"flash": true`, which counts as the film's one flash (rule 3).
 - Beat-locking is unproven (one editor's measured clips aligned no better than chance): cut from `drops` and `sections`; `beats` is optional. Never bend a good moment to a beat. `scripts/snap.py <edl> <beats.json>` reports each cut's offset from the `scripts/beats.py` grid and moves only cuts marked `"snap": true`; mark a cut only where the picture has no moment to protect, bound the roll with `"in_min"` / `"out_max"` on the clips, and look at the frames it lists as newly shown.
+- The picture ends on a bar line: the last frame before the end card within 2 frames of a bar (from `beats.py` downbeats with `--beats`, else every fourth beat of the sections file), unless the music fades (`fade_out`). WARN (`1.end-bar`).
 - Check every edit list with `scripts/rules_check.py` (see "Checking an edit" at the end). It ends with a NOT CHECKED list: those points are checked by eye and ear.
 
 ## 2. Set up the drop
@@ -24,12 +34,15 @@ Open on venue sound, a spoken line or filtered music. The full track and the fir
 - Limits: setup 3-8 s (12 s with a hold); a clip starts within 1 frame of the drop time; before it, nothing from rule 3 except one riser, one ramp ending on the drop and one hole (rule 3).
 - Joe's cold open is this setup: keep it, with `"nat": 1` and captions.
 - Edit list: `music.at` minus `music.start` = drop time on the timeline minus drop time in the track. Three setups, all rendered by `render.py`: muffled music (`"filter_until": <drop time>` low-passes the track and opens it over 0.15 s; `"filter_hz"` is the cutoff, default 900, allowed 200-4000: under about 500 a phone speaker plays almost nothing of the setup, which `sound_qc.py` reports as `opening`); venue sound only (`music.at` = the drop time, `music.start` = the drop's time in the track, setup clips with `"nat": 1`); a spoken line (`"nat": 1` and captions, the music ducks 10 dB under it). Loudness is one static gain, so a quiet setup stays quiet (measured: 21 dB below the drop). `filter_until` may end before the drop (for example before a spoken line that is part of the track); the checker then WARNs "not on a drop", and the opening is only a little quieter than the groove (2 dB measured).
+- The opening shot shows a person: `clips[0]` carries a face box, or its `"why"` starts `hook:` and says what holds the eye instead. WARN (`2.hook`).
+- A track that is in the film (not a guide) records where its licence comes from: `"_licence": "..."` in `music`. WARN (`2.licence`); an unlicensed track gets a post muted or removed.
 - A guide track (a cleared track standing in for the sound Joe adds in the app) takes `"guide": true` in `music`: everything is timed to it, the film's sound leaves it out (speech and effects are levelled on their own to the target), and `qc.py --guide` checks the file. That file is a picture lock for Joe to add sound to, not a finished film: say so when you hand it over.
 
 ## 3. Fewer effects, placed harder
 
 Hard cuts unless listed here. The caps are the limit; "90% hard cuts" describes the references and is not checked.
 
+- Photosensitivity: across strobe inserts, flash, invert and burst shots, at most 3 light/dark alternations in any second. WARN (`3.flicker`) from the edit list; `qc.py` measures the same on the rendered picture (`flicker`). Neither is a certified test: over the limit, thin the run or tell Joe.
 - Caps per film: 1 flash; 1 strobe run of up to 6 black inserts of 0.04-0.12 s, each against 0.12-0.2 s of picture; 1 whip; 2 speed ramps. Flash, strobe and whip fall from the drop time to 4 s after; a ramp may start 2 s before.
 - Sound effects: only under those and the drop, at most 4, gain 0.6-0.8 (the `scripts/sfx.sh` kit is normalised to -3 dBFS; at 0.4-0.6 it measured 26-54 dB under the music), `at` within 3.1 s before to 0.5 s after. `riser.wav` (3.0 s) goes at hit minus 3.0 and `swell.wav` (1.5 s) at hit minus 1.5, so they end on the hit. The music dips 2.5 dB under the attack of a hit only (about 0.1 s), never under a whoosh, a riser or a tail: an effect on the drop must add to it.
 - Edit list: flash = a 0.04-0.12 s clip of overexposed source (strobe, torch, pyro) with `"look": "none"`; `scripts/flashes.py <clips...>` lists such frames in the shoot and prints the clip to paste. Only when it finds none: `"fx": "flash"` (a 0.12 s white pop) or `"invert"`. Strobe = `{"black": d}` gaps of 0.04-0.12 s between clips of 0.12-0.2 s, each with a `why` starting `strobe:`; `"fx": "strobe"` (a 0.32 s brightness flicker on one clip, no black frames) counts as the run but is the weaker form. Whip = a cut inside an in-camera whip blur, directions matched, else `"trans": "whip"`. Ramp = `"ramp": [[t, speed], ...]` on one clip, with `"ease": true`; speeds below 1 pass rule 7's rate test.
@@ -61,7 +74,7 @@ There is one grade and `render.py` applies it; nothing is graded by hand. Per cl
 
 ## 6. One texture device
 
-- Limits, one or the other: one contiguous run of `"fx": "bw"` clips, 3-12 s, or at most 4 lo-fi inserts of at most 1.5 s. A lo-fi insert is a real phone, CCTV or camcorder clip shown with `"fit": "pillar"` (`rules_check.py` counts any pillar clip, and any clip whose `why` starts `texture-lofi:`). `"fx": "cctv"` is the stand-in when the shoot has none: it makes any clip black and white with noise and scan lines and burns in an invented "CAM 03", "REC" and a running clock. It counts as a lo-fi insert, its burned-in text is the one exception to rule 5, and because the camera text is made up, use it only on a shot that could pass for a fixed camera (high, wide, static). Joe's colour bars (`{"bars"}`), `split`, `grid` and `"fit": "fisheye"` each count as the one device. A whole film in black and white needs Joe's say-so.
+- Limits, one or the other: one contiguous run of `"fx": "bw"` clips, 3-12 s, or at most 4 lo-fi inserts of at most 1.5 s. A lo-fi insert is a real phone, CCTV or camcorder clip shown with `"fit": "pillar"` (`rules_check.py` counts any pillar clip, and any clip whose `why` starts `texture-lofi:`). `"fx": "cctv"` is the stand-in when the shoot has none: it makes any clip black and white with noise and scan lines and burns in an invented "CAM 03" and "REC" (no clock). `"fx": "camcorder"` is the colour stand-in, with no text. It counts as a lo-fi insert, its burned-in text is the one exception to rule 5, and because the camera text is made up, use it only on a shot that could pass for a fixed camera (high, wide, static). Joe's colour bars (`{"bars"}`), `split`, `grid`, `"fit": "fisheye"` (or `"fisheye-full"`), a film-wide `"letterbox"` and each of `"fx"` `trails`, `rgb`, `weave`, `leak` count as the one device. A `"trans": "zoom"` counts as the film's one whip (rule 3). A whole film in black and white needs Joe's say-so.
 
 ## 7. Slow motion sparingly
 
@@ -102,4 +115,6 @@ Speech-led or daytime pieces relax rule 1: cut to the words. With no drop, use t
 - Without `--sections` the per-section, section-start and drop checks only WARN. Always pass it for a film cut to music.
 - Its limits are a table at the top of the script copied from this file; if they differ, this file wins.
 - The NOT CHECKED list ending each report (pixels, sound, what is in a shot) is checked by eye and ear: the renderer's `levels` table covers black, ceiling and face brightness, and `scripts/sound_qc.py <film> --edl <edl> --sections sections.json` measures what a listener would catch (clicks, the hole, the drop's jump, masked effects, speech against music, the ending); the rest is the contact sheet and the face stills. Nobody in the session can hear or watch the film in motion: say so to Joe.
+- `--beats beats.json` gives the bar lines for `1.end-bar`; `--selects selects.json` (or `photos.json`) gives `0.selects`.
+- `scripts/gate.py <edl> --sections sections.json` runs this check with `--check`, a draft render, `cuts.py --plan`, `qc.py`, `sound_qc.py`, the levels table and the per-cut sheet, and answers BLOCKED, REVISE or STOP (SKILL.md step 8). It measures faults; it does not know a good film from a dull one.
 - `--json` output also feeds the editor view: `review.py <edl> <film> <out.html> --sections sections.json --rules rules.json` shows the result in a Rules tab and marks the offending clips on the timeline.

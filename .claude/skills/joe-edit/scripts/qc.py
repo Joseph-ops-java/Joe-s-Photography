@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""qc.py <film.mp4> [--lufs -14] [--tp -1] [--draft] [--guide] [--json] : delivery checks on the ENCODED file, before Joe sees it.
+"""qc.py <film.mp4> [--lufs -14] [--tp -1] [--draft] [--guide] [--edl edl.json] [--json] : delivery checks on the ENCODED file, before Joe sees it.
 
 One line per check, PASS / WARN / FAIL / NOTE, exit 1 on any FAIL. Checks what a file can show:
   loudness     integrated loudness within 0.5 LU of the target (ebur128)
@@ -16,6 +16,13 @@ One line per check, PASS / WARN / FAIL / NOTE, exit 1 on any FAIL. Checks what a
                matte one): on a few frames a NOTE, on nearly every frame a WARN. Needs numpy; without it the
                line says so
   silence      stretches of 1 s or more with nothing to hear (under -60 dB), with their times
+  flicker      the worst second for light/dark alternations of the whole picture (mean brightness swinging by a
+               tenth of full scale and back), read on every frame. Over 3 a second is a WARN: that is the rate
+               photosensitivity guidance warns about. A rough whole-frame measure, not a certified test; a strobe
+               run or a burst between dark and bright shots is what trips it. Needs numpy
+  freeze       (--edl) a picture that stands still for 0.2 s or more INSIDE a moving video shot: a source that
+               did not decode, or repeated frames. Only video clips are read (render.py --plan says where they
+               are): photos, freezes, blacks and the end card stand still on purpose. A WARN: look at the frames
 NOT checked here (look at the contact sheet): faces readable at phone size, titles inside the safe area, captions
 not clipped. What a listener would catch (clicks, the hole, mono, the drop, effects under the music, speech
 against music, the ending) is measured by scripts/sound_qc.py <film> --edl <edl>: run it next.
@@ -46,6 +53,86 @@ def need_ffmpeg(tool):
         sys.exit(f"qc.py: {' and '.join(miss)} not found on PATH. Install ffmpeg (apt-get install ffmpeg, or "
                  "brew install ffmpeg); every script in this skill needs it")
 
+def flicker(f, fps, say, vals):
+    """The worst second for whole-picture light/dark alternations. One alternation = mean brightness moving by a
+    tenth of full scale or more and coming back (two opposite swings). Over 3 a second is a WARN."""
+    try:
+        import numpy as np
+    except ImportError:
+        say(None, "flicker", "not measured: needs numpy")
+        return
+    raw = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", f, "-an", "-vf",
+                          "scale=32:18,scale=in_range=tv:out_range=pc,format=gray", "-f", "rawvideo", "-"], capture_output=True).stdout
+    y = np.frombuffer(raw[:len(raw) // 576 * 576], np.uint8).reshape(-1, 576).astype(float).mean(1)
+    if len(y) < 3:
+        say(None, "flicker", "too short to measure")
+        return
+    sw, ref, last = [], y[0], 0                               # swings: (frame, +1 / -1), each at least 25.5 levels from the last turn
+    for k in range(1, len(y)):
+        d = y[k] - ref
+        if abs(d) >= 25.5:
+            sg = 1 if d > 0 else -1
+            if sg != last:
+                sw.append(k)
+                last = sg
+            ref = y[k]
+        elif (last > 0 and y[k] > ref) or (last < 0 and y[k] < ref):
+            ref = y[k]
+    worst, at = 0.0, None
+    n = int(round(fps))
+    for i, k in enumerate(sw):
+        c = sum(1 for j in sw[i:] if j < k + n)
+        if c / 2 > worst:
+            worst, at = c / 2, k / fps
+    vals["flicker_per_s"] = worst
+    txt = (f"at most {worst:g} light/dark alternation(s) of the whole picture in any second" + (f" (from {at:.2f} s)" if at is not None else ""))
+    if worst > 3:
+        say("WARN", "flicker", txt + ": over 3 a second is the rate photosensitivity guidance warns about. Thin the strobe or the burst "
+            "there, or tell Joe and let him decide. A rough whole-frame measure, not a certified test")
+    else:
+        say(True, "flicker", txt)
+
+
+def freezes(f, edl_path, fps, say, vals):
+    """A still picture inside a moving video shot. Spans come from render.py --plan; photos, freezes, blacks, bars
+    and the end card are left out, and so is a frame either side of every cut."""
+    import os
+    here = os.path.dirname(os.path.abspath(__file__))
+    r = subprocess.run([sys.executable, os.path.join(here, "render.py"), edl_path, "--plan"], capture_output=True, text=True)
+    try:
+        plan = json.loads(r.stdout)
+        clips = json.load(open(edl_path, encoding="utf-8"))["clips"]
+    except (ValueError, KeyError, OSError):
+        say(None, "freeze", "not checked: render.py --plan failed for " + edl_path)
+        return
+    spans = []
+    for sg in plan["segments"]:
+        c = clips[sg["clip"]] if sg["clip"] < len(clips) else {}
+        if sg.get("kind") != "clip" or sg.get("still") or sg.get("burst") or c.get("freeze") or "src" not in sg:
+            continue
+        spans.append((sg["start"] + 1.5 / fps, sg["start"] + sg["dur"] - 1.5 / fps, sg["clip"]))
+    if not spans:
+        say(None, "freeze", "no moving video shot in the edit list (photos, blacks and freezes stand still on purpose)")
+        return
+    err = run(["ffmpeg", "-hide_banner", "-nostdin", "-i", f, "-an", "-vf", "freezedetect=n=0.001:d=0.2", "-f", "null", "-"]).stderr
+    st = [float(x) for x in re.findall(r"freeze_start: (-?[\d.]+)", err)]
+    en = [float(x) for x in re.findall(r"freeze_end: (-?[\d.]+)", err)]
+    en += [spans[-1][1]] * (len(st) - len(en))
+    hits = []
+    for a_, b_ in zip(st, en):
+        for s0, s1, ci in spans:
+            lo, hi = max(a_, s0), min(b_, s1)
+            if hi - lo >= 0.2:
+                hits.append((round(lo, 2), round(hi, 2), ci))
+    vals["freeze"] = [[a_, b_] for a_, b_, _ in hits]
+    if hits:
+        say("WARN", "freeze", "; ".join(f"{a_:.2f}-{b_:.2f} s in clips[{ci}]" for a_, b_, ci in hits[:6])
+            + (f" and {len(hits) - 6} more" if len(hits) > 6 else "") + ": the picture stands still inside a video shot. A source "
+            "that did not decode, repeated frames, or a truly locked-off shot: look at those frames")
+    else:
+        say(True, "freeze", f"no still picture inside the {len(spans)} moving video shot(s)")
+
+
 def main():
     if any(x in ("-h", "--help") for x in sys.argv[1:]):
         print(__doc__)
@@ -53,12 +140,13 @@ def main():
     need_ffmpeg("qc.py")
     a = [x for x in sys.argv[1:] if not x.startswith("--")]
     def opt(n, d):
-        return float(sys.argv[sys.argv.index(n) + 1]) if n in sys.argv else d
-    vals = [sys.argv[sys.argv.index(n) + 1] for n in ("--lufs", "--tp") if n in sys.argv]
+        return sys.argv[sys.argv.index(n) + 1] if n in sys.argv else d
+    vals = [sys.argv[sys.argv.index(n) + 1] for n in ("--lufs", "--tp", "--edl") if n in sys.argv and sys.argv.index(n) + 1 < len(sys.argv)]
+    edl_path = sys.argv[sys.argv.index("--edl") + 1] if "--edl" in sys.argv and sys.argv.index("--edl") + 1 < len(sys.argv) else None
     a = [x for x in a if x not in vals]
     if len(a) != 1:
         sys.exit(__doc__.split("\n\n")[0])
-    f, target, ceil = a[0], opt("--lufs", -14.0), opt("--tp", -1.0)
+    f, target, ceil = a[0], float(opt("--lufs", -14.0)), float(opt("--tp", -1.0))
     j = json.loads(run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", f]).stdout or "{}")
     v = next((s for s in j.get("streams", []) if s["codec_type"] == "video"), None)
     au = next((s for s in j.get("streams", []) if s["codec_type"] == "audio"), None)
@@ -196,6 +284,9 @@ def main():
                 + ". Meant (a pillar or fisheye insert, a split on black)? Otherwise look at those frames")
     except ImportError:
         say(None, "edges", "not scanned: needs numpy (python3 -m pip install numpy)")
+    flicker(f, fps, say, vals)
+    if edl_path:
+        freezes(f, edl_path, fps, say, vals)
     left = ("faces at phone size, title safe area, caption clipping. Sound a listener would catch (clicks, the hole, "
             "mono, the drop, masked effects, speech against music): run sound_qc.py <film> --edl <edl>")
     if "--json" in sys.argv:
