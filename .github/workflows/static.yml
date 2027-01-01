@@ -31,6 +31,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Refuse licensed or work files
+        # the LUT pack is licensed and a draft is never published: stop the deploy if one was committed
+        run: |
+          found="$(git ls-files '*.cube' '*.zip' '*.draft.mp4')"
+          if [ -n "$found" ]; then
+            echo "These files must not be in the repository (licensed LUTs, archives, draft renders):"
+            echo "$found"
+            exit 1
+          fi
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Upload artifact
